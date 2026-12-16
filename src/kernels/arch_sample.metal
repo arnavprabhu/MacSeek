@@ -20,7 +20,10 @@ inline uint arch_hash32(uint x) {
 inline float arch_gumbel(uint i, uint s0, uint s1) {
   uint x = arch_hash32(i * 0x9E3779B9u ^ s0);
   x = arch_hash32(x ^ (s1 * 0x85EBCA6Bu + 0x632BE5ABu));
-  float u = (float(x >> 8) + 0.5f) * (1.0f / 16777216.0f);
+  // 23 random bits, so k + 0.5 is exact in a float and u stays strictly inside (0, 1). With 24 bits the largest
+  // value rounded up to u == 1.0, whose noise is +infinity: that token then won whatever its logit, once per
+  // 2^24 draws, which over the 129280-token vocabulary is one forced random token about every 130 tokens.
+  float u = (float(x >> 9) + 0.5f) * (1.0f / 8388608.0f);
   return -log(-log(u));
 }
 

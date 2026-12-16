@@ -85,6 +85,24 @@ int main() {
     ok &= o;
   }
 
+  // ---- Gumbel noise must be finite: a token far below the best one may never be chosen ----
+  // Regression: with 24 random bits the largest value gave u == 1.0 and infinite noise, so a random token won
+  // whatever its logit, once per 2^24 draws (one token in 130 over the full vocabulary).
+  {
+    std::vector<float> l(V, 0.0f);
+    l[7] = 40.0f;  // every other token is 40 nats below
+    Buffer bl = up(l.data(), (size_t)V * 4), bi = d.alloc(4), bv = d.alloc(4);
+    int bad = 0;
+    const uint64_t known[2] = {0x4973f2e5ef95345cull, 0x6e87ee051d87a045ull};  // seeds that hit the old flaw
+    for (int it = 0; it < 4000; it++) {
+      uint64_t seed = it < 2 ? known[it] : 0x9E3779B97F4A7C15ull * (uint64_t)(it + 1);
+      { Enc e; arch::encode_argmax(e, bl, 1, V, bi, bv, s, 1.0f, seed); e.wait(); }
+      if (((uint32_t*)bi.cpu())[0] != 7u) bad++;
+    }
+    printf("gumbel noise finite (4000 draws over the full vocab, best token +40): %d wrong: %s\n", bad, bad == 0 ? "ok" : "FAIL");
+    ok &= bad == 0;
+  }
+
   // ---- top-k + lse ----
   {
     const int rows = 3, k = 64;
