@@ -180,9 +180,114 @@ void normalize_idx_k_bf16(QType src_type, const void* src_bytes, uint16_t* dst) 
     const __fp16* hs = (const __fp16*)src;
     for (size_t i = 0; i < n_el; i++) dst[i] = f32_to_bf16((float)hs[i]);
   } else {
-    fprintf(stderr, "macseek: unsupported indexer.attn_k type %s\n", q::type_name(src_type));
+    fprintf(stderr, "macseek: unsupported indexer.attn_k type %s (%d)\n", q::type_name(src_type), (int)src_type);
     abort();
   }
+}
+
+bool validate_gguf_types(const Gguf& g, int n_layers, std::string* err, const Gguf* engram_g) {
+  if (err) err->clear();
+  auto fail = [&](const std::string& msg) -> bool {
+    if (err) *err = msg;
+    return false;
+  };
+  auto fmt_type = [](GType gt) -> std::string {
+    char buf[64];
+    snprintf(buf, sizeof buf, "%s (%u)", type_name(gt), (unsigned)gt);
+    return buf;
+  };
+  auto check_linear = [&](const TensorInfo* t) -> bool {
+    const QType qt = (QType)(int)t->type;
+    if (!q::matvec_supported(qt) || !q::matvec_exact_supported(qt) || !q::matmul_supported(qt)) {
+      return fail("unsupported linear tensor type for '" + t->name + "': " + fmt_type(t->type));
+    }
+    return true;
+  };
+  auto req = [&](const std::string& name) -> const TensorInfo* {
+    const TensorInfo* t = g.find(name);
+    if (!t) fail("missing required tensor '" + name + "'");
+    return t;
+  };
+
+  if (n_layers <= 0) return fail("invalid layer count " + std::to_string(n_layers));
+
+  if (const TensorInfo* t = req("token_embd.weight"); !t) return false;
+  else if (!arch::embed_supported((int)t->type)) {
+    return fail("unsupported token_embd tensor type for '" + t->name + "': " + fmt_type(t->type) +
+                " (supported: Q6_K, Q5_K, Q8_0, BF16, F16)");
+  }
+  const TensorInfo* engram_t = g.find("per_layer_token_embd.weight");
+  if (!engram_t && engram_g) engram_t = engram_g->find("per_layer_token_embd.weight");
+  if (!engram_t) return fail("missing required tensor 'per_layer_token_embd.weight'");
+  if (!arch::engram_row_supported((int)engram_t->type)) {
+    return fail("unsupported engram tensor type for '" + engram_t->name + "': " + fmt_type(engram_t->type) +
+                " (supported: IQ4_NL, Q4_K, Q3_K, Q2_K, Q5_K, Q6_K, Q8_0, BF16, F8_E4M3)");
+  }
+  if (const TensorInfo* t = req("output.weight"); !t) return false;
+  else if (!check_linear(t)) return false;
+
+  static constexpr const char* kReqLinear[] = {
+      "attn_q_a.weight", "attn_q_b.weight", "attn_kv.weight", "attn_output_a.weight", "attn_output_b.weight",
+  };
+  static constexpr const char* kOptLinear[] = {
+      "attn_compressor_kv.weight", "attn_compressor_gate.weight", "indexer.attn_q_b.weight", "indexer.proj.weight",
+      "engram_kv.weight",
+  };
+
+  for (int l = 0; l < n_layers; l++) {
+    for (const char* s : kReqLinear) {
+      const TensorInfo* t = req(ln(l, s));
+      if (!t || !check_linear(t)) return false;
+    }
+    for (const char* s : kOptLinear) {
+      if (const TensorInfo* t = g.find(ln(l, s))) {
+        if (!check_linear(t)) return false;
+      }
+    }
+    if (const TensorInfo* t = req(ln(l, "ffn_gate_inp.weight")); !t) return false;
+    else if (t->type != GType::F32) {
+      return fail("unsupported router tensor type for '" + t->name + "': " + fmt_type(t->type) + " (expected: F32)");
+    }
+    if (const TensorInfo* t = g.find(ln(l, "indexer.attn_k.weight"))) {
+      if (t->type != GType::BF16 && t->type != GType::Q8_0 && t->type != GType::F16 && t->type != GType::F32) {
+        return fail("unsupported indexer.attn_k tensor type for '" + t->name + "': " + fmt_type(t->type) +
+                    " (supported: BF16, Q8_0, F16, F32)");
+      }
+    }
+
+    const TensorInfo* sg = req(ln(l, "ffn_gate_shexp.weight"));
+    const TensorInfo* su = sg ? req(ln(l, "ffn_up_shexp.weight")) : nullptr;
+    const TensorInfo* sd = su ? req(ln(l, "ffn_down_shexp.weight")) : nullptr;
+    if (!sg || !su || !sd) return false;
+    for (const TensorInfo* t : {sg, su, sd}) {
+      if (!q::moe_shared_supported((QType)(int)t->type)) {
+        return fail("unsupported shared-expert tensor type for '" + t->name + "': " + fmt_type(t->type));
+      }
+    }
+    if (su->type != sg->type) {
+      return fail("shared-expert type mismatch on layer " + std::to_string(l) + ": '" + sg->name + "' is " +
+                  fmt_type(sg->type) + " but '" + su->name + "' is " + fmt_type(su->type));
+    }
+    if (sd->type != sg->type) {
+      return fail("shared-expert type mismatch on layer " + std::to_string(l) + ": '" + sg->name + "' is " +
+                  fmt_type(sg->type) + " but '" + sd->name + "' is " + fmt_type(sd->type));
+    }
+
+    const TensorInfo* rg = req(ln(l, "ffn_gate_exps.weight"));
+    const TensorInfo* ru = rg ? req(ln(l, "ffn_up_exps.weight")) : nullptr;
+    const TensorInfo* rd = ru ? req(ln(l, "ffn_down_exps.weight")) : nullptr;
+    if (!rg || !ru || !rd) return false;
+    for (const TensorInfo* t : {rg, ru, rd}) {
+      if (!q::moe_routed_supported((QType)(int)t->type)) {
+        return fail("unsupported routed-expert tensor type for '" + t->name + "': " + fmt_type(t->type));
+      }
+    }
+    if (ru->type != rg->type) {
+      return fail("routed-expert gate/up type mismatch on layer " + std::to_string(l) + ": '" + rg->name + "' is " +
+                  fmt_type(rg->type) + " but '" + ru->name + "' is " + fmt_type(ru->type));
+    }
+  }
+  return true;
 }
 
 // y[n][rows] = x[n][cols] . W^T  (picks decode / small-n / prefill kernel)
@@ -200,8 +305,25 @@ Model::~Model() {
 
 Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   Timer t;
-  auto& d = Device::get();
   g_ = std::make_unique<Gguf>(o.model_path.empty() ? Gguf::default_model_path() : o.model_path);
+  std::string ext_engram_path;
+  if (!g_->find("per_layer_token_embd.weight")) {
+    ext_engram_path = o.engram_path.empty() ? find_engram_path(g_->path(0)) : o.engram_path;
+    if (ext_engram_path.empty() || !Gguf::exists(ext_engram_path)) {
+      fprintf(stderr, "macseek: per_layer_token_embd.weight not in model GGUF and no external Engram GGUF found "
+                      "(place *Engram*.gguf next to the model or pass --engram / MACSEEK_ENGRAM)\n");
+      abort();
+    }
+    engram_g_ = std::make_unique<Gguf>(ext_engram_path);
+  }
+  {
+    std::string verr;
+    if (!validate_gguf_types(*g_, cfg_.n_layers, &verr, engram_g_.get())) {
+      fprintf(stderr, "macseek: %s\n", verr.c_str());
+      abort();
+    }
+  }
+  auto& d = Device::get();
   w_ = std::make_unique<Weights>(*g_);
   p_->weights_resident = d.add_resident(w_->buffers());
   te_ = std::make_unique<TokenEmbd>(*g_, w_.get());
@@ -315,26 +437,11 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
     fprintf(stderr, "macseek: engram metadata invalid\n"); abort();
   }
   hasher_ = std::make_unique<EngramHasher>(ehp_.get());
-  if (g_->find("per_layer_token_embd.weight")) {
-    ef_ = std::make_unique<EngramFetcher>(*g_);
-  } else {
-    std::string ep = o.engram_path.empty() ? find_engram_path(g_->path(0)) : o.engram_path;
-    if (ep.empty() || !Gguf::exists(ep)) {
-      fprintf(stderr, "macseek: per_layer_token_embd.weight not in model GGUF and no external Engram GGUF found "
-                      "(place *Engram*.gguf next to the model or pass --engram / MACSEEK_ENGRAM)\n");
-      abort();
-    }
-    engram_g_ = std::make_unique<Gguf>(ep);
+  if (engram_g_) {
     ef_ = std::make_unique<EngramFetcher>(*engram_g_);
-    if (o.verbose) fprintf(stderr, "macseek: external engram %s (%s)\n", ep.c_str(), type_name(ef_->type()));
-  }
-  if (!arch::engram_row_supported((int)ef_->type())) {
-    fprintf(stderr, "macseek: unsupported engram type %s (%d)\n", type_name(ef_->type()), (int)ef_->type());
-    abort();
-  }
-  if (!arch::embed_supported((int)te_->type())) {
-    fprintf(stderr, "macseek: unsupported token_embd type %s (%d)\n", type_name(te_->type()), (int)te_->type());
-    abort();
+    if (o.verbose) fprintf(stderr, "macseek: external engram %s (%s)\n", ext_engram_path.c_str(), type_name(ef_->type()));
+  } else {
+    ef_ = std::make_unique<EngramFetcher>(*g_);
   }
 
   // attention state
@@ -342,6 +449,7 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
   ao.max_chunk = o.max_chunk;
   o_.max_chunk = ao.max_chunk;
   attn::init(P.ast, ao);
+  (void)q::moe_prefill_layout_ok();
   P.maxn = o_.max_chunk;
   P.asc = arch::Scratch::create(std::max(P.maxn, 64), 16);
 
@@ -429,28 +537,6 @@ Model::Model(const ModelOptions& o) : p_(new Impl), o_(o) {
 
   // expert cache last: it takes what is left (unified GPU budget up to 60 GiB on 64 GiB M5 Pro)
   ExpertLayout layout = ExpertLayout::from_gguf(*g_);
-  for (int l = 0; l < layout.n_layers; l++) {
-    static const char* kMatName[3] = {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"};
-    for (int k = 0; k < 3; k++) {
-      GType gt = layout.layers[l].mat[k].type;
-      if (!q::moe_routed_supported((QType)(int)gt)) {
-        fprintf(stderr, "macseek: unsupported routed expert type %s (%d) on blk.%d.%s.weight\n",
-                type_name(gt), (int)gt, l, kMatName[k]);
-        abort();
-      }
-    }
-    if (layout.layers[l].mat[0].type != layout.layers[l].mat[1].type) {
-      fprintf(stderr, "macseek: mismatched routed gate/up types (%s vs %s) on blk.%d\n",
-              type_name(layout.layers[l].mat[0].type), type_name(layout.layers[l].mat[1].type), l);
-      abort();
-    }
-    const LayerW& L = P.L[l];
-    if (!q::moe_shared_supported(L.sh_gate.t) || L.sh_gate.t != L.sh_up.t || L.sh_gate.t != L.sh_down.t) {
-      fprintf(stderr, "macseek: unsupported/mismatched shared expert types (%s/%s/%s) on blk.%d\n",
-              q::type_name(L.sh_gate.t), q::type_name(L.sh_up.t), q::type_name(L.sh_down.t), l);
-      abort();
-    }
-  }
   ExpertCacheOptions co = ExpertCacheOptions::from_env();
   const uint64_t planned = (uint64_t)(env_f("MACSEEK_PLANNED_GB", 2.0) * 1073741824.0);  // lazy prefill scratch + transients
   const uint64_t headroom = (uint64_t)(env_f("MACSEEK_HEADROOM_GB", 3.0) * 1073741824.0);

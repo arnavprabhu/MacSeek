@@ -75,6 +75,11 @@ struct VlSpan {
 bool validate_vl_spans(const VlSpan* vl_spans, int n_vl_spans, int chunk_offset, int chunk_n, int model_dim,
                        std::string* err = nullptr);
 
+// Verify that every required and present optional GGUF tensor uses a quantization supported by its runtime kernel
+// before allocating GPU memory or loading dense weights. If `per_layer_token_embd.weight` is not in `g`, checks
+// `engram_g` when non-null. Returns true if valid; on false writes a diagnostic into `*err` (if non-null).
+bool validate_gguf_types(const Gguf& g, int n_layers, std::string* err = nullptr, const Gguf* engram_g = nullptr);
+
 class Model {
  public:
   explicit Model(const ModelOptions& o = ModelOptions::from_env());
