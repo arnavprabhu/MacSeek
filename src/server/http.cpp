@@ -475,6 +475,13 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool keep_alive) {
   } else {
     ids = std::move(raw_ids);
   }
+  if (be_.max_context() > 0 && (int)ids.size() >= be_.max_context()) {
+    return send_response(
+        fd, 400,
+        error_json("prompt of " + std::to_string(ids.size()) + " tokens exceeds context limit (" +
+                   std::to_string(be_.max_context()) + " tokens)"),
+        keep_alive);
+  }
   const bool stream = body["stream"].as_bool(false);
   const bool include_usage = body["stream_options"]["include_usage"].as_bool(false);
 
@@ -676,6 +683,13 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool keep_alive) {
     ids = tok_.encode(pr[0].str(), true, false);
   } else {
     return send_response(fd, 400, error_json("prompt must be a string or an array of token ids"), keep_alive);
+  }
+  if (be_.max_context() > 0 && (int)ids.size() >= be_.max_context()) {
+    return send_response(
+        fd, 400,
+        error_json("prompt of " + std::to_string(ids.size()) + " tokens exceeds context limit (" +
+                   std::to_string(be_.max_context()) + " tokens)"),
+        keep_alive);
   }
   GenParams gp = parse_params(body, cfg_.default_max_tokens);
   const bool stream = body["stream"].as_bool(false);
