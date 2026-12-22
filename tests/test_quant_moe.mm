@@ -183,7 +183,7 @@ int main() {
     // Routed MoE verify (with shared expert ids across tokens!)
     for (mq::QType qt : {mq::QType::IQ1_S, mq::QType::IQ2_XXS, mq::QType::IQ2_S, mq::QType::IQ3_XXS, mq::QType::IQ3_S,
                          mq::QType::Q1_0, mq::QType::Q2_K, mq::QType::Q3_K, mq::QType::Q4_K, mq::QType::MXFP4}) {
-      const int NU = 8;
+      const int NU = 9;
       std::vector<std::vector<uint8_t>> G(NU), U(NU), Dn(NU);
       size_t gsz = mq::row_bytes(qt, D) * (size_t)I, dsz = mq::row_bytes(qt, I) * (size_t)D;
       ms::Buffer arena = dev.alloc((size_t)NU * (gsz * 2 + dsz) + 65536);

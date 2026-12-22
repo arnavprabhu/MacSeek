@@ -220,6 +220,7 @@ int main(int argc, char** argv) {
   printf("F16 GEMM peak: %.2f TFLOPS\n", peak);
   if (only_peak) return 0;
   if (real) {  // bench_qmatmul --moe --real [--n 4096] [--group 64] [--zipf 0.8] [--types all|iq1|iq2] [--reps 3]
+    (void)q::moe_prefill_layout_ok();
     if (rtypes == "all" || rtypes == "iq1") bench_moe_real(peak, rn, rgroup, zs, QType::IQ1_S, QType::IQ1_S, QType::Q6_K, reps);
     if (rtypes == "all" || rtypes == "iq2") bench_moe_real(peak, rn, rgroup, zs, QType::IQ2_XXS, QType::IQ2_XXS, QType::Q8_0, reps);
     if (rtypes == "all" || rtypes == "iq2s") {
@@ -235,7 +236,7 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
-  if (moe) { bench_moe(peak); return 0; }
+  if (moe) { (void)q::moe_prefill_layout_ok(); bench_moe(peak); return 0; }
   struct Shape { QType t; int rows, cols; const char* what; };
   const Shape shapes[] = {
       {QType::Q6_K, 32768, 1280, "attn_q_b"}, {QType::Q6_K, 5120, 8192, "attn_output_b"},

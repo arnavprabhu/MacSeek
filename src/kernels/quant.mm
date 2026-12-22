@@ -89,6 +89,15 @@ MvCfg auto_cfg(QType t, int rows, int cols) {
 }  // namespace
 
 bool matvec_supported(QType t) { return kname(t) != nullptr; }
+bool matvec_exact_supported(QType t) {
+  switch (t) {
+    case QType::F32: case QType::F16: case QType::BF16: case QType::Q8_0:
+    case QType::Q2_K: case QType::Q3_K: case QType::Q4_K: case QType::Q5_K: case QType::Q6_K:
+    case QType::MXFP4: return true;
+    default: return false;
+  }
+}
+bool matmul_supported(QType t) { return kname(t) != nullptr && t != QType::Q4_0; }
 
 void encode_matvec(Enc& e, QType t, const Buffer& W, int rows, int cols, const Buffer& x, const Buffer& y,
                    bool accumulate, int groups, MvCfg cfg) {
@@ -164,7 +173,7 @@ void encode_matvec_n(Enc& e, QType t, const Buffer& W, int rows, int cols, const
   if (n == 1) { encode_matvec(e, t, W, rows, cols, X, Y, accumulate, groups); return; }
   // n >= 8: FP32 ALU work (n FMAs per weight) exceeds the weight-streaming time; the tensor-API tile path wins
   static const long mm_min = env_int("MACSEEK_MVN_MM_MIN", 8);
-  if (mm_min > 0 && n >= mm_min && groups == 1 && cols % 128 == 0 && t != QType::Q4_0 && kname(t)) {
+  if (mm_min > 0 && n >= mm_min && groups == 1 && cols % 128 == 0 && matmul_supported(t)) {
     encode_matmul(e, t, W, rows, cols, X, Y, n, accumulate);
     return;
   }
@@ -198,10 +207,10 @@ void encode_matvec_n(Enc& e, QType t, const Buffer& W, int rows, int cols, const
 
 void encode_matvec_exact_n(Enc& e, QType t, const Buffer& W, int rows, int cols, const Buffer& X, const Buffer& Y, int n,
                            bool accumulate, int groups) {
-  if (n == 1) { encode_matvec(e, t, W, rows, cols, X, Y, accumulate, groups); return; }
   const char* kn = kname(t);
-  if (!kn || n < 1 || n > 8 || cols % gpu_qk(t) != 0 || groups < 1 || rows % groups != 0)
+  if (!kn || !matvec_exact_supported(t) || n < 1 || n > 8 || cols % gpu_qk(t) != 0 || groups < 1 || rows % groups != 0)
     die("matvec_exact_n", t, rows, cols);
+  if (n == 1) { encode_matvec(e, t, W, rows, cols, X, Y, accumulate, groups); return; }
   // Match encode_matvec's exact ks so every row's K-split reduction order is bit-identical to n=1,
   // using virtual-ks (all splits inside one simdgroup, zero barriers, tiny per-sg TG tot[], full nsg occupancy).
   MvCfg a = matvec_cfg(t, rows, cols);
@@ -261,6 +270,10 @@ Buffer& deq_scratch(size_t bytes) {
 }
 // n at/above which the weight is dequantized to half once and multiplied by the dense GEMM (0 = never)
 int predeq_min_n() { static const int v = (int)env_int("MACSEEK_MM_PREDEQ_N", 512); return v; }
+void check_matmul_args(QType t, int rows, int cols, int n) {
+  if (!matmul_supported(t) || rows < 1 || cols < 1 || cols % 128 != 0 || cols % block_elems(t) != 0 || n < 1)
+    die("matmul", t, rows, cols);
+}
 }  // namespace
 
 void encode_f32_to_f16(Enc& e, const Buffer& X, const Buffer& X16, size_t count) {
@@ -272,8 +285,8 @@ void encode_f32_to_f16(Enc& e, const Buffer& X, const Buffer& X16, size_t count)
 
 void encode_matmul_h(Enc& e, QType t, const Buffer& W, int rows, int cols, const Buffer& X16, const Buffer& Y, int n,
                      bool accumulate, int x_stride) {
+  check_matmul_args(t, rows, cols, n);
   const char* kn = kname(t);
-  if (!kn || cols % 128 != 0 || n < 1) die("matmul", t, rows, cols);
   QMmArgs args{(uint32_t)n, (uint32_t)rows, (uint32_t)cols, (uint32_t)row_bytes(t, cols),
                (uint32_t)(x_stride ? x_stride : cols), (uint32_t)rows, accumulate ? 1u : 0u};
   std::string fn;
@@ -316,7 +329,7 @@ void encode_matmul_h(Enc& e, QType t, const Buffer& W, int rows, int cols, const
 
 void encode_matmul(Enc& e, QType t, const Buffer& W, int rows, int cols, const Buffer& X, const Buffer& Y, int n,
                    bool accumulate) {
-  if (cols % 4) die("matmul (cols % 4)", t, rows, cols);
+  check_matmul_args(t, rows, cols, n);
   Buffer& x16 = mm_scratch((size_t)n * cols * 2);
   e.barrier();  // earlier users of the shared scratch must finish
   encode_f32_to_f16(e, X, x16, (size_t)n * cols);
@@ -366,8 +379,9 @@ void encode_moe_decode(Enc& e, const MoeDecodeArgs& a) {
   const char* r_gu = a.n_routed > 0 ? moe_routed_name(a.t_gate_up) : "iq1_s";
   const char* r_d = a.n_routed > 0 ? moe_routed_name(a.t_down) : "iq1_s";
   const char* s_n = a.has_shared ? moe_shared_name(a.t_shared) : "q6_k";
-  if (!r_gu || !r_d || !s_n)
-    die("moe_decode type", !r_gu ? a.t_gate_up : !r_d ? a.t_down : a.t_shared, (int)a.t_down, (int)a.t_shared);
+  if (!r_gu) die("moe_decode gate_up", a.t_gate_up, 0, 0);
+  if (!r_d) die("moe_decode down", a.t_down, 0, 0);
+  if (!s_n) die("moe_decode shared", a.t_shared, 0, 0);
   if (a.scratch.size < moe_decode_scratch_bytes()) die("moe_decode scratch too small", a.t_gate_up, 0, 0);
   static const long env_gu_nr = env_int("MACSEEK_MOE_GU_NR", 2), env_gu_ks = env_int("MACSEEK_MOE_GU_KS", 1),
                     env_gu_rsg = env_int("MACSEEK_MOE_GU_RSG", 4), env_d_nr = env_int("MACSEEK_MOE_D_NR", 4),
@@ -456,8 +470,9 @@ void encode_moe_decode_table_part(Enc& e, const MoeDecodeArgs& a, const Buffer& 
   const char* r_gu = gu_r ? moe_routed_name(a.t_gate_up) : "iq1_s";
   const char* r_d = d_r ? moe_routed_name(a.t_down) : "iq1_s";
   const char* s_n = (gu_s || d_s) ? moe_shared_name(a.t_shared) : "q6_k";
-  if (!r_gu || !r_d || !s_n)
-    die("moe_decode_table type", !r_gu ? a.t_gate_up : !r_d ? a.t_down : a.t_shared, (int)a.t_down, (int)a.t_shared);
+  if (!r_gu) die("moe_decode_table gate_up", a.t_gate_up, 0, 0);
+  if (!r_d) die("moe_decode_table down", a.t_down, 0, 0);
+  if (!s_n) die("moe_decode_table shared", a.t_shared, 0, 0);
   const Buffer h_s = a.scratch.sub((size_t)a.n_routed * kExpertInter * 4, (size_t)kExpertInter * 4);
   QMoeArgs args{(uint32_t)a.n_routed, d_s ? 1u : 0u, (uint32_t)kExpertDim, (uint32_t)kExpertInter,
                 (uint32_t)row_bytes(a.t_gate_up, kExpertDim), (uint32_t)row_bytes(a.t_down, kExpertInter),
@@ -582,7 +597,8 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
   if (a.n_routed <= 0 || n < 1 || n > 8) return;
   const char* r_gu = moe_routed_name(a.t_gate_up);
   const char* r_d = moe_routed_name(a.t_down);
-  if (!r_gu || !r_d) die("moe_verify_routed type", !r_gu ? a.t_gate_up : a.t_down, (int)a.t_down, 0);
+  if (!r_gu) die("moe_verify_routed gate_up", a.t_gate_up, 0, 0);
+  if (!r_d) die("moe_verify_routed down", a.t_down, 0, 0);
   static const long env_gu_ks = env_int("MACSEEK_MOE_GU_KS", 1),
                     env_d_nr = env_int("MACSEEK_MOE_D_NR", 4), env_d_ks = env_int("MACSEEK_MOE_D_KS", 1),
                     env_d_rsg = env_int("MACSEEK_MOE_D_RSG", 2);
@@ -711,7 +727,7 @@ namespace {
 constexpr int kMoeTN = 64;
 int moe_tm() { static const int v = (int)env_int("MACSEEK_MOEP_TM", 64); return v; }
 // MoE prefill kernel family: 0 = threadgroup dequant tiles (q_moe_mm_*), 1 = per-simdgroup register dequant (q_moe_r*)
-int moe_path() { static const int v = (int)env_int("MACSEEK_MOEP_PATH", 1); return v; }
+int moe_env_path() { static const int v = (int)env_int("MACSEEK_MOEP_PATH", 1); return v; }
 struct MoeRKern { int tm, tn, tk, nsg; };
 // shared expert through pre-dequantized half weights + dense GEMMs (1, default) or the grouped kernels (0)
 bool moe_shared_dense() { static const bool v = env_int("MACSEEK_MOEP_SHDENSE", 1) != 0; return v; }
@@ -771,6 +787,34 @@ size_t moe_header_bytes(int total, int n, int n_exp) {
   const size_t tiles = (size_t)n_exp + total / 16 + n / 16 + 4;  // token tiles of >= 16
   return align256(24 * (size_t)(n_exp + 1) + 4 * (size_t)(n_exp + 2) + 8 * tiles);
 }
+bool probe_moe_prefill_layout() {
+  static const bool ok = [] {
+    auto& d = Device::get();
+    Buffer x = d.alloc(64 * 64 * 2, "quant.chk");
+    Buffer z = d.alloc(64 * 64 * 4, "quant.chk");
+    Buffer r = d.alloc(32 * 4, "quant.chk");
+    {
+      Enc e;
+      e.set_pipeline("q_moe_layout_check");
+      e.set_buffer(0, x);
+      e.set_buffer(1, z);
+      e.set_buffer(2, r);
+      e.dispatch_groups(1, 1, 1, 32);
+      e.wait();
+    }
+    int bad = 0;
+    for (int i = 0; i < 32; i++) bad += ((const int*)r.cpu())[i];
+    if (bad)
+      fprintf(stderr,
+              "quant: moe_prefill cooperative-tensor layout differs from the assumed one (%d); using the TG-memory path\n",
+              bad);
+    d.release(x);
+    d.release(z);
+    d.release(r);
+    return bad == 0;
+  }();
+  return ok;
+}
 }  // namespace
 
 bool moe_routed_supported(QType t) { return moe_routed_name(t) != nullptr && mm_moe_name(t) != nullptr; }
@@ -782,13 +826,21 @@ size_t moe_prefill_scratch_bytes(int total, int n, int n_exp) {
          align256(rows * kExpertDim * 4) + (size_t)2 * kExpertInter * kExpertDim * 2;  // + shared expert gate|up half
 }
 
+bool moe_prefill_layout_ok() {
+  if (moe_env_path() != 1) return false;
+  return probe_moe_prefill_layout();
+}
+
 void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
   const int n = a.n_tokens, ne = a.n_exp;
   if (n <= 0) return;
   const int total = ne > 0 ? a.offs[ne] : 0;
-  const char *k_gu = mm_moe_name(a.t_gate_up), *k_d = mm_moe_name(a.t_down), *k_s = mm_moe_name(a.t_shared);
-  if (!k_gu || !k_d || !k_s)
-    die("moe_prefill types", !k_gu ? a.t_gate_up : !k_d ? a.t_down : a.t_shared, (int)a.t_down, (int)a.t_shared);
+  const char* k_gu = ne > 0 ? moe_routed_name(a.t_gate_up) : "iq1_s";
+  const char* k_d = ne > 0 ? moe_routed_name(a.t_down) : "iq1_s";
+  const char* k_s = a.has_shared ? moe_shared_name(a.t_shared) : "q6_k";
+  if (!k_gu) die("moe_prefill gate_up", a.t_gate_up, 0, 0);
+  if (!k_d) die("moe_prefill down", a.t_down, 0, 0);
+  if (!k_s) die("moe_prefill shared", a.t_shared, 0, 0);
   if (a.scratch.size < moe_prefill_scratch_bytes(total, n, ne)) die("moe_prefill scratch too small", a.t_gate_up, total, n);
   // ---- host-written header: expert pointer table, offsets, tile tables
   uint8_t* hdr = (uint8_t*)a.scratch.cpu();
@@ -808,7 +860,8 @@ void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
   offs[ne] = (uint32_t)total;
   offs[ne + 1] = (uint32_t)(total + n);
   if (a.has_shared) { ptrs[3 * ne] = addr(a.shared.gate); ptrs[3 * ne + 1] = addr(a.shared.up); ptrs[3 * ne + 2] = addr(a.shared.down); }
-  const int path = a.path >= 0 ? a.path : moe_path();
+  int path = a.path >= 0 ? a.path : moe_env_path();
+  if (path == 1 && !probe_moe_prefill_layout()) path = 0;
   // routed tile classes; kernels for gate/up use a.t_gate_up's shapes, down a.t_down's
   MoeRKern kg[kMoeTileCls], kd[kMoeTileCls];
   int cls_tm[kMoeTileCls];  // token-tile size per class (0 = off)
