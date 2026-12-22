@@ -68,6 +68,17 @@ struct GenStats {
 
 enum class Finish { Stop, Length, Cancelled, Error };
 
+// Read-only capability snapshot reported by a Backend for GET /props and GET /v1/props.
+struct BackendCapabilities {
+  bool vision_loaded = false;
+  int spec_k = 0;
+  int max_images_per_request = 0;
+  int max_image_edge = 0;
+  uint64_t max_image_pixels = 0;
+  uint64_t max_request_pixels = 0;
+  size_t max_image_bytes = 0;
+};
+
 // Generation backend interface (integration hook).
 class Backend {
  public:
@@ -94,6 +105,7 @@ class Backend {
   // live engine state for GET /v1/stats (JSON object text); "{}" if none
   virtual std::string status_json() const { return "{}"; }
   virtual int max_context() const { return 0; }
+  virtual BackendCapabilities capabilities() const { return {}; }
 };
 
 // Dummy backend: replies with the text of the last user turn (the tokens between the last <｜User｜> and the next

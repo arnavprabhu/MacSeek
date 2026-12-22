@@ -61,6 +61,21 @@ std::string ModelBackend::status_json() const {
   return r.dump();
 }
 
+server::BackendCapabilities ModelBackend::capabilities() const {
+  server::BackendCapabilities c;
+  c.spec_k = spec_k_;
+  if (const ds41::VisionEncoder* ve = m_ ? m_->vision() : nullptr) {
+    const auto& lim = ve->limits();
+    c.vision_loaded = true;
+    c.max_images_per_request = lim.max_images_per_request;
+    c.max_image_edge = lim.max_image_edge;
+    c.max_image_pixels = lim.max_image_pixels;
+    c.max_request_pixels = lim.max_request_pixels;
+    c.max_image_bytes = lim.max_image_bytes;
+  }
+  return c;
+}
+
 static bool is_prefix(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {   // a is a prefix of b
   return a.size() <= b.size() && std::equal(a.begin(), a.end(), b.begin());
 }

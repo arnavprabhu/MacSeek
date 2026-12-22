@@ -360,6 +360,73 @@ static void test_server(const tok::Tokenizer& tk) {
   CHECK_EQ(http(port, "POST", "/v1/chat/completions", "{bad json").status, 400);
   CHECK_EQ(http(port, "POST", "/v1/chat/completions", R"({"messages":[{"role":"wizard","content":"x"}]})").status, 400);
 
+  // /props and /v1/props with default EchoBackend (vision disabled, spec_k = 0)
+  for (const char* ppath : {"/props", "/v1/props"}) {
+    Resp pr = http(port, "GET", ppath);
+    CHECK_EQ(pr.status, 200);
+    json::Value pj = json::parse_or_null(pr.body);
+    CHECK(pj["model"].str() == "macseek-echo");
+    CHECK_EQ(pj["n_ctx"].as_int(), 0);
+    CHECK_EQ(pj["default_max_tokens"].as_int(), (long long)cfg.default_max_tokens);
+    CHECK_EQ(pj["max_body_bytes"].as_int(), (long long)cfg.max_body_bytes);
+    CHECK(pj["supported_params"].is_array() && pj["supported_params"].size() > 0);
+    CHECK(pj["modalities"]["vision"].is_bool() && !pj["modalities"]["vision"].as_bool());
+    CHECK(pj["vision_loaded"].is_bool() && !pj["vision_loaded"].as_bool());
+    CHECK(!pj.has("vision_limits"));
+    CHECK(pj["speculation"]["enabled"].is_bool() && !pj["speculation"]["enabled"].as_bool());
+    CHECK_EQ(pj["speculation"]["spec_k"].as_int(), 0);
+  }
+
+  // /props and /v1/props with a vision + speculation enabled stub backend
+  {
+    class CapStubBackend : public server::EchoBackend {
+     public:
+      using server::EchoBackend::EchoBackend;
+      int max_context() const override { return 204800; }
+      server::BackendCapabilities capabilities() const override {
+        server::BackendCapabilities c;
+        c.vision_loaded = true;
+        c.spec_k = 8;
+        c.max_images_per_request = 16;
+        c.max_image_edge = 16384;
+        c.max_image_pixels = 36000000ull;
+        c.max_request_pixels = 72000000ull;
+        c.max_image_bytes = 32ull << 20;
+        return c;
+      }
+    };
+    CapStubBackend vbe(tk, "deepseek-v4.1-flash");
+    server::ServerConfig vcfg;
+    vcfg.port = 0;
+    vcfg.default_max_tokens = 2048;
+    vcfg.max_body_bytes = 128u << 20;
+    server::Server vsrv(tk, vbe, vcfg);
+    CHECK(vsrv.start(&err));
+    int vport = vsrv.port();
+    CHECK(vport > 0);
+    for (const char* ppath : {"/props", "/v1/props"}) {
+      Resp pr = http(vport, "GET", ppath);
+      CHECK_EQ(pr.status, 200);
+      json::Value pj = json::parse_or_null(pr.body);
+      CHECK(pj["model"].str() == "deepseek-v4.1-flash");
+      CHECK_EQ(pj["n_ctx"].as_int(), 204800);
+      CHECK_EQ(pj["default_max_tokens"].as_int(), 2048);
+      CHECK_EQ(pj["max_body_bytes"].as_int(), (long long)(128u << 20));
+      CHECK(pj["supported_params"].is_array() && pj["supported_params"].size() > 0);
+      CHECK(pj["modalities"]["vision"].is_bool() && pj["modalities"]["vision"].as_bool());
+      CHECK(pj["vision_loaded"].is_bool() && pj["vision_loaded"].as_bool());
+      CHECK(pj["vision_limits"].is_object());
+      CHECK_EQ(pj["vision_limits"]["max_images_per_request"].as_int(), 16);
+      CHECK_EQ(pj["vision_limits"]["max_image_edge"].as_int(), 16384);
+      CHECK_EQ(pj["vision_limits"]["max_image_pixels"].as_int(), 36000000ll);
+      CHECK_EQ(pj["vision_limits"]["max_request_pixels"].as_int(), 72000000ll);
+      CHECK_EQ(pj["vision_limits"]["max_image_bytes"].as_int(), (long long)(32ull << 20));
+      CHECK(pj["speculation"]["enabled"].is_bool() && pj["speculation"]["enabled"].as_bool());
+      CHECK_EQ(pj["speculation"]["spec_k"].as_int(), 8);
+    }
+    vsrv.stop();
+  }
+
   const std::string text = "Héllo 世界 😀 echo test";
   json::Value rq = json::Value::object();
   json::Value msgs = json::Value::array();
