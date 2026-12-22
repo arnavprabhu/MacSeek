@@ -62,7 +62,9 @@ main.nosettings .chat { border-right: none; }
 .msg .tools { display: flex; gap: 0; margin-top: 12px; }
 .msg .tools button { border: var(--hair); background: var(--paper); padding: 2px 8px; font-size: 11px; cursor: pointer;
   text-transform: uppercase; letter-spacing: .08em; margin-right: -1px; }
-.msg .tools button:hover { background: var(--ink); color: var(--paper); }
+.msg .tools button:hover, .msg .tools button.copied { background: var(--ink); color: var(--paper); }
+.msg .tools button.copy-failed { background: var(--paper); color: var(--ink); text-decoration: underline; }
+[hidden] { display: none !important; }
 .meta { margin-top: 12px; padding-top: 8px; border-top: 1px dashed var(--ink); font-size: 11px; color: var(--mute);
   text-transform: uppercase; letter-spacing: .06em; display: flex; flex-wrap: wrap; gap: 18px; font-variant-numeric: tabular-nums; }
 .meta b { color: var(--ink); font-weight: 700; }
@@ -85,9 +87,14 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
   border-bottom: var(--hair); padding-bottom: 2px; }
 .body ul, .body ol { margin: 0 0 .8em; padding-left: 1.6em; }
 .body code { background: #ececec; padding: 0 3px; font-size: 13px; }
-.body pre { border: var(--hair); margin: 0 0 .8em; position: relative; }
-.body pre .lang { position: absolute; top: 0; right: 0; background: var(--ink); color: var(--paper); font-size: 10px;
-  padding: 1px 6px; text-transform: uppercase; letter-spacing: .1em; }
+.body pre { border: var(--hair); margin: 0 0 .8em; }
+.body pre .pre-head { display: flex; justify-content: space-between; align-items: stretch; border-bottom: var(--hair);
+  font-size: 10px; text-transform: uppercase; letter-spacing: .1em; }
+.body pre .lang { padding: 3px 8px; color: var(--mute); font-weight: 700; display: flex; align-items: center; }
+.body pre .pre-head button { border: none; border-left: var(--hair); background: var(--paper); color: var(--ink);
+  padding: 3px 10px; cursor: pointer; font-size: 10px; text-transform: uppercase; letter-spacing: .1em; }
+.body pre .pre-head button:hover, .body pre .pre-head button.copied { background: var(--ink); color: var(--paper); }
+.body pre .pre-head button.copy-failed { background: var(--paper); color: var(--ink); text-decoration: underline; }
 .body pre code { display: block; background: none; padding: 10px 12px; overflow-x: auto; white-space: pre; }
 .body blockquote { margin: 0 0 .8em; padding-left: 12px; border-left: 4px solid var(--ink); }
 .body table { border-collapse: collapse; margin: 0 0 .8em; }
@@ -132,8 +139,11 @@ textarea.box { display: block; width: 100%; border: none; border-top: var(--hair
 .row-btns button:hover { background: var(--ink); color: var(--paper); }
 .kv { display: grid; grid-template-columns: 1fr auto; border-top: var(--hair); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
 .kv span { padding: 5px 10px; } .kv span + span { font-variant-numeric: tabular-nums; font-weight: 700; }
-code.api { display: block; border-top: var(--hair); padding: 8px 10px; font-size: 11px; word-break: break-all; cursor: copy; }
-code.api:hover { background: var(--ink); color: var(--paper); }
+code.api { display: block; border-top: var(--hair); padding: 8px 10px; font-size: 11px; word-break: break-all; cursor: copy; position: relative; }
+code.api:hover, code.api[data-copy-state] { background: var(--ink); color: var(--paper); }
+code.api[data-copy-state]::after { content: attr(data-copy-state); position: absolute; top: 0; right: 0;
+  background: var(--paper); color: var(--ink); border-left: var(--hair); border-bottom: var(--hair);
+  padding: 1px 6px; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .1em; }
 
 @media (max-width: 860px) {
   main { grid-template-columns: 1fr; }
@@ -266,12 +276,12 @@ function md(src) {
   const out = []; const lines = src.split("\n"); let i = 0;
   while (i < lines.length) {
     let l = lines[i];
-    const fence = l.match(/^```\s*([\w+-]*)/);
+    const fence = l.match(/^```\s*([\w.+#-]*)/);
     if (fence) {
       const buf = []; i++;
       while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]);
       i++;
-      out.push(`<pre>${fence[1] ? `<span class="lang">${esc(fence[1])}</span>` : ""}<code>${esc(buf.join("\n"))}</code></pre>`);
+      out.push(`<pre><div class="pre-head"><span class="lang">${fence[1] ? esc(fence[1]) : ""}</span><button type="button" data-act="copy-code">COPY</button></div><code>${esc(buf.join("\n"))}</code></pre>`);
       continue;
     }
     if (/^\s*$/.test(l)) { i++; continue; }
@@ -303,8 +313,57 @@ function md(src) {
   return out.join("");
 }
 
+// ---------- clipboard ----------
+async function copyText(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {}
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0;";
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, ta.value.length);
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
+}
+function flashCopyState(btn, ok, idleLabel) {
+  clearTimeout(btn._copyTimer);
+  btn.textContent = ok ? "COPIED" : "COPY FAILED";
+  btn.classList.toggle("copied", ok);
+  btn.classList.toggle("copy-failed", !ok);
+  btn._copyTimer = setTimeout(() => {
+    btn.textContent = idleLabel;
+    btn.classList.remove("copied", "copy-failed");
+  }, 900);
+}
+
 // ---------- transcript ----------
 const pad = (n) => String(n).padStart(2, "0");
+const logEl = $("#log");
+let stickToBottom = true;
+const isNearBottom = (el) => el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+logEl.addEventListener("scroll", () => { stickToBottom = isNearBottom(logEl); }, { passive: true });
+logEl.addEventListener("toggle", (e) => {
+  const d = e.target;
+  if (!(d instanceof HTMLDetailsElement) || !d.classList.contains("think")) return;
+  if (d.dataset.expectedOpen !== undefined) {
+    const exp = d.dataset.expectedOpen === "true";
+    delete d.dataset.expectedOpen;
+    if (d.open === exp) return;
+  }
+  d.dataset.userToggled = "1";
+}, true);
+
 function metaHtml(m) {
   if (!m) return "";
   const parts = [];
@@ -319,45 +378,149 @@ function metaHtml(m) {
   if (m.finish && m.finish !== "stop") parts.push(`FINISH <b>${m.finish.toUpperCase()}</b>`);
   return parts.length ? `<div class="meta">${parts.map((p) => `<span>${p}</span>`).join("")}</div>` : "";
 }
+function prefillHtml(m) {
+  return m.progress != null
+    ? `<div class="meta"><span>PREFILL <b>${esc(String(m.progress))}</b></span></div><div class="progress"><i style="width:${m.progressPct || 0}%"></i></div>`
+    : "";
+}
+function toolsHtml(role, idx, live) {
+  return `<div class="tools"${live ? " hidden" : ""}>` +
+    (role === "assistant"
+      ? `<button type="button" data-act="copy" data-i="${idx}">COPY</button><button type="button" data-act="regen" data-i="${idx}">REGEN</button>`
+      : `<button type="button" data-act="edit" data-i="${idx}">EDIT</button>`) +
+    `<button type="button" data-act="del" data-i="${idx}">DELETE</button></div>`;
+}
 function msgHtml(m, idx, live) {
   const who = m.role === "user" ? "USER" : "MODEL";
   let body = "";
   if (m.role === "assistant") {
-    if (m.reasoning) body += `<details class="think"${live && !m.content ? " open" : ""}><summary><span>THINKING · ${m.reasoning.length} CH</span></summary><div class="tbody">${esc(m.reasoning)}</div></details>`;
-    if (m.progress != null) body += `<div class="meta"><span>PREFILL <b>${m.progress}</b></span></div><div class="progress"><i style="width:${m.progressPct || 0}%"></i></div>`;
-    body += m.content ? md(m.content) : "";
-    if (m.error) body += `<div class="err">ERROR · ${esc(m.error)}</div>`;
-    if (live) body += `<span class="cursor"></span>`;
-    else body += metaHtml(m.meta);
+    const hasReasoning = Boolean(m.reasoning);
+    const thinkOpen = live && hasReasoning && !m.content;
+    const prefill = prefillHtml(m);
+    const meta = live ? "" : metaHtml(m.meta);
+    body =
+      `<details class="think"${hasReasoning ? "" : " hidden"}${thinkOpen ? " open" : ""}><summary><span>THINKING · ${hasReasoning ? m.reasoning.length : 0} CH</span></summary><div class="tbody">${hasReasoning ? esc(m.reasoning) : ""}</div></details>` +
+      `<div class="prefill-slot"${prefill ? "" : " hidden"}>${prefill}</div>` +
+      `<div class="md-body">${m.content ? md(m.content) : ""}</div>` +
+      `<div class="err-slot"${m.error ? "" : " hidden"}>${m.error ? `<div class="err">ERROR · ${esc(m.error)}</div>` : ""}</div>` +
+      `<span class="cursor"${live ? "" : " hidden"}></span>` +
+      `<div class="meta-slot"${meta ? "" : " hidden"}>${meta}</div>`;
   } else {
     body = `<p>${esc(m.content).replace(/\n/g, "<br>")}</p>`;
   }
-  const tools = live ? "" : `<div class="tools">` +
-    (m.role === "assistant" ? `<button data-act="copy" data-i="${idx}">COPY</button><button data-act="regen" data-i="${idx}">REGEN</button>` : `<button data-act="edit" data-i="${idx}">EDIT</button>`) +
-    `<button data-act="del" data-i="${idx}">DELETE</button></div>`;
-  return `<div class="msg ${m.role}" data-i="${idx}"><div class="who"><span class="n">${pad(idx + 1)}</span><span>${who}</span></div><div class="body">${body}${tools}</div></div>`;
+  return `<div class="msg ${m.role}" data-i="${idx}"><div class="who"><span class="n">${pad(idx + 1)}</span><span>${who}</span></div><div class="body">${body}${toolsHtml(m.role, idx, live)}</div></div>`;
 }
 function render() {
-  const log = $("#log");
   if (!msgs.length) {
-    log.innerHTML = `<div class="empty"><h1>MacSeek</h1>DeepSeek V4.1 Flash · local Metal engine<br>Type below to start.</div>`;
+    logEl.innerHTML = `<div class="empty"><h1>MacSeek</h1>DeepSeek V4.1 Flash · local Metal engine<br>Type below to start.</div>`;
     return;
   }
-  const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-  log.innerHTML = msgs.map((m, i) => msgHtml(m, i, busy && i === msgs.length - 1 && m.role === "assistant")).join("");
-  if (atBottom || busy) log.scrollTop = log.scrollHeight;
+  logEl.innerHTML = msgs.map((m, i) => msgHtml(m, i, busy && i === msgs.length - 1 && m.role === "assistant")).join("");
+  if (stickToBottom) logEl.scrollTop = logEl.scrollHeight;
 }
-let renderQueued = false;
-function renderSoon() { if (!renderQueued) { renderQueued = true; requestAnimationFrame(() => { renderQueued = false; render(); }); } }
+function updateActiveMessage(idx = msgs.length - 1) {
+  const m = msgs[idx];
+  const node = m && logEl.querySelector(`.msg.assistant[data-i="${idx}"]`);
+  if (!m || !node) { render(); return; }
+  const live = busy && idx === msgs.length - 1;
+
+  const think = node.querySelector("details.think");
+  if (think) {
+    const reasoning = m.reasoning || "";
+    think.hidden = !reasoning;
+    if (reasoning && think._lastReasoning !== reasoning) {
+      think._lastReasoning = reasoning;
+      const label = think.querySelector("summary span");
+      const tbody = think.querySelector(".tbody");
+      if (label) label.textContent = `THINKING · ${reasoning.length} CH`;
+      if (tbody) tbody.textContent = reasoning;
+    }
+    if (reasoning && !think.dataset.userToggled) {
+      const wantOpen = live && !m.content;
+      if (think.open !== wantOpen) {
+        think.dataset.expectedOpen = String(wantOpen);
+        think.open = wantOpen;
+      }
+    }
+  }
+
+  const prefillSlot = node.querySelector(".prefill-slot");
+  if (prefillSlot) {
+    const prefillKey = m.progress != null ? `${m.progress}|${m.progressPct || 0}` : "";
+    prefillSlot.hidden = !prefillKey;
+    if (prefillSlot._lastKey !== prefillKey) {
+      prefillSlot._lastKey = prefillKey;
+      prefillSlot.innerHTML = prefillKey ? prefillHtml(m) : "";
+    }
+  }
+
+  const mdBody = node.querySelector(".md-body");
+  if (mdBody) {
+    const content = m.content || "";
+    if (mdBody._lastContent !== content) {
+      mdBody._lastContent = content;
+      mdBody.innerHTML = content ? md(content) : "";
+    }
+  }
+
+  const errSlot = node.querySelector(".err-slot");
+  if (errSlot) {
+    const err = m.error || "";
+    errSlot.hidden = !err;
+    if (errSlot._lastErr !== err) {
+      errSlot._lastErr = err;
+      errSlot.innerHTML = err ? `<div class="err">ERROR · ${esc(err)}</div>` : "";
+    }
+  }
+
+  const cursor = node.querySelector(".cursor");
+  if (cursor) cursor.hidden = !live;
+
+  const metaSlot = node.querySelector(".meta-slot");
+  if (metaSlot) {
+    const meta = live ? "" : metaHtml(m.meta);
+    metaSlot.hidden = !meta;
+    if (metaSlot._lastMeta !== meta) {
+      metaSlot._lastMeta = meta;
+      metaSlot.innerHTML = meta;
+    }
+  }
+
+  const tools = node.querySelector(".tools");
+  if (tools) tools.hidden = live;
+
+  if (stickToBottom) logEl.scrollTop = logEl.scrollHeight;
+}
+let renderRaf = 0;
+function renderSoon() {
+  if (!renderRaf) {
+    renderRaf = requestAnimationFrame(() => {
+      renderRaf = 0;
+      updateActiveMessage();
+    });
+  }
+}
 function save() { store.set("chat", msgs.map(({ progress, progressPct, ...m }) => m)); }
 
-$("#log").addEventListener("click", async (e) => {
-  const b = e.target.closest("button[data-act]"); if (!b || busy) return;
-  const i = Number(b.dataset.i), act = b.dataset.act;
-  if (act === "copy") { await navigator.clipboard.writeText(msgs[i].content || ""); b.textContent = "COPIED"; setTimeout(() => (b.textContent = "COPY"), 900); return; }
+logEl.addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-act]"); if (!b) return;
+  const act = b.dataset.act;
+  if (act === "copy-code") {
+    const code = b.closest("pre")?.querySelector("code")?.textContent ?? "";
+    const ok = await copyText(code);
+    flashCopyState(b, ok, "COPY");
+    return;
+  }
+  const i = Number(b.dataset.i);
+  if (act === "copy") {
+    const ok = await copyText(msgs[i]?.content || "");
+    flashCopyState(b, ok, "COPY");
+    return;
+  }
+  if (busy) return;
   if (act === "del") { msgs.splice(i, 1); save(); render(); return; }
   if (act === "edit") { $("#input").value = msgs[i].content; msgs.splice(i); save(); render(); $("#input").focus(); return; }
-  if (act === "regen") { msgs.splice(i); save(); render(); generate(); }
+  if (act === "regen") { msgs.splice(i); save(); stickToBottom = true; render(); generate(); }
 });
 
 // ---------- generation ----------
@@ -382,7 +545,9 @@ function buildBody() {
 }
 async function generate() {
   const a = { role: "assistant", content: "", reasoning: "" };
-  msgs.push(a); setBusy(true); render();
+  msgs.push(a);
+  const activeIdx = msgs.length - 1;
+  setBusy(true); render();
   ctrl = new AbortController();
   const t0 = performance.now(); let first = null;
   poll = setInterval(async () => {
@@ -425,16 +590,19 @@ async function generate() {
     if (e.name !== "AbortError") a.error = String(e.message || e);
     else a.meta = Object.assign(a.meta || {}, { finish: "stopped" });
   } finally {
-    clearInterval(poll); delete a.progress; delete a.progressPct;
+    clearInterval(poll);
+    if (renderRaf) { cancelAnimationFrame(renderRaf); renderRaf = 0; }
+    delete a.progress; delete a.progressPct;
     a.meta = Object.assign(a.meta || {}, { ttft: first });
     if (!a.reasoning) delete a.reasoning;
-    setBusy(false); ctrl = null; save(); render(); refreshStats();
+    setBusy(false); ctrl = null; save(); updateActiveMessage(activeIdx); refreshStats();
   }
 }
 $("#composer").addEventListener("submit", (e) => {
   e.preventDefault();
   if (busy) { ctrl && ctrl.abort(); return; }
   const text = $("#input").value; if (!text.trim()) return;
+  stickToBottom = true;
   msgs.push({ role: "user", content: text }); $("#input").value = ""; autosize(); save(); generate();
 });
 const input = $("#input");
@@ -472,7 +640,12 @@ setInterval(refreshStats, 1500);
 // ---------- API box ----------
 $("#api-base").textContent = BASE + "/v1";
 $("#api-curl").textContent = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"macseek","messages":[{"role":"user","content":"hi"}]}'`;
-document.querySelectorAll("code.api").forEach((c) => c.addEventListener("click", () => navigator.clipboard.writeText(c.textContent)));
+document.querySelectorAll("code.api").forEach((c) => c.addEventListener("click", async () => {
+  const ok = await copyText(c.textContent);
+  clearTimeout(c._copyTimer);
+  c.dataset.copyState = ok ? "COPIED" : "COPY FAILED";
+  c._copyTimer = setTimeout(() => { delete c.dataset.copyState; }, 900);
+}));
 
 renderFields(); render(); refreshStats(); autosize(); input.focus();
 </script>
