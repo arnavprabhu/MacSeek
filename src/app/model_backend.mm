@@ -58,6 +58,19 @@ std::string ModelBackend::status_json() const {
   l.set("predicted_n", json::Value((long long)last_.predicted_n));
   l.set("predicted_ms", json::Value(last_.predicted_ms));
   r.set("last", std::move(l));
+  json::Value v = json::Value::object();
+  const ds41::VisionEncoder* ve = m_ ? m_->vision() : nullptr;
+  v.set("enabled", json::Value(ve != nullptr));
+  if (ve) {
+    const auto& lim = ve->limits();
+    v.set("max_images_per_request", json::Value((long long)lim.max_images_per_request));
+    v.set("max_image_edge", json::Value((long long)lim.max_image_edge));
+    v.set("max_image_pixels", json::Value((long long)lim.max_image_pixels));
+    v.set("max_request_pixels", json::Value((long long)lim.max_request_pixels));
+    v.set("max_image_bytes", json::Value((long long)lim.max_image_bytes));
+    v.set("max_body_bytes", json::Value((long long)server::ServerConfig{}.max_body_bytes));
+  }
+  r.set("vision", std::move(v));
   return r.dump();
 }
 
