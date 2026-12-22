@@ -40,6 +40,18 @@ server::GenStats ModelBackend::last_stats() const {
 }
 
 std::string ModelBackend::status_json() const {
+  LayerStats cs;
+  uint64_t arena_bytes = 0;
+  int arena_slots = 0, arena_pinned = 0;
+  bool arena_resident = false;
+  if (m_) {
+    const ExpertCache& ec = m_->experts();
+    cs = ec.total_stats();
+    arena_bytes = ec.arena_bytes();
+    arena_slots = ec.n_slots();
+    arena_pinned = ec.n_pinned();
+    arena_resident = ec.arena_resident();
+  }
   std::lock_guard<std::mutex> g(smu_);
   json::Value r = json::Value::object();
   r.set("model", json::Value(id_));
@@ -58,6 +70,34 @@ std::string ModelBackend::status_json() const {
   l.set("predicted_n", json::Value((long long)last_.predicted_n));
   l.set("predicted_ms", json::Value(last_.predicted_ms));
   r.set("last", std::move(l));
+  json::Value c = json::Value::object();
+  c.set("hits", json::Value((long long)cs.hits));
+  c.set("misses", json::Value((long long)cs.misses));
+  c.set("hit_rate", json::Value(cs.hit_rate()));
+  c.set("inflight_hits", json::Value((long long)cs.inflight_hits));
+  c.set("evictions", json::Value((long long)cs.evictions));
+  c.set("prefetch_issued", json::Value((long long)cs.prefetch_issued));
+  c.set("prefetch_used", json::Value((long long)cs.prefetch_used));
+  r.set("cache", std::move(c));
+  json::Value a = json::Value::object();
+  a.set("bytes", json::Value((long long)arena_bytes));
+  a.set("slots", json::Value((long long)arena_slots));
+  a.set("pinned", json::Value((long long)arena_pinned));
+  a.set("resident", json::Value(arena_resident));
+  r.set("arena", std::move(a));
+  json::Value io = json::Value::object();
+  io.set("bytes_read", json::Value((long long)cs.bytes_read));
+  io.set("stream_bytes", json::Value((long long)cs.stream_bytes));
+  io.set("stall_ms", json::Value(cs.stall_ms));
+  r.set("io", std::move(io));
+  json::Value sp = json::Value::object();
+  sp.set("enabled", json::Value(spec_k_ >= 2 && (bool)drafter_));
+  sp.set("active", json::Value(spec_active_));
+  sp.set("k", json::Value((long long)spec_k_));
+  sp.set("steps", json::Value((long long)spec_steps_));
+  sp.set("drafts_accepted", json::Value((long long)drafts_acc_));
+  sp.set("drafts_proposed", json::Value((long long)drafts_prop_));
+  r.set("spec", std::move(sp));
   return r.dump();
 }
 
@@ -144,6 +184,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   {
     std::lock_guard<std::mutex> g(smu_);
     requests_++; phase_ = "prefill"; pf_done_ = 0; pf_total_ = 0; gen_n_ = 0; gen_ms_ = 0;
+    spec_active_ = false; spec_steps_ = 0; drafts_acc_ = 0; drafts_prop_ = 0;
     last_ = server::GenStats{};
     last_.prompt_n = (int)prompt.size();
   }
@@ -305,6 +346,10 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     if (!prompt.empty()) drafter_->observe(prompt.data(), (int)prompt.size(), false);
     drafter_->mark_prompt_end();
   }
+  {
+    std::lock_guard<std::mutex> g(smu_);
+    spec_active_ = use_spec;
+  }
   float last_m = -1.f;
   int spec_steps = 0;
   long drafts_acc = 0, drafts_prop = 0;
@@ -348,6 +393,12 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
         spec_steps++;
         drafts_prop += (k - 1);
         drafts_acc += (keep - 1);
+        {
+          std::lock_guard<std::mutex> g(smu_);
+          spec_steps_ = spec_steps;
+          drafts_prop_ = drafts_prop;
+          drafts_acc_ = drafts_acc;
+        }
         for (int j = 0; j < keep; j++) hist_.push_back(in_buf[j]);
         bool stop_burst = false;
         for (int j = 0; j < keep - 1; j++) {
@@ -384,6 +435,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     std::lock_guard<std::mutex> g(smu_);
     last_.predicted_ms = td.ms();
     phase_ = "idle";
+    spec_active_ = false;
   }
   if (spec_steps > 0)
     fprintf(stderr, "serve: generated %zu tokens in %.0f ms (%.2f tok/s | spec %d steps, drafts %ld/%ld = %.1f%%)\n",

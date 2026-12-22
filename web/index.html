@@ -107,12 +107,40 @@ form#composer { display: grid; grid-template-columns: 1fr auto; border-top: var(
 .hint { grid-column: 1 / -1; border-top: var(--hair); font-size: 10px; text-transform: uppercase; letter-spacing: .1em;
   color: var(--mute); padding: 4px 18px; display: flex; justify-content: space-between; }
 
-/* ---------- settings ---------- */
-aside { overflow-y: auto; min-height: 0; }
+/* ---------- settings & telemetry sidebar ---------- */
+aside { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+.tabs { display: grid; grid-template-columns: 1fr 1fr; border-bottom: var(--rule); flex-shrink: 0; }
+.tabs button { border: none; border-right: var(--hair); background: var(--paper); color: var(--ink);
+  height: 36px; padding: 0; cursor: pointer; font-size: 12px; font-weight: 500;
+  text-transform: uppercase; letter-spacing: .12em; }
+.tabs button:last-child { border-right: none; }
+.tabs button:hover { background: #f2f2f2; }
+.tabs button[aria-selected="true"] { background: var(--ink); color: var(--paper); font-weight: 700; }
+.tabpanel { flex: 1; min-height: 0; overflow-y: auto; }
+.tabpanel[hidden] { display: none; }
 aside section { border-bottom: var(--rule); }
 aside h2 { margin: 0; font-size: 11px; text-transform: uppercase; letter-spacing: .14em; display: flex; }
 aside h2 span { background: var(--ink); color: var(--paper); padding: 4px 10px; }
 aside h2 em { font-style: normal; padding: 4px 10px; color: var(--mute); }
+#tab-engine section:last-child { border-bottom: none; }
+#tab-engine h2 { border-bottom: var(--hair); }
+#tab-engine h2 span { min-width: 32px; text-align: center; padding: 5px 0; font-weight: 700; }
+#tab-engine h2 em { color: var(--ink); font-weight: 700; padding: 5px 12px; }
+.tkv { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 4px 12px; border-top: 1px solid #d4d4d4; font-size: 11px; line-height: 1.45;
+  text-transform: uppercase; letter-spacing: .06em; font-variant-numeric: tabular-nums; }
+.tkv:first-of-type { border-top: none; }
+.tkv .k { color: var(--mute); white-space: nowrap; }
+.tkv .v { color: var(--ink); font-weight: 500; text-align: right; white-space: nowrap; }
+.tkv .v.strong { font-weight: 700; }
+.tkv-bar { display: flex; flex-direction: column; gap: 4px; padding: 6px 12px; border-top: 1px solid #d4d4d4;
+  font-size: 11px; line-height: 1.45; text-transform: uppercase; letter-spacing: .06em; font-variant-numeric: tabular-nums; }
+.tkv-bar:first-of-type { border-top: none; }
+.tkv-bar .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.tkv-bar .k { color: var(--mute); }
+.tkv-bar .v { color: var(--ink); font-weight: 700; }
+.hbar { width: 100%; height: 8px; border: var(--hair); background: var(--paper); }
+.hbar i { display: block; height: 100%; width: 0%; background: var(--ink); }
 .field { display: grid; grid-template-columns: 1fr 88px; border-top: var(--hair); align-items: stretch; }
 .field label { padding: 6px 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; border-right: var(--hair);
   display: flex; flex-direction: column; justify-content: center; }
@@ -139,7 +167,7 @@ code.api:hover { background: var(--ink); color: var(--paper); }
   main { grid-template-columns: 1fr; }
   main aside { display: none; }
   main.showsettings-mobile .chat { display: none; }
-  main.showsettings-mobile aside { display: block; }
+  main.showsettings-mobile aside { display: flex; }
   .msg { grid-template-columns: 1fr; }
   .msg .who { flex-direction: row; align-items: baseline; border-right: none; border-bottom: var(--hair); padding: 6px 12px; }
   header .status > span:nth-child(n+3) { display: none; }
@@ -170,38 +198,72 @@ code.api:hover { background: var(--ink); color: var(--paper); }
     </form>
   </div>
   <aside id="settings">
-    <section>
-      <h2><span>01</span><em>MODE</em></h2>
-      <div class="seg" id="seg-mode">
-        <button data-v="thinking">THINK</button><button data-v="chat">CHAT</button>
-      </div>
-      <div class="seg" id="seg-effort">
-        <button data-v="low">LOW</button><button data-v="high">HIGH</button><button data-v="max">MAX</button>
-      </div>
-    </section>
-    <section>
-      <h2><span>02</span><em>SYSTEM PROMPT</em></h2>
-      <textarea class="box" id="system" placeholder="Optional system prompt"></textarea>
-    </section>
-    <section>
-      <h2><span>03</span><em>SAMPLING</em></h2>
-      <div id="fields"></div>
-      <div class="field"><label>STOP<small>comma separated</small></label><input id="f-stop" type="text" placeholder="—" style="text-align:left"></div>
-      <div class="row-btns"><button id="resetdefaults">RESET DEFAULTS</button><button id="greedy">GREEDY</button></div>
-    </section>
-    <section>
-      <h2><span>04</span><em>ENGINE</em></h2>
-      <div class="kv"><span>Phase</span><span id="e-phase">—</span></div>
-      <div class="kv"><span>Prefill</span><span id="e-prefill">—</span></div>
-      <div class="kv"><span>Decode</span><span id="e-decode">—</span></div>
-      <div class="kv"><span>Context</span><span id="e-ctx">—</span></div>
-      <div class="kv"><span>Requests</span><span id="e-req">—</span></div>
-    </section>
-    <section>
-      <h2><span>05</span><em>API · CLICK TO COPY</em></h2>
-      <code class="api" id="api-base"></code>
-      <code class="api" id="api-curl"></code>
-    </section>
+    <div class="tabs" id="sidebar-tabs" role="tablist">
+      <button type="button" role="tab" id="tab-btn-settings" data-tab="settings" aria-controls="tab-settings" aria-selected="true">SETTINGS</button>
+      <button type="button" role="tab" id="tab-btn-engine" data-tab="engine" aria-controls="tab-engine" aria-selected="false">ENGINE</button>
+    </div>
+    <div class="tabpanel" id="tab-settings" role="tabpanel" aria-labelledby="tab-btn-settings">
+      <section>
+        <h2><span>01</span><em>MODE</em></h2>
+        <div class="seg" id="seg-mode">
+          <button data-v="thinking">THINK</button><button data-v="chat">CHAT</button>
+        </div>
+        <div class="seg" id="seg-effort">
+          <button data-v="low">LOW</button><button data-v="high">HIGH</button><button data-v="max">MAX</button>
+        </div>
+      </section>
+      <section>
+        <h2><span>02</span><em>SYSTEM PROMPT</em></h2>
+        <textarea class="box" id="system" placeholder="Optional system prompt"></textarea>
+      </section>
+      <section>
+        <h2><span>03</span><em>SAMPLING</em></h2>
+        <div id="fields"></div>
+        <div class="field"><label>STOP<small>comma separated</small></label><input id="f-stop" type="text" placeholder="—" style="text-align:left"></div>
+        <div class="row-btns"><button id="resetdefaults">RESET DEFAULTS</button><button id="greedy">GREEDY</button></div>
+      </section>
+      <section>
+        <h2><span>04</span><em>API · CLICK TO COPY</em></h2>
+        <code class="api" id="api-base"></code>
+        <code class="api" id="api-curl"></code>
+      </section>
+    </div>
+    <div class="tabpanel" id="tab-engine" role="tabpanel" aria-labelledby="tab-btn-engine" hidden>
+      <section>
+        <h2><span>01</span><em>RUNTIME</em></h2>
+        <div class="tkv"><span class="k">PHASE</span><span class="v strong" id="e-phase">—</span></div>
+        <div class="tkv"><span class="k">PREFILL</span><span class="v" id="e-prefill">—</span></div>
+        <div class="tkv"><span class="k">DECODE</span><span class="v" id="e-decode">—</span></div>
+        <div class="tkv"><span class="k">CONTEXT</span><span class="v" id="e-ctx">—</span></div>
+        <div class="tkv"><span class="k">KV PREFIX</span><span class="v" id="e-kv">—</span></div>
+        <div class="tkv"><span class="k">REQUESTS</span><span class="v" id="e-req">—</span></div>
+      </section>
+      <section>
+        <h2><span>02</span><em>EXPERT CACHE</em></h2>
+        <div class="tkv-bar">
+          <div class="row"><span class="k">HIT RATE</span><span class="v" id="e-hit-rate">—</span></div>
+          <div class="hbar" id="e-hit-prog" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="e-hit-bar"></i></div>
+        </div>
+        <div class="tkv"><span class="k">HITS / MISSES</span><span class="v" id="e-hits-misses">—</span></div>
+        <div class="tkv"><span class="k">EVICTIONS</span><span class="v" id="e-evictions">—</span></div>
+        <div class="tkv"><span class="k">PREFETCH USED</span><span class="v" id="e-prefetch">—</span></div>
+      </section>
+      <section>
+        <h2><span>03</span><em>ARENA &amp; SSD I/O</em></h2>
+        <div class="tkv"><span class="k">RESIDENCY</span><span class="v strong" id="e-residency">—</span></div>
+        <div class="tkv"><span class="k">ARENA</span><span class="v" id="e-arena">—</span></div>
+        <div class="tkv"><span class="k">SLOTS PINNED</span><span class="v" id="e-slots">—</span></div>
+        <div class="tkv"><span class="k">SSD READ</span><span class="v" id="e-ssd-read">—</span></div>
+        <div class="tkv"><span class="k">I/O STALL</span><span class="v" id="e-io-stall">—</span></div>
+      </section>
+      <section>
+        <h2><span>04</span><em>SPECULATION</em></h2>
+        <div class="tkv"><span class="k">STATUS</span><span class="v strong" id="e-spec-status">—</span></div>
+        <div class="tkv"><span class="k">STEPS</span><span class="v" id="e-spec-steps">—</span></div>
+        <div class="tkv"><span class="k">DRAFTS</span><span class="v" id="e-spec-drafts">—</span></div>
+        <div class="tkv"><span class="k">ACCEPTANCE</span><span class="v" id="e-spec-acc">—</span></div>
+      </section>
+    </div>
   </aside>
 </main>
 <script>
@@ -253,6 +315,19 @@ $("#togglesettings").addEventListener("click", (e) => {
   else m.classList.toggle("nosettings");
   e.currentTarget.setAttribute("aria-pressed", String(!m.classList.contains("nosettings")));
 });
+function setSidebarTab(tab) {
+  const active = tab === "engine" ? "engine" : "settings";
+  store.set("tab", active);
+  document.querySelectorAll("#sidebar-tabs button").forEach((b) => {
+    b.setAttribute("aria-selected", String(b.dataset.tab === active));
+  });
+  $("#tab-settings").hidden = active !== "settings";
+  $("#tab-engine").hidden = active !== "engine";
+}
+document.querySelectorAll("#sidebar-tabs button").forEach((b) => {
+  b.addEventListener("click", () => setSidebarTab(b.dataset.tab));
+});
+setSidebarTab(store.get("tab", "settings"));
 
 // ---------- markdown (escape first, then a small safe subset) ----------
 const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -388,8 +463,8 @@ async function generate() {
   poll = setInterval(async () => {
     try {
       const s = await (await fetch(BASE + "/v1/stats")).json();
-      if (s.phase === "prefill" && s.prefill_total > 0 && first == null) {
-        a.progress = `${s.prefill_done.toLocaleString()} / ${s.prefill_total.toLocaleString()}`;
+      if (s && s.phase === "prefill" && isNum(s.prefill_total) && s.prefill_total > 0 && isNum(s.prefill_done) && first == null) {
+        a.progress = `${Math.round(s.prefill_done).toLocaleString()} / ${Math.round(s.prefill_total).toLocaleString()}`;
         a.progressPct = (100 * s.prefill_done) / s.prefill_total; renderSoon();
       }
     } catch {}
@@ -448,21 +523,115 @@ document.addEventListener("keydown", (e) => {
 $("#newchat").addEventListener("click", () => { if (busy) return; msgs = []; save(); render(); input.focus(); });
 
 // ---------- engine status ----------
+const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+const fmtInt = (v) => isNum(v) ? Math.round(v).toLocaleString() : "—";
+function fmtBytes(b) {
+  if (!isNum(b) || b < 0) return "—";
+  if (b >= 1073741824) {
+    const g = b / 1073741824;
+    return (g >= 10 ? g.toFixed(1) : g.toFixed(2)) + " GIB";
+  }
+  if (b >= 1048576) return (b / 1048576).toFixed(1) + " MIB";
+  if (b >= 1024) return (b / 1024).toFixed(1) + " KIB";
+  return Math.round(b).toLocaleString() + " B";
+}
+function fmtMs(ms) {
+  if (!isNum(ms) || ms < 0) return "—";
+  return ms >= 1000 ? (ms / 1000).toFixed(2) + " S" : Math.round(ms).toLocaleString() + " MS";
+}
 async function refreshStats() {
   try {
-    const s = await (await fetch(BASE + "/v1/stats")).json();
-    $("#dot").className = "dot" + (s.phase === "idle" ? "" : " busy");
-    $("#phase").textContent = s.phase === "prefill" && s.prefill_total ? `PREFILL ${Math.round((100 * s.prefill_done) / s.prefill_total)}%` :
-      s.phase === "decode" ? `DECODE ${s.decode_tok_s.toFixed(1)} TOK/S` : "IDLE";
-    $("#model").textContent = s.model;
-    $("#ctx").textContent = s.context_used.toLocaleString(); $("#ctxmax").textContent = s.context_max.toLocaleString();
-    const l = s.last || {};
-    $("#lastspeed").textContent = l.predicted_ms > 0 ? `${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(1)} TOK/S` : "—";
-    $("#e-phase").textContent = s.phase.toUpperCase();
-    $("#e-prefill").textContent = l.prompt_ms > 0 ? `${l.prompt_n - l.cache_n} TOK · ${((l.prompt_n - l.cache_n) / (l.prompt_ms / 1000)).toFixed(1)}/S` : "—";
-    $("#e-decode").textContent = l.predicted_ms > 0 ? `${l.predicted_n} TOK · ${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(2)}/S` : "—";
-    $("#e-ctx").textContent = `${s.context_used.toLocaleString()} / ${s.context_max.toLocaleString()}`;
-    $("#e-req").textContent = s.requests;
+    const r = await fetch(BASE + "/v1/stats");
+    if (!r.ok) throw new Error("http " + r.status);
+    const s = await r.json();
+    if (!s || typeof s !== "object") throw new Error("bad stats");
+
+    const phase = typeof s.phase === "string" && s.phase ? s.phase : null;
+    const isBusy = phase === "prefill" || phase === "decode";
+    $("#dot").className = "dot" + (isBusy ? " busy" : "");
+    if (phase === "prefill" && isNum(s.prefill_total) && s.prefill_total > 0 && isNum(s.prefill_done)) {
+      $("#phase").textContent = `PREFILL ${Math.round((100 * s.prefill_done) / s.prefill_total)}%`;
+    } else if (phase === "decode") {
+      $("#phase").textContent = isNum(s.decode_tok_s) ? `DECODE ${s.decode_tok_s.toFixed(1)} TOK/S` : "DECODE";
+    } else {
+      $("#phase").textContent = phase ? phase.toUpperCase() : "IDLE";
+    }
+    $("#model").textContent = typeof s.model === "string" && s.model ? s.model : "—";
+    $("#ctx").textContent = isNum(s.context_used) ? Math.round(s.context_used).toLocaleString() : "—";
+    $("#ctxmax").textContent = isNum(s.context_max) ? Math.round(s.context_max).toLocaleString() : "—";
+
+    const l = s.last && typeof s.last === "object" ? s.last : {};
+    $("#lastspeed").textContent = isNum(l.predicted_ms) && l.predicted_ms > 0 && isNum(l.predicted_n)
+      ? `${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(1)} TOK/S` : "—";
+
+    // 01 RUNTIME
+    $("#e-phase").textContent = phase ? phase.toUpperCase() : "—";
+    if (phase === "prefill" && isNum(s.prefill_total) && s.prefill_total > 0 && isNum(s.prefill_done)) {
+      $("#e-prefill").textContent = `${fmtInt(s.prefill_done)} / ${fmtInt(s.prefill_total)}`;
+    } else if (isNum(l.prompt_ms) && l.prompt_ms > 0 && isNum(l.prompt_n)) {
+      const pfTok = Math.max(0, l.prompt_n - (isNum(l.cache_n) ? l.cache_n : 0));
+      $("#e-prefill").textContent = `${Math.round(pfTok).toLocaleString()} TOK · ${(pfTok / (l.prompt_ms / 1000)).toFixed(1)}/S`;
+    } else {
+      $("#e-prefill").textContent = "—";
+    }
+    if (phase === "decode" && isNum(s.generated) && isNum(s.decode_tok_s)) {
+      $("#e-decode").textContent = `${Math.round(s.generated).toLocaleString()} TOK · ${s.decode_tok_s.toFixed(2)}/S`;
+    } else if (isNum(l.predicted_ms) && l.predicted_ms > 0 && isNum(l.predicted_n)) {
+      $("#e-decode").textContent = `${Math.round(l.predicted_n).toLocaleString()} TOK · ${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(2)}/S`;
+    } else {
+      $("#e-decode").textContent = "—";
+    }
+    $("#e-ctx").textContent = isNum(s.context_used) && isNum(s.context_max)
+      ? `${Math.round(s.context_used).toLocaleString()} / ${Math.round(s.context_max).toLocaleString()}` : "—";
+    $("#e-kv").textContent = isNum(l.prompt_n) && l.prompt_n > 0 && isNum(l.cache_n)
+      ? `${((100 * l.cache_n) / l.prompt_n).toFixed(1)}% REUSED` : "—";
+    $("#e-req").textContent = fmtInt(s.requests);
+
+    // 02 EXPERT CACHE
+    const c = s.cache && typeof s.cache === "object" ? s.cache : {};
+    const hasLookups = isNum(c.hits) && isNum(c.misses) && (c.hits + c.misses) > 0;
+    const hr = hasLookups
+      ? (isNum(c.hit_rate) ? c.hit_rate : c.hits / (c.hits + c.misses))
+      : (isNum(c.hit_rate) && c.hit_rate > 0 ? c.hit_rate : null);
+    const hrPct = hr != null ? Math.max(0, Math.min(100, hr * 100)) : 0;
+    $("#e-hit-rate").textContent = hr != null ? hrPct.toFixed(1) + "%" : "—";
+    $("#e-hit-bar").style.width = hrPct.toFixed(1) + "%";
+    $("#e-hit-prog").setAttribute("aria-valuenow", hr != null ? hrPct.toFixed(1) : "0");
+    $("#e-hits-misses").textContent = isNum(c.hits) && isNum(c.misses)
+      ? `${Math.round(c.hits).toLocaleString()} / ${Math.round(c.misses).toLocaleString()}` : "—";
+    $("#e-evictions").textContent = fmtInt(c.evictions);
+    $("#e-prefetch").textContent = isNum(c.prefetch_issued) && c.prefetch_issued > 0 && isNum(c.prefetch_used)
+      ? `${((100 * c.prefetch_used) / c.prefetch_issued).toFixed(1)}%` : "—";
+
+    // 03 ARENA & SSD I/O
+    const a = s.arena && typeof s.arena === "object" ? s.arena : {};
+    const io = s.io && typeof s.io === "object" ? s.io : {};
+    $("#e-residency").textContent = typeof a.resident === "boolean" ? (a.resident ? "RESIDENT" : "PAGED") : "—";
+    $("#e-arena").textContent = isNum(a.bytes) && a.bytes > 0 ? fmtBytes(a.bytes) : (isNum(a.bytes) ? "0 B" : "—");
+    $("#e-slots").textContent = isNum(a.pinned) && isNum(a.slots)
+      ? `${Math.round(a.pinned).toLocaleString()} / ${Math.round(a.slots).toLocaleString()}` : "—";
+    const ssdBytes = isNum(io.bytes_read) && isNum(io.stream_bytes)
+      ? io.bytes_read + io.stream_bytes
+      : (isNum(io.bytes_read) ? io.bytes_read : (isNum(io.stream_bytes) ? io.stream_bytes : null));
+    $("#e-ssd-read").textContent = ssdBytes != null ? fmtBytes(ssdBytes) : "—";
+    $("#e-io-stall").textContent = fmtMs(io.stall_ms);
+
+    // 04 SPECULATION
+    const sp = s.spec && typeof s.spec === "object" ? s.spec : {};
+    if (sp.active === true) {
+      $("#e-spec-status").textContent = isNum(sp.k) && sp.k > 0 ? `ACTIVE · K=${Math.round(sp.k)}` : "ACTIVE";
+    } else if (sp.enabled === true) {
+      $("#e-spec-status").textContent = isNum(sp.k) && sp.k > 0 ? `READY · K=${Math.round(sp.k)}` : "READY";
+    } else if (sp.enabled === false) {
+      $("#e-spec-status").textContent = "DISABLED";
+    } else {
+      $("#e-spec-status").textContent = "—";
+    }
+    $("#e-spec-steps").textContent = fmtInt(sp.steps);
+    $("#e-spec-drafts").textContent = isNum(sp.drafts_accepted) && isNum(sp.drafts_proposed)
+      ? `${Math.round(sp.drafts_accepted).toLocaleString()} / ${Math.round(sp.drafts_proposed).toLocaleString()}` : "—";
+    $("#e-spec-acc").textContent = isNum(sp.drafts_proposed) && sp.drafts_proposed > 0 && isNum(sp.drafts_accepted)
+      ? `${((100 * sp.drafts_accepted) / sp.drafts_proposed).toFixed(1)}%` : "—";
   } catch {
     $("#dot").className = "dot off"; $("#phase").textContent = "OFFLINE";
   }
