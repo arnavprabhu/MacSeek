@@ -4,14 +4,40 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MACSEEK</title>
+<script>
+try {
+  const p = JSON.parse(localStorage.getItem("macseek.prefs") || "{}");
+  if (p && (p.theme === "light" || p.theme === "dark")) document.documentElement.setAttribute("data-theme", p.theme);
+} catch {}
+</script>
 <style>
 :root {
+  color-scheme: light dark;
   --ink: #000;
   --paper: #fff;
   --mute: #6b6b6b;
+  --code-bg: #ececec;
   --rule: 2px solid var(--ink);
   --hair: 1px solid var(--ink);
   --mono: "Berkeley Mono", "JetBrains Mono", "IBM Plex Mono", "SF Mono", ui-monospace, Menlo, monospace;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ink: #fff;
+    --paper: #000;
+    --mute: #9a9a9a;
+    --code-bg: #1c1c1c;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ink: #fff;
+  --paper: #000;
+  --mute: #9a9a9a;
+  --code-bg: #1c1c1c;
 }
 * { box-sizing: border-box; border-radius: 0 !important; }
 html, body { height: 100%; margin: 0; }
@@ -40,7 +66,6 @@ header .acts button:hover, header .acts button[aria-pressed="true"] { background
 .dot.off { background: transparent; outline: var(--hair); }
 .dot.busy { animation: blink 0.8s steps(2, jump-none) infinite; }
 @keyframes blink { 50% { background: transparent; } }
-@media (prefers-reduced-motion: reduce) { .dot.busy { animation: none; } }
 
 /* ---------- layout ---------- */
 main { display: grid; grid-template-columns: 1fr 340px; min-height: 0; }
@@ -77,6 +102,7 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
 .progress { height: 6px; border: var(--hair); margin: 8px 0; position: relative; }
 .progress i { position: absolute; inset: 0 auto 0 0; background: var(--ink); }
 .cursor::after { content: "█"; animation: blink 0.8s steps(2, jump-none) infinite; margin-left: 1px; }
+@media (prefers-reduced-motion: reduce) { .dot.busy, .cursor::after { animation: none; } }
 .err { border: var(--rule); padding: 8px 12px; text-transform: uppercase; font-size: 12px; letter-spacing: .06em; }
 
 /* markdown */
@@ -84,7 +110,7 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
 .body h1, .body h2, .body h3, .body h4 { font-size: 14px; text-transform: uppercase; letter-spacing: .08em; margin: 1.2em 0 .5em;
   border-bottom: var(--hair); padding-bottom: 2px; }
 .body ul, .body ol { margin: 0 0 .8em; padding-left: 1.6em; }
-.body code { background: #ececec; padding: 0 3px; font-size: 13px; }
+.body code { background: var(--code-bg); padding: 0 3px; font-size: 13px; }
 .body pre { border: var(--hair); margin: 0 0 .8em; position: relative; }
 .body pre .lang { position: absolute; top: 0; right: 0; background: var(--ink); color: var(--paper); font-size: 10px;
   padding: 1px 6px; text-transform: uppercase; letter-spacing: .1em; }
@@ -119,12 +145,12 @@ aside h2 em { font-style: normal; padding: 4px 10px; color: var(--mute); }
 .field label small { text-transform: none; letter-spacing: 0; color: var(--mute); font-size: 10px; }
 .field input { border: none; padding: 6px 10px; width: 100%; text-align: right; outline: none; font-variant-numeric: tabular-nums; background: var(--paper); }
 .field input:focus, textarea.box:focus { background: var(--ink); color: var(--paper); }
-textarea.box { display: block; width: 100%; border: none; border-top: var(--hair); padding: 8px 10px; resize: vertical; min-height: 84px; outline: none; }
+textarea.box { display: block; width: 100%; border: none; border-top: var(--hair); padding: 8px 10px; resize: vertical; min-height: 84px; outline: none; background: var(--paper); }
 .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; border-top: var(--hair); }
 .seg button { border: none; border-right: var(--hair); background: var(--paper); padding: 7px 0; cursor: pointer; font-size: 11px;
   text-transform: uppercase; letter-spacing: .1em; }
 .seg button:last-child { border-right: none; }
-.seg button:hover { outline: 2px solid var(--ink); outline-offset: -4px; }
+.seg button:hover, .seg button:focus-visible { outline: 2px solid currentColor; outline-offset: -4px; }
 .seg button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
 .row-btns { display: grid; grid-template-columns: 1fr 1fr; border-top: var(--hair); }
 .row-btns button { border: none; background: var(--paper); padding: 8px; cursor: pointer; text-transform: uppercase; letter-spacing: .1em; font-size: 11px; }
@@ -171,12 +197,15 @@ code.api:hover { background: var(--ink); color: var(--paper); }
   </div>
   <aside id="settings">
     <section>
-      <h2><span>01</span><em>MODE</em></h2>
+      <h2><span>01</span><em>MODE · THEME</em></h2>
       <div class="seg" id="seg-mode">
         <button data-v="thinking">THINK</button><button data-v="chat">CHAT</button>
       </div>
       <div class="seg" id="seg-effort">
         <button data-v="low">LOW</button><button data-v="high">HIGH</button><button data-v="max">MAX</button>
+      </div>
+      <div class="seg" id="seg-theme" role="group" aria-label="Theme">
+        <button type="button" data-v="auto">AUTO</button><button type="button" data-v="light">LIGHT</button><button type="button" data-v="dark">DARK</button>
       </div>
     </section>
     <section>
@@ -225,9 +254,15 @@ const FIELDS = [
 const DEFAULTS = Object.fromEntries(FIELDS.map((f) => [f[0], f[3]]));
 const store = {
   get(k, d) { try { const v = localStorage.getItem("macseek." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { localStorage.setItem("macseek." + k, JSON.stringify(v)); },
+  set(k, v) { try { localStorage.setItem("macseek." + k, JSON.stringify(v)); } catch {} },
 };
-let prefs = Object.assign({ mode: "thinking", effort: "high", system: "", stop: "" }, DEFAULTS, store.get("prefs", {}));
+let prefs = Object.assign({ mode: "thinking", effort: "high", theme: "auto", system: "", stop: "" }, DEFAULTS, store.get("prefs", {}));
+if (prefs.theme !== "light" && prefs.theme !== "dark") prefs.theme = "auto";
+function applyTheme(t) {
+  const v = t === "light" || t === "dark" ? t : "auto";
+  if (v === "auto") document.documentElement.removeAttribute("data-theme");
+  else document.documentElement.setAttribute("data-theme", v);
+}
 let msgs = store.get("chat", []);   // {role, content, reasoning?, meta?}
 
 function renderFields() {
@@ -237,11 +272,12 @@ function renderFields() {
   for (const [k] of FIELDS) $("#f-" + k).addEventListener("input", (e) => { prefs[k] = e.target.value === "" ? "" : Number(e.target.value); savePrefs(); });
   $("#f-stop").value = prefs.stop;
   $("#system").value = prefs.system;
-  for (const seg of ["mode", "effort"])
+  applyTheme(prefs.theme);
+  for (const seg of ["mode", "effort", "theme"])
     document.querySelectorAll(`#seg-${seg} button`).forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.v === prefs[seg])));
 }
 function savePrefs() { store.set("prefs", prefs); }
-for (const seg of ["mode", "effort"])
+for (const seg of ["mode", "effort", "theme"])
   document.querySelectorAll(`#seg-${seg} button`).forEach((b) => b.addEventListener("click", () => { prefs[seg] = b.dataset.v; savePrefs(); renderFields(); }));
 $("#f-stop").addEventListener("input", (e) => { prefs.stop = e.target.value; savePrefs(); });
 $("#system").addEventListener("input", (e) => { prefs.system = e.target.value; savePrefs(); });
