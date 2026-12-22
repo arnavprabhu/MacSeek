@@ -106,6 +106,9 @@ form#composer { display: grid; grid-template-columns: 1fr auto; border-top: var(
 #send.stop:hover { background: var(--ink); color: var(--paper); }
 .hint { grid-column: 1 / -1; border-top: var(--hair); font-size: 10px; text-transform: uppercase; letter-spacing: .1em;
   color: var(--mute); padding: 4px 18px; display: flex; justify-content: space-between; }
+.composer-err { grid-column: 1 / -1; border-bottom: var(--hair); background: var(--ink); color: var(--paper);
+  padding: 6px 18px; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }
+.composer-err[hidden] { display: none; }
 
 /* ---------- settings ---------- */
 aside { overflow-y: auto; min-height: 0; }
@@ -114,18 +117,33 @@ aside h2 { margin: 0; font-size: 11px; text-transform: uppercase; letter-spacing
 aside h2 span { background: var(--ink); color: var(--paper); padding: 4px 10px; }
 aside h2 em { font-style: normal; padding: 4px 10px; color: var(--mute); }
 .field { display: grid; grid-template-columns: 1fr 88px; border-top: var(--hair); align-items: stretch; }
+.field.wide { grid-template-columns: auto 1fr; }
 .field label { padding: 6px 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; border-right: var(--hair);
-  display: flex; flex-direction: column; justify-content: center; }
+  display: flex; flex-direction: column; justify-content: center; white-space: nowrap; }
 .field label small { text-transform: none; letter-spacing: 0; color: var(--mute); font-size: 10px; }
-.field input { border: none; padding: 6px 10px; width: 100%; text-align: right; outline: none; font-variant-numeric: tabular-nums; background: var(--paper); }
+.field input { border: none; padding: 6px 10px; width: 100%; min-width: 0; text-align: right; outline: none; font-variant-numeric: tabular-nums; background: var(--paper); }
+.field input::placeholder { color: var(--mute); }
 .field input:focus, textarea.box:focus { background: var(--ink); color: var(--paper); }
-textarea.box { display: block; width: 100%; border: none; border-top: var(--hair); padding: 8px 10px; resize: vertical; min-height: 84px; outline: none; }
+.field input:focus::placeholder, textarea.box:focus::placeholder { color: #bbb; }
+textarea.box { display: block; width: 100%; border: none; border-top: var(--hair); padding: 8px 10px; resize: vertical; min-height: 84px; outline: none; background: var(--paper); }
+textarea.box.compact { min-height: 76px; font-size: 12px; line-height: 1.45; }
 .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; border-top: var(--hair); }
 .seg button { border: none; border-right: var(--hair); background: var(--paper); padding: 7px 0; cursor: pointer; font-size: 11px;
   text-transform: uppercase; letter-spacing: .1em; }
 .seg button:last-child { border-right: none; }
 .seg button:hover { outline: 2px solid var(--ink); outline-offset: -4px; }
 .seg button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
+.toggle-row { display: grid; grid-template-columns: 1fr 96px; border-top: var(--hair); align-items: stretch; }
+.toggle-row .tlabel { padding: 6px 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; border-right: var(--hair);
+  display: flex; align-items: center; }
+.toggle-row .seg { border-top: none; }
+.schema-box[hidden] { display: none; }
+.schema-bar { display: flex; align-items: stretch; justify-content: space-between; border-top: var(--hair); }
+.schema-status { padding: 5px 10px; font-size: 10px; text-transform: uppercase; letter-spacing: .1em; font-weight: 700; display: flex; align-items: center; }
+.schema-status.invalid { background: var(--ink); color: var(--paper); }
+.schema-bar button { border: none; border-left: var(--hair); background: var(--paper); padding: 5px 14px; cursor: pointer;
+  font-size: 10px; text-transform: uppercase; letter-spacing: .1em; }
+.schema-bar button:hover { background: var(--ink); color: var(--paper); }
 .row-btns { display: grid; grid-template-columns: 1fr 1fr; border-top: var(--hair); }
 .row-btns button { border: none; background: var(--paper); padding: 8px; cursor: pointer; text-transform: uppercase; letter-spacing: .1em; font-size: 11px; }
 .row-btns button + button { border-left: var(--hair); }
@@ -133,7 +151,7 @@ textarea.box { display: block; width: 100%; border: none; border-top: var(--hair
 .kv { display: grid; grid-template-columns: 1fr auto; border-top: var(--hair); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
 .kv span { padding: 5px 10px; } .kv span + span { font-variant-numeric: tabular-nums; font-weight: 700; }
 code.api { display: block; border-top: var(--hair); padding: 8px 10px; font-size: 11px; word-break: break-all; cursor: copy; }
-code.api:hover { background: var(--ink); color: var(--paper); }
+code.api:hover, code.api.copied { background: var(--ink); color: var(--paper); }
 
 @media (max-width: 860px) {
   main { grid-template-columns: 1fr; }
@@ -164,6 +182,7 @@ code.api:hover { background: var(--ink); color: var(--paper); }
   <div class="chat">
     <div id="log"></div>
     <form id="composer" autocomplete="off">
+      <div id="composer-err" class="composer-err" role="alert" hidden></div>
       <textarea id="input" rows="2" placeholder="Message — Enter to send, Shift+Enter for newline"></textarea>
       <button id="send" type="submit">SEND</button>
       <div class="hint"><span id="hint-left">READY</span><span>ENTER SEND · SHIFT+ENTER NEWLINE · ESC STOP</span></div>
@@ -173,24 +192,62 @@ code.api:hover { background: var(--ink); color: var(--paper); }
     <section>
       <h2><span>01</span><em>MODE</em></h2>
       <div class="seg" id="seg-mode">
-        <button data-v="thinking">THINK</button><button data-v="chat">CHAT</button>
+        <button type="button" data-v="thinking">THINK</button><button type="button" data-v="chat">CHAT</button>
       </div>
-      <div class="seg" id="seg-effort">
-        <button data-v="low">LOW</button><button data-v="high">HIGH</button><button data-v="max">MAX</button>
+      <div id="seg-effort">
+        <div class="seg">
+          <button type="button" data-v="none">NONE</button><button type="button" data-v="minimal">MIN</button><button type="button" data-v="low">LOW</button><button type="button" data-v="medium">MED</button>
+        </div>
+        <div class="seg">
+          <button type="button" data-v="high">HIGH</button><button type="button" data-v="xhigh">XHIGH</button><button type="button" data-v="max">MAX</button>
+        </div>
+      </div>
+      <div class="field">
+        <label for="f-budget">BUDGET<small>1-100</small></label>
+        <input id="f-budget" type="number" min="1" max="100" step="1" inputmode="numeric" placeholder="75">
+      </div>
+      <div class="toggle-row">
+        <div class="tlabel">DROP THINKING</div>
+        <div class="seg" id="seg-drop-thinking">
+          <button type="button" data-v="false">OFF</button><button type="button" data-v="true">ON</button>
+        </div>
       </div>
     </section>
     <section>
-      <h2><span>02</span><em>SYSTEM PROMPT</em></h2>
+      <h2><span>02</span><em>OUTPUT FORMAT</em></h2>
+      <div class="seg" id="seg-format">
+        <button type="button" data-v="text">TEXT</button><button type="button" data-v="json_object">JSON</button><button type="button" data-v="json_schema">SCHEMA</button>
+      </div>
+      <div id="schema-box" class="schema-box" hidden>
+        <div class="field wide">
+          <label for="schema-name">SCHEMA NAME</label>
+          <input id="schema-name" type="text" placeholder="response">
+        </div>
+        <textarea class="box compact" id="schema-body" rows="4" spellcheck="false" placeholder='{"type":"object","properties":{}}'></textarea>
+        <div class="schema-bar">
+          <span id="schema-status" class="schema-status">VALID</span>
+          <button type="button" id="schema-format">FORMAT</button>
+        </div>
+      </div>
+    </section>
+    <section>
+      <h2><span>03</span><em>SYSTEM PROMPT</em></h2>
       <textarea class="box" id="system" placeholder="Optional system prompt"></textarea>
     </section>
     <section>
-      <h2><span>03</span><em>SAMPLING</em></h2>
+      <h2><span>04</span><em>SAMPLING</em></h2>
       <div id="fields"></div>
-      <div class="field"><label>STOP<small>comma separated</small></label><input id="f-stop" type="text" placeholder="—" style="text-align:left"></div>
-      <div class="row-btns"><button id="resetdefaults">RESET DEFAULTS</button><button id="greedy">GREEDY</button></div>
+      <div class="field"><label for="f-stop">STOP<small>comma separated</small></label><input id="f-stop" type="text" placeholder="—" style="text-align:left"></div>
+      <div class="toggle-row">
+        <div class="tlabel">IGNORE EOS</div>
+        <div class="seg" id="seg-ignore-eos">
+          <button type="button" data-v="false">OFF</button><button type="button" data-v="true">ON</button>
+        </div>
+      </div>
+      <div class="row-btns"><button type="button" id="resetdefaults">RESET DEFAULTS</button><button type="button" id="greedy">GREEDY</button></div>
     </section>
     <section>
-      <h2><span>04</span><em>ENGINE</em></h2>
+      <h2><span>05</span><em>ENGINE</em></h2>
       <div class="kv"><span>Phase</span><span id="e-phase">—</span></div>
       <div class="kv"><span>Prefill</span><span id="e-prefill">—</span></div>
       <div class="kv"><span>Decode</span><span id="e-decode">—</span></div>
@@ -198,7 +255,7 @@ code.api:hover { background: var(--ink); color: var(--paper); }
       <div class="kv"><span>Requests</span><span id="e-req">—</span></div>
     </section>
     <section>
-      <h2><span>05</span><em>API · CLICK TO COPY</em></h2>
+      <h2><span>06</span><em>API · CLICK TO COPY</em></h2>
       <code class="api" id="api-base"></code>
       <code class="api" id="api-curl"></code>
     </section>
@@ -222,36 +279,211 @@ const FIELDS = [
   ["max_tokens", "Max tokens", "per reply", 4096, 1],
   ["seed", "Seed", "blank = random", "", 1],
 ];
-const DEFAULTS = Object.fromEntries(FIELDS.map((f) => [f[0], f[3]]));
+const PRESET_BUDGETS = { none: "—", minimal: "50", low: "50", medium: "75", high: "75", xhigh: "75", max: "100" };
+const DEFAULT_SCHEMA = '{"type":"object","properties":{}}';
+const DEFAULTS = Object.assign({
+  mode: "thinking",
+  effort: "high",
+  drop_thinking: false,
+  output_format: "text",
+  schema_name: "response",
+  schema_body: DEFAULT_SCHEMA,
+  ignore_eos: false,
+  system: "",
+  stop: "",
+}, Object.fromEntries(FIELDS.map((f) => [f[0], f[3]])));
 const store = {
   get(k, d) { try { const v = localStorage.getItem("macseek." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { localStorage.setItem("macseek." + k, JSON.stringify(v)); },
 };
-let prefs = Object.assign({ mode: "thinking", effort: "high", system: "", stop: "" }, DEFAULTS, store.get("prefs", {}));
+let prefs = Object.assign({}, DEFAULTS, store.get("prefs", {}));
+if (prefs.effort === "none") prefs.mode = "chat";
+else if (prefs.mode === "chat") prefs.effort = "none";
+let lastThinkEffort = prefs.effort !== "none" ? prefs.effort : "high";
 let msgs = store.get("chat", []);   // {role, content, reasoning?, meta?}
+
+function parseSchema() {
+  try {
+    const v = JSON.parse(prefs.schema_body);
+    if (v && typeof v === "object" && !Array.isArray(v)) return { ok: true, value: v };
+    return { ok: false, error: "Schema must be a JSON object" };
+  } catch {
+    return { ok: false, error: "Invalid JSON schema" };
+  }
+}
+
+function setComposerError(msg) {
+  const el = $("#composer-err");
+  if (!el) return;
+  if (msg) { el.textContent = msg; el.hidden = false; }
+  else { el.textContent = ""; el.hidden = true; }
+}
+
+function updateSchemaUI() {
+  const isSchema = prefs.output_format === "json_schema";
+  $("#schema-box").hidden = !isSchema;
+  const st = $("#schema-status");
+  if (!isSchema) { setComposerError(""); return; }
+  const res = parseSchema();
+  st.textContent = res.ok ? "VALID" : "INVALID JSON";
+  st.classList.toggle("invalid", !res.ok);
+  if (res.ok) setComposerError("");
+}
+
+function syncModeEffortUI() {
+  document.querySelectorAll("#seg-mode button").forEach((b) =>
+    b.setAttribute("aria-pressed", String(b.dataset.v === prefs.mode)));
+  document.querySelectorAll("#seg-effort button").forEach((b) =>
+    b.setAttribute("aria-pressed", String(typeof prefs.effort === "string" && b.dataset.v === prefs.effort)));
+  const budgetEl = $("#f-budget");
+  if (typeof prefs.effort === "number") {
+    if (document.activeElement !== budgetEl) budgetEl.value = String(prefs.effort);
+    budgetEl.placeholder = "1-100";
+  } else {
+    if (document.activeElement !== budgetEl) budgetEl.value = "";
+    budgetEl.placeholder = PRESET_BUDGETS[prefs.effort] || "75";
+  }
+  document.querySelectorAll("#seg-drop-thinking button").forEach((b) =>
+    b.setAttribute("aria-pressed", String(b.dataset.v === String(Boolean(prefs.drop_thinking)))));
+  document.querySelectorAll("#seg-format button").forEach((b) =>
+    b.setAttribute("aria-pressed", String(b.dataset.v === prefs.output_format)));
+  document.querySelectorAll("#seg-ignore-eos button").forEach((b) =>
+    b.setAttribute("aria-pressed", String(b.dataset.v === String(Boolean(prefs.ignore_eos)))));
+  updateSchemaUI();
+}
 
 function renderFields() {
   $("#fields").innerHTML = FIELDS.map(([k, label, sub, , step]) =>
     `<div class="field"><label for="f-${k}">${label}<small>${sub}</small></label>` +
     `<input id="f-${k}" type="number" step="${step}" value="${prefs[k]}"></div>`).join("");
-  for (const [k] of FIELDS) $("#f-" + k).addEventListener("input", (e) => { prefs[k] = e.target.value === "" ? "" : Number(e.target.value); savePrefs(); });
+  for (const [k] of FIELDS) $("#f-" + k).addEventListener("input", (e) => {
+    prefs[k] = e.target.value === "" ? "" : Number(e.target.value);
+    savePrefs();
+  });
   $("#f-stop").value = prefs.stop;
   $("#system").value = prefs.system;
-  for (const seg of ["mode", "effort"])
-    document.querySelectorAll(`#seg-${seg} button`).forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.v === prefs[seg])));
+  $("#schema-name").value = prefs.schema_name;
+  $("#schema-body").value = prefs.schema_body;
+  syncModeEffortUI();
+  updateCurl();
 }
-function savePrefs() { store.set("prefs", prefs); }
-for (const seg of ["mode", "effort"])
-  document.querySelectorAll(`#seg-${seg} button`).forEach((b) => b.addEventListener("click", () => { prefs[seg] = b.dataset.v; savePrefs(); renderFields(); }));
+function savePrefs() { store.set("prefs", prefs); updateCurl(); }
+
+document.querySelectorAll("#seg-mode button").forEach((b) => b.addEventListener("click", () => {
+  const v = b.dataset.v;
+  prefs.mode = v;
+  if (v === "chat") {
+    if (prefs.effort !== "none") lastThinkEffort = prefs.effort;
+    prefs.effort = "none";
+  } else if (prefs.effort === "none") {
+    prefs.effort = lastThinkEffort || "high";
+  }
+  syncModeEffortUI();
+  savePrefs();
+}));
+
+document.querySelectorAll("#seg-effort button").forEach((b) => b.addEventListener("click", () => {
+  const v = b.dataset.v;
+  prefs.effort = v;
+  if (v === "none") {
+    prefs.mode = "chat";
+  } else {
+    lastThinkEffort = v;
+    prefs.mode = "thinking";
+  }
+  $("#f-budget").value = "";
+  syncModeEffortUI();
+  savePrefs();
+}));
+
+$("#f-budget").addEventListener("input", (e) => {
+  const raw = e.target.value.trim();
+  if (raw === "") return;
+  if (/^\d+$/.test(raw)) {
+    const n = Number(raw);
+    if (n >= 1 && n <= 100) {
+      prefs.effort = n;
+      lastThinkEffort = n;
+      prefs.mode = "thinking";
+      syncModeEffortUI();
+      savePrefs();
+    }
+  }
+});
+
+$("#f-budget").addEventListener("blur", (e) => {
+  const raw = e.target.value.trim();
+  if (raw === "") {
+    if (typeof prefs.effort === "number") {
+      prefs.effort = "high";
+      lastThinkEffort = "high";
+      prefs.mode = "thinking";
+    }
+  } else {
+    const n = Number(raw);
+    if (Number.isFinite(n)) {
+      const clamped = Math.min(100, Math.max(1, Math.round(n)));
+      prefs.effort = clamped;
+      lastThinkEffort = clamped;
+      prefs.mode = "thinking";
+      e.target.value = String(clamped);
+    } else {
+      e.target.value = typeof prefs.effort === "number" ? String(prefs.effort) : "";
+    }
+  }
+  syncModeEffortUI();
+  savePrefs();
+});
+
+document.querySelectorAll("#seg-drop-thinking button").forEach((b) => b.addEventListener("click", () => {
+  prefs.drop_thinking = b.dataset.v === "true";
+  syncModeEffortUI();
+  savePrefs();
+}));
+
+document.querySelectorAll("#seg-format button").forEach((b) => b.addEventListener("click", () => {
+  prefs.output_format = b.dataset.v;
+  syncModeEffortUI();
+  savePrefs();
+}));
+
+$("#schema-name").addEventListener("input", (e) => { prefs.schema_name = e.target.value; savePrefs(); });
+$("#schema-body").addEventListener("input", (e) => { prefs.schema_body = e.target.value; updateSchemaUI(); savePrefs(); });
+$("#schema-format").addEventListener("click", () => {
+  const res = parseSchema();
+  if (!res.ok) { updateSchemaUI(); return; }
+  prefs.schema_body = JSON.stringify(res.value, null, 2);
+  $("#schema-body").value = prefs.schema_body;
+  updateSchemaUI();
+  savePrefs();
+});
+
+document.querySelectorAll("#seg-ignore-eos button").forEach((b) => b.addEventListener("click", () => {
+  prefs.ignore_eos = b.dataset.v === "true";
+  syncModeEffortUI();
+  savePrefs();
+}));
+
 $("#f-stop").addEventListener("input", (e) => { prefs.stop = e.target.value; savePrefs(); });
 $("#system").addEventListener("input", (e) => { prefs.system = e.target.value; savePrefs(); });
-$("#resetdefaults").addEventListener("click", () => { Object.assign(prefs, DEFAULTS); savePrefs(); renderFields(); });
+$("#resetdefaults").addEventListener("click", () => {
+  Object.assign(prefs, DEFAULTS);
+  lastThinkEffort = DEFAULTS.effort;
+  $("#f-budget").value = "";
+  setComposerError("");
+  savePrefs();
+  renderFields();
+});
 $("#greedy").addEventListener("click", () => { prefs.temperature = 0; savePrefs(); renderFields(); });
 $("#togglesettings").addEventListener("click", (e) => {
   const m = $("#main");
-  if (matchMedia("(max-width: 860px)").matches) m.classList.toggle("showsettings-mobile");
-  else m.classList.toggle("nosettings");
-  e.currentTarget.setAttribute("aria-pressed", String(!m.classList.contains("nosettings")));
+  if (matchMedia("(max-width: 860px)").matches) {
+    m.classList.toggle("showsettings-mobile");
+    e.currentTarget.setAttribute("aria-pressed", String(m.classList.contains("showsettings-mobile")));
+  } else {
+    m.classList.toggle("nosettings");
+    e.currentTarget.setAttribute("aria-pressed", String(!m.classList.contains("nosettings")));
+  }
 });
 
 // ---------- markdown (escape first, then a small safe subset) ----------
@@ -355,9 +587,9 @@ $("#log").addEventListener("click", async (e) => {
   const b = e.target.closest("button[data-act]"); if (!b || busy) return;
   const i = Number(b.dataset.i), act = b.dataset.act;
   if (act === "copy") { await navigator.clipboard.writeText(msgs[i].content || ""); b.textContent = "COPIED"; setTimeout(() => (b.textContent = "COPY"), 900); return; }
-  if (act === "del") { msgs.splice(i, 1); save(); render(); return; }
-  if (act === "edit") { $("#input").value = msgs[i].content; msgs.splice(i); save(); render(); $("#input").focus(); return; }
-  if (act === "regen") { msgs.splice(i); save(); render(); generate(); }
+  if (act === "del") { msgs.splice(i, 1); save(); render(); updateCurl(); return; }
+  if (act === "edit") { $("#input").value = msgs[i].content; msgs.splice(i); save(); render(); autosize(); updateCurl(); $("#input").focus(); return; }
+  if (act === "regen") { if (!validateBeforeSend()) return; msgs.splice(i); save(); render(); updateCurl(); generate(); }
 });
 
 // ---------- generation ----------
@@ -367,17 +599,50 @@ function setBusy(b) {
   const s = $("#send"); s.textContent = b ? "STOP" : "SEND"; s.classList.toggle("stop", b);
   $("#hint-left").textContent = b ? "GENERATING" : "READY";
 }
-function buildBody() {
+function validateBeforeSend() {
+  if (prefs.output_format === "json_schema") {
+    const res = parseSchema();
+    if (!res.ok) {
+      updateSchemaUI();
+      setComposerError("OUTPUT FORMAT ERROR · INVALID JSON SCHEMA — FIX SCHEMA OR SWITCH FORMAT");
+      return false;
+    }
+  }
+  setComposerError("");
+  return true;
+}
+function buildBody(forCurl = false) {
   const out = [];
   if (prefs.system.trim()) out.push({ role: "system", content: prefs.system });
   for (const m of msgs) if (m.content || m.role === "user") out.push({ role: m.role, content: m.content });
+  if (forCurl) {
+    const draft = $("#input") ? $("#input").value : "";
+    if (draft.trim()) out.push({ role: "user", content: draft });
+    else if (!out.some((m) => m.role === "user")) out.push({ role: "user", content: "hi" });
+  }
   const body = {
-    model: "macseek", messages: out, stream: true, stream_options: { include_usage: true },
-    chat_template_kwargs: { thinking_mode: prefs.mode }, reasoning_effort: prefs.effort,
+    model: "macseek",
+    messages: out,
+    stream: true,
+    stream_options: { include_usage: true },
+    chat_template_kwargs: { thinking_mode: prefs.mode, drop_thinking: Boolean(prefs.drop_thinking) },
+    reasoning_effort: prefs.effort,
   };
+  if (prefs.output_format === "json_object") {
+    body.response_format = { type: "json_object" };
+  } else if (prefs.output_format === "json_schema") {
+    const res = parseSchema();
+    if (res.ok) {
+      body.response_format = {
+        type: "json_schema",
+        json_schema: { name: prefs.schema_name.trim() || "response", schema: res.value },
+      };
+    }
+  }
   for (const [k] of FIELDS) if (prefs[k] !== "" && prefs[k] != null && !Number.isNaN(prefs[k])) body[k] = prefs[k];
   const stop = prefs.stop.split(",").map((s) => s.trim()).filter(Boolean);
   if (stop.length) body.stop = stop;
+  if (prefs.ignore_eos) body.ignore_eos = true;
   return body;
 }
 async function generate() {
@@ -428,24 +693,25 @@ async function generate() {
     clearInterval(poll); delete a.progress; delete a.progressPct;
     a.meta = Object.assign(a.meta || {}, { ttft: first });
     if (!a.reasoning) delete a.reasoning;
-    setBusy(false); ctrl = null; save(); render(); refreshStats();
+    setBusy(false); ctrl = null; save(); render(); updateCurl(); refreshStats();
   }
 }
 $("#composer").addEventListener("submit", (e) => {
   e.preventDefault();
   if (busy) { ctrl && ctrl.abort(); return; }
   const text = $("#input").value; if (!text.trim()) return;
-  msgs.push({ role: "user", content: text }); $("#input").value = ""; autosize(); save(); generate();
+  if (!validateBeforeSend()) return;
+  msgs.push({ role: "user", content: text }); $("#input").value = ""; autosize(); save(); updateCurl(); generate();
 });
 const input = $("#input");
 function autosize() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, innerHeight * 0.4) + "px"; }
-input.addEventListener("input", autosize);
+input.addEventListener("input", () => { autosize(); updateCurl(); });
 input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#composer").requestSubmit(); } });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && busy) ctrl && ctrl.abort();
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); $("#newchat").click(); }
 });
-$("#newchat").addEventListener("click", () => { if (busy) return; msgs = []; save(); render(); input.focus(); });
+$("#newchat").addEventListener("click", () => { if (busy) return; msgs = []; save(); render(); updateCurl(); input.focus(); });
 
 // ---------- engine status ----------
 async function refreshStats() {
@@ -470,9 +736,32 @@ async function refreshStats() {
 setInterval(refreshStats, 1500);
 
 // ---------- API box ----------
+function updateCurl() {
+  const el = $("#api-curl");
+  if (!el) return;
+  const payload = JSON.stringify(buildBody(true)).replace(/'/g, "'\\''");
+  const cmd = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json' -d '${payload}'`;
+  el.dataset.copy = cmd;
+  if (!el.classList.contains("copied")) el.textContent = cmd;
+}
 $("#api-base").textContent = BASE + "/v1";
-$("#api-curl").textContent = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"macseek","messages":[{"role":"user","content":"hi"}]}'`;
-document.querySelectorAll("code.api").forEach((c) => c.addEventListener("click", () => navigator.clipboard.writeText(c.textContent)));
+$("#api-base").dataset.copy = BASE + "/v1";
+document.querySelectorAll("code.api").forEach((c) => {
+  let timer = null;
+  c.addEventListener("click", () => {
+    const val = c.dataset.copy || c.textContent;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(val).catch(() => {});
+    }
+    c.classList.add("copied");
+    c.textContent = "COPIED";
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      c.classList.remove("copied");
+      c.textContent = c.dataset.copy || val;
+    }, 900);
+  });
+});
 
 renderFields(); render(); refreshStats(); autosize(); input.focus();
 </script>
