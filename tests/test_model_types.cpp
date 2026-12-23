@@ -65,39 +65,79 @@ void write_synth_gguf(const std::string& path, const std::vector<TensorSpec>& sp
   CHECK(out.good());
 }
 
-std::vector<TensorSpec> make_valid_two_layer_specs() {
+void add_layer_specs(std::vector<TensorSpec>& s, const ds41::Config& cfg, int l, GType lin, GType sh, GType rg,
+                     GType ru, GType rd, bool with_vl_bias) {
+  auto n = [&](const char* suf) { return "blk." + std::to_string(l) + "." + suf; };
+  s.push_back({n("attn_q_a.weight"), lin});
+  s.push_back({n("attn_q_b.weight"), lin});
+  s.push_back({n("attn_kv.weight"), lin});
+  s.push_back({n("attn_output_a.weight"), lin});
+  s.push_back({n("attn_output_b.weight"), lin});
+
+  for (const char* f32 : {"attn_norm.weight", "ffn_norm.weight", "attn_q_a_norm.weight", "attn_kv_a_norm.weight",
+                          "attn_sinks.weight", "ffn_gate_inp.weight", "exp_probs_b.bias", "hc_attn_fn.weight",
+                          "hc_attn_scale.weight", "hc_attn_base.weight", "hc_ffn_fn.weight", "hc_ffn_scale.weight",
+                          "hc_ffn_base.weight"}) {
+    s.push_back({n(f32), GType::F32});
+  }
+  if (with_vl_bias) s.push_back({n("exp_probs_b_vl.bias"), GType::F32});
+
+  s.push_back({n("ffn_gate_shexp.weight"), sh});
+  s.push_back({n("ffn_up_shexp.weight"), sh});
+  s.push_back({n("ffn_down_shexp.weight"), sh});
+  s.push_back({n("ffn_gate_exps.weight"), rg});
+  s.push_back({n("ffn_up_exps.weight"), ru});
+  s.push_back({n("ffn_down_exps.weight"), rd});
+
+  if (cfg.is_kv_source(l)) {
+    s.push_back({n("attn_compressor_kv.weight"), GType::BF16});
+    if (l < (int)cfg.compress_ratio.size() && cfg.compress_ratio[l] > 1) {
+      s.push_back({n("attn_compressor_gate.weight"), GType::BF16});
+    }
+    s.push_back({n("attn_compressor_norm.weight"), GType::F32});
+    s.push_back({n("indexer.attn_k.weight"), GType::Q8_0});
+    s.push_back({n("indexer.k_norm.weight"), GType::F32});
+  }
+  if (cfg.is_index_source(l)) {
+    s.push_back({n("indexer.attn_q_b.weight"), GType::BF16});
+    s.push_back({n("indexer.proj.weight"), GType::BF16});
+  }
+  if (cfg.is_engram(l)) {
+    s.push_back({n("engram_kv.weight"), GType::Q6_K});
+    s.push_back({n("engram_gate.weight"), GType::F32});
+  }
+}
+
+std::vector<TensorSpec> make_valid_three_layer_specs() {
+  const ds41::Config cfg;
   std::vector<TensorSpec> s = {
       {"token_embd.weight", GType::Q8_0},
       {"per_layer_token_embd.weight", GType::IQ4_NL},
       {"output.weight", GType::Q6_K},
+      {"output_norm.weight", GType::F32},
   };
-  auto add_layer = [&](int l, GType lin, GType sh, GType rg, GType ru, GType rd, bool with_opt) {
-    auto n = [&](const char* suf) { return "blk." + std::to_string(l) + "." + suf; };
-    s.push_back({n("attn_q_a.weight"), lin});
-    s.push_back({n("attn_q_b.weight"), lin});
-    s.push_back({n("attn_kv.weight"), lin});
-    s.push_back({n("attn_output_a.weight"), lin});
-    s.push_back({n("attn_output_b.weight"), lin});
-    s.push_back({n("ffn_gate_inp.weight"), GType::F32});
-    s.push_back({n("ffn_gate_shexp.weight"), sh});
-    s.push_back({n("ffn_up_shexp.weight"), sh});
-    s.push_back({n("ffn_down_shexp.weight"), sh});
-    s.push_back({n("ffn_gate_exps.weight"), rg});
-    s.push_back({n("ffn_up_exps.weight"), ru});
-    s.push_back({n("ffn_down_exps.weight"), rd});
-    if (with_opt) {
-      s.push_back({n("attn_compressor_kv.weight"), GType::BF16});
-      s.push_back({n("attn_compressor_gate.weight"), GType::BF16});
-      s.push_back({n("indexer.attn_q_b.weight"), GType::BF16});
-      s.push_back({n("indexer.proj.weight"), GType::BF16});
-      s.push_back({n("indexer.attn_k.weight"), GType::Q8_0});
-      s.push_back({n("engram_kv.weight"), GType::Q6_K});
-    }
+  // Layer 0: plain layer, mimics UD-IQ1_M L20..L26 (IQ2_XXS gate/up + IQ2_S down, Q8_0 shared, VL bias present).
+  add_layer_specs(s, cfg, 0, GType::Q6_K, GType::Q8_0, GType::IQ2_XXS, GType::IQ2_XXS, GType::IQ2_S, true);
+  // Layer 1: Engram layer, IQ3_XXS/IQ3_S routed, BF16 shared, optional VL bias omitted.
+  add_layer_specs(s, cfg, 1, GType::Q5_K, GType::BF16, GType::IQ3_XXS, GType::IQ3_XXS, GType::IQ3_S, false);
+  // Layer 2: ratio-2 KV-source + Index-source layer, IQ1_S/IQ2_XXS routed, Q6_K shared.
+  add_layer_specs(s, cfg, 2, GType::Q6_K, GType::Q6_K, GType::IQ1_S, GType::IQ1_S, GType::IQ2_XXS, true);
+  return s;
+}
+
+std::vector<TensorSpec> make_valid_full_specs() {
+  const ds41::Config cfg;
+  std::vector<TensorSpec> s = {
+      {"token_embd.weight", GType::Q6_K},
+      {"per_layer_token_embd.weight", GType::IQ4_NL},
+      {"output.weight", GType::Q6_K},
+      {"output_norm.weight", GType::F32},
   };
-  // Layer 0 mimics UD-IQ1_M L20..L26 (IQ2_XXS gate/up + IQ2_S down, Q8_0 shared, optional tensors present).
-  add_layer(0, GType::Q6_K, GType::Q8_0, GType::IQ2_XXS, GType::IQ2_XXS, GType::IQ2_S, true);
-  // Layer 1 tests IQ3_XXS/IQ3_S routed and BF16 shared without optional tensors.
-  add_layer(1, GType::Q5_K, GType::BF16, GType::IQ3_XXS, GType::IQ3_XXS, GType::IQ3_S, false);
+  for (int l = 0; l < cfg.n_layers; l++) {
+    add_layer_specs(s, cfg, l, l < 27 ? GType::Q6_K : GType::Q5_K,
+                    (l >= 14 && l < 27) ? GType::Q8_0 : GType::Q6_K, GType::IQ1_S, GType::IQ1_S,
+                    l < 20 ? GType::IQ1_S : GType::IQ2_XXS, (l % 2) == 0);
+  }
   return s;
 }
 
@@ -211,98 +251,98 @@ void test_validate_gguf_types() {
     return ds41::validate_gguf_types(g, n_layers, err, &eg);
   };
 
-  // 1. Valid 2-layer layout passes (including IQ2_S, IQ3_XXS, IQ3_S, BF16 shared) and clears stale error string.
+  // 1. Valid 3-layer layout passes (plain L0, Engram L1 without VL bias, KV/Index source L2) and clears stale error.
   {
-    auto specs = make_valid_two_layer_specs();
+    auto specs = make_valid_three_layer_specs();
     std::string err = "stale";
-    CHECK(run(specs, 2, &err));
+    CHECK(run(specs, 3, &err));
     CHECK(err.empty());
-    CHECK(run(specs, 2, nullptr));
+    CHECK(run(specs, 3, nullptr));
   }
 
   // 1b. Q1_0 routed experts pass.
   {
-    auto specs = make_valid_two_layer_specs();
+    auto specs = make_valid_three_layer_specs();
     set_type(specs, "blk.1.ffn_gate_exps.weight", GType::Q1_0);
     set_type(specs, "blk.1.ffn_up_exps.weight", GType::Q1_0);
     set_type(specs, "blk.1.ffn_down_exps.weight", GType::Q1_0);
     std::string err;
-    CHECK(run(specs, 2, &err));
+    CHECK(run(specs, 3, &err));
   }
 
   // 2. Invalid layer count fails.
   {
-    auto specs = make_valid_two_layer_specs();
+    auto specs = make_valid_three_layer_specs();
     std::string err;
     CHECK(!run(specs, 0, &err));
     CHECK(!err.empty());
   }
 
-  // 3. Valid indexer.attn_k variants (BF16, Q8_0, F16, F32) all pass.
+  // 3. Valid indexer.attn_k variants (BF16, Q8_0, F16, F32) all pass on KV-source layer 2.
   for (GType t : {GType::BF16, GType::Q8_0, GType::F16, GType::F32}) {
-    auto specs = make_valid_two_layer_specs();
-    set_type(specs, "blk.0.indexer.attn_k.weight", t);
+    auto specs = make_valid_three_layer_specs();
+    set_type(specs, "blk.2.indexer.attn_k.weight", t);
     std::string err;
-    CHECK(run(specs, 2, &err));
+    CHECK(run(specs, 3, &err));
   }
 
   // 4. Valid token_embd and per_layer_token_embd variants all pass.
   for (GType t : {GType::Q6_K, GType::Q5_K, GType::Q8_0, GType::BF16, GType::F16}) {
-    auto specs = make_valid_two_layer_specs();
+    auto specs = make_valid_three_layer_specs();
     set_type(specs, "token_embd.weight", t);
     std::string err;
-    CHECK(run(specs, 2, &err));
+    CHECK(run(specs, 3, &err));
   }
   for (GType t : {GType::IQ4_NL, GType::Q4_K, GType::Q3_K, GType::Q2_K, GType::Q5_K, GType::Q6_K, GType::Q8_0,
                   GType::BF16, GType::F8_E4M3}) {
-    auto specs = make_valid_two_layer_specs();
+    auto specs = make_valid_three_layer_specs();
     set_type(specs, "per_layer_token_embd.weight", t);
     std::string err;
-    CHECK(run(specs, 2, &err));
+    CHECK(run(specs, 3, &err));
   }
 
   // 5. External Engram GGUF: missing without engram_g fails; valid in engram_g passes; unsupported/missing fails.
   {
-    auto specs = make_valid_two_layer_specs();
+    auto specs = make_valid_three_layer_specs();
     erase_tensor(specs, "per_layer_token_embd.weight");
     std::string err;
-    CHECK(!run(specs, 2, &err));
+    CHECK(!run(specs, 3, &err));
     CHECK(contains(err, "per_layer_token_embd.weight"));
 
     std::vector<TensorSpec> valid_eng = {{"per_layer_token_embd.weight", GType::F8_E4M3}};
-    CHECK(run_ext(specs, valid_eng, 2, &err));
+    CHECK(run_ext(specs, valid_eng, 3, &err));
     CHECK(err.empty());
 
     std::vector<TensorSpec> bad_eng = {{"per_layer_token_embd.weight", GType::IQ4_XS}};
-    CHECK(!run_ext(specs, bad_eng, 2, &err));
+    CHECK(!run_ext(specs, bad_eng, 3, &err));
     CHECK(contains(err, "per_layer_token_embd.weight"));
     CHECK(contains(err, "IQ4_XS"));
     CHECK(contains(err, "23"));
 
     std::vector<TensorSpec> empty_eng = {{"other.weight", GType::F32}};
-    CHECK(!run_ext(specs, empty_eng, 2, &err));
+    CHECK(!run_ext(specs, empty_eng, 3, &err));
     CHECK(contains(err, "per_layer_token_embd.weight"));
   }
 
   // 6. Unsupported routed down expert (IQ4_XS = 23).
   {
-    auto specs = make_valid_two_layer_specs();
+    auto specs = make_valid_three_layer_specs();
     set_type(specs, "blk.0.ffn_down_exps.weight", GType::IQ4_XS);
     std::string err;
-    CHECK(!run(specs, 2, &err));
+    CHECK(!run(specs, 3, &err));
     CHECK(contains(err, "blk.0.ffn_down_exps.weight"));
     CHECK(contains(err, "IQ4_XS"));
     CHECK(contains(err, "23"));
-    CHECK(!run(specs, 2, nullptr));
+    CHECK(!run(specs, 3, nullptr));
   }
 
   // 7. Unsupported routed gate/up expert (IQ4_NL = 20).
   {
-    auto specs = make_valid_two_layer_specs();
+    auto specs = make_valid_three_layer_specs();
     set_type(specs, "blk.1.ffn_gate_exps.weight", GType::IQ4_NL);
     set_type(specs, "blk.1.ffn_up_exps.weight", GType::IQ4_NL);
     std::string err;
-    CHECK(!run(specs, 2, &err));
+    CHECK(!run(specs, 3, &err));
     CHECK(contains(err, "blk.1.ffn_gate_exps.weight"));
     CHECK(contains(err, "IQ4_NL"));
     CHECK(contains(err, "20"));
@@ -310,10 +350,10 @@ void test_validate_gguf_types() {
 
   // 8. Shared-only types used in routed expert (Q8_0 = 8, BF16 = 30).
   for (GType t : {GType::Q8_0, GType::BF16}) {
-    auto specs = make_valid_two_layer_specs();
+    auto specs = make_valid_three_layer_specs();
     set_type(specs, "blk.0.ffn_down_exps.weight", t);
     std::string err;
-    CHECK(!run(specs, 2, &err));
+    CHECK(!run(specs, 3, &err));
     CHECK(contains(err, "blk.0.ffn_down_exps.weight"));
     CHECK(contains(err, ms::type_name(t)));
     CHECK(contains(err, std::to_string((unsigned)t)));
@@ -321,11 +361,11 @@ void test_validate_gguf_types() {
 
   // 9. Mismatched routed gate vs up (IQ1_S vs IQ2_S).
   {
-    auto specs = make_valid_two_layer_specs();
+    auto specs = make_valid_three_layer_specs();
     set_type(specs, "blk.0.ffn_gate_exps.weight", GType::IQ1_S);
     set_type(specs, "blk.0.ffn_up_exps.weight", GType::IQ2_S);
     std::string err;
-    CHECK(!run(specs, 2, &err));
+    CHECK(!run(specs, 3, &err));
     CHECK(contains(err, "blk.0.ffn_gate_exps.weight"));
     CHECK(contains(err, "blk.0.ffn_up_exps.weight"));
     CHECK(contains(err, "IQ1_S"));
@@ -334,12 +374,12 @@ void test_validate_gguf_types() {
 
   // 10. Unsupported shared expert (IQ2_S = 22).
   {
-    auto specs = make_valid_two_layer_specs();
+    auto specs = make_valid_three_layer_specs();
     set_type(specs, "blk.0.ffn_gate_shexp.weight", GType::IQ2_S);
     set_type(specs, "blk.0.ffn_up_shexp.weight", GType::IQ2_S);
     set_type(specs, "blk.0.ffn_down_shexp.weight", GType::IQ2_S);
     std::string err;
-    CHECK(!run(specs, 2, &err));
+    CHECK(!run(specs, 3, &err));
     CHECK(contains(err, "blk.0.ffn_gate_shexp.weight"));
     CHECK(contains(err, "IQ2_S"));
     CHECK(contains(err, "22"));
@@ -347,19 +387,19 @@ void test_validate_gguf_types() {
 
   // 11. Mismatched shared expert types (gate/up Q8_0, down Q5_K; and gate Q8_0, up Q6_K).
   {
-    auto specs = make_valid_two_layer_specs();
+    auto specs = make_valid_three_layer_specs();
     set_type(specs, "blk.0.ffn_down_shexp.weight", GType::Q5_K);
     std::string err;
-    CHECK(!run(specs, 2, &err));
+    CHECK(!run(specs, 3, &err));
     CHECK(contains(err, "blk.0.ffn_down_shexp.weight"));
     CHECK(contains(err, "Q8_0"));
     CHECK(contains(err, "Q5_K"));
   }
   {
-    auto specs = make_valid_two_layer_specs();
+    auto specs = make_valid_three_layer_specs();
     set_type(specs, "blk.0.ffn_up_shexp.weight", GType::Q6_K);
     std::string err;
-    CHECK(!run(specs, 2, &err));
+    CHECK(!run(specs, 3, &err));
     CHECK(contains(err, "blk.0.ffn_up_shexp.weight"));
     CHECK(contains(err, "Q8_0"));
     CHECK(contains(err, "Q6_K"));
@@ -367,10 +407,10 @@ void test_validate_gguf_types() {
 
   // 12. Unsupported token_embd.weight (Q4_K = 12).
   {
-    auto specs = make_valid_two_layer_specs();
+    auto specs = make_valid_three_layer_specs();
     set_type(specs, "token_embd.weight", GType::Q4_K);
     std::string err;
-    CHECK(!run(specs, 2, &err));
+    CHECK(!run(specs, 3, &err));
     CHECK(contains(err, "token_embd.weight"));
     CHECK(contains(err, "Q4_K"));
     CHECK(contains(err, "12"));
@@ -378,10 +418,10 @@ void test_validate_gguf_types() {
 
   // 13. Unsupported per_layer_token_embd.weight (Q1_0 = 41).
   {
-    auto specs = make_valid_two_layer_specs();
+    auto specs = make_valid_three_layer_specs();
     set_type(specs, "per_layer_token_embd.weight", GType::Q1_0);
     std::string err;
-    CHECK(!run(specs, 2, &err));
+    CHECK(!run(specs, 3, &err));
     CHECK(contains(err, "per_layer_token_embd.weight"));
     CHECK(contains(err, "Q1_0"));
     CHECK(contains(err, "41"));
@@ -389,18 +429,18 @@ void test_validate_gguf_types() {
 
   // 14. Unsupported dense linear weights: output.weight (IQ4_XS) and attn_q_b (Q4_0, no matmul kernel).
   {
-    auto specs = make_valid_two_layer_specs();
+    auto specs = make_valid_three_layer_specs();
     set_type(specs, "output.weight", GType::IQ4_XS);
     std::string err;
-    CHECK(!run(specs, 2, &err));
+    CHECK(!run(specs, 3, &err));
     CHECK(contains(err, "output.weight"));
     CHECK(contains(err, "IQ4_XS"));
   }
   {
-    auto specs = make_valid_two_layer_specs();
+    auto specs = make_valid_three_layer_specs();
     set_type(specs, "blk.0.attn_q_b.weight", GType::Q4_0);
     std::string err;
-    CHECK(!run(specs, 2, &err));
+    CHECK(!run(specs, 3, &err));
     CHECK(contains(err, "blk.0.attn_q_b.weight"));
     CHECK(contains(err, "Q4_0"));
     CHECK(contains(err, "2"));
@@ -409,71 +449,125 @@ void test_validate_gguf_types() {
   // 15. Dense linear weights accept all q_mv_b types and reject IQ* / Q1_0 types (no q_mv_b verify kernel).
   for (GType t : {GType::F32, GType::F16, GType::BF16, GType::Q8_0, GType::Q2_K, GType::Q3_K, GType::Q4_K,
                   GType::Q5_K, GType::Q6_K, GType::MXFP4}) {
-    auto specs = make_valid_two_layer_specs();
+    auto specs = make_valid_three_layer_specs();
     set_type(specs, "blk.0.attn_q_a.weight", t);
     std::string err;
-    CHECK(run(specs, 2, &err));
+    CHECK(run(specs, 3, &err));
   }
   for (GType t : {GType::IQ1_S, GType::IQ1_M, GType::IQ2_XXS, GType::IQ2_XS, GType::IQ2_S, GType::IQ3_XXS,
                   GType::IQ3_S, GType::Q1_0}) {
-    auto specs = make_valid_two_layer_specs();
+    auto specs = make_valid_three_layer_specs();
     set_type(specs, "blk.0.attn_q_a.weight", t);
     std::string err;
-    CHECK(!run(specs, 2, &err));
+    CHECK(!run(specs, 3, &err));
     CHECK(contains(err, "blk.0.attn_q_a.weight"));
     CHECK(contains(err, ms::type_name(t)));
     CHECK(contains(err, std::to_string((unsigned)t)));
   }
   {
-    auto specs = make_valid_two_layer_specs();
+    auto specs = make_valid_three_layer_specs();
     set_type(specs, "output.weight", GType::IQ2_S);
     std::string err;
-    CHECK(!run(specs, 2, &err));
+    CHECK(!run(specs, 3, &err));
     CHECK(contains(err, "output.weight"));
     CHECK(contains(err, "IQ2_S"));
     CHECK(contains(err, "22"));
   }
 
-  // 16. Unsupported optional dense linear weights (engram_kv = IQ4_XS, IQ2_S, Q1_0).
+  // 16. Unsupported source-layer dense linear weights (engram_kv = IQ4_XS, IQ2_S, Q1_0 on Engram layer 1).
   for (GType t : {GType::IQ4_XS, GType::IQ2_S, GType::Q1_0}) {
-    auto specs = make_valid_two_layer_specs();
-    set_type(specs, "blk.0.engram_kv.weight", t);
+    auto specs = make_valid_three_layer_specs();
+    set_type(specs, "blk.1.engram_kv.weight", t);
     std::string err;
-    CHECK(!run(specs, 2, &err));
-    CHECK(contains(err, "blk.0.engram_kv.weight"));
+    CHECK(!run(specs, 3, &err));
+    CHECK(contains(err, "blk.1.engram_kv.weight"));
     CHECK(contains(err, ms::type_name(t)));
     CHECK(contains(err, std::to_string((unsigned)t)));
   }
 
-  // 17. Unsupported indexer.attn_k.weight (Q6_K = 14).
+  // 17. Unsupported indexer.attn_k.weight (Q6_K = 14) on KV-source layer 2.
   {
-    auto specs = make_valid_two_layer_specs();
-    set_type(specs, "blk.0.indexer.attn_k.weight", GType::Q6_K);
+    auto specs = make_valid_three_layer_specs();
+    set_type(specs, "blk.2.indexer.attn_k.weight", GType::Q6_K);
     std::string err;
-    CHECK(!run(specs, 2, &err));
-    CHECK(contains(err, "blk.0.indexer.attn_k.weight"));
+    CHECK(!run(specs, 3, &err));
+    CHECK(contains(err, "blk.2.indexer.attn_k.weight"));
     CHECK(contains(err, "Q6_K"));
     CHECK(contains(err, "14"));
   }
 
-  // 18. Unsupported ffn_gate_inp.weight (BF16 = 30).
-  {
-    auto specs = make_valid_two_layer_specs();
-    set_type(specs, "blk.0.ffn_gate_inp.weight", GType::BF16);
+  // 18. Unsupported non-F32 types across every raw-F32 role (norms, HC weights, sinks, router, biases, Engram gate).
+  for (const char* name : {"output_norm.weight", "blk.0.attn_norm.weight", "blk.0.ffn_norm.weight",
+                           "blk.0.attn_q_a_norm.weight", "blk.0.attn_kv_a_norm.weight", "blk.0.attn_sinks.weight",
+                           "blk.0.ffn_gate_inp.weight", "blk.0.exp_probs_b.bias", "blk.0.exp_probs_b_vl.bias",
+                           "blk.0.hc_attn_fn.weight", "blk.0.hc_attn_scale.weight", "blk.0.hc_attn_base.weight",
+                           "blk.0.hc_ffn_fn.weight", "blk.0.hc_ffn_scale.weight", "blk.0.hc_ffn_base.weight",
+                           "blk.1.engram_gate.weight", "blk.2.attn_compressor_norm.weight",
+                           "blk.2.indexer.k_norm.weight"}) {
+    auto specs = make_valid_three_layer_specs();
+    set_type(specs, name, GType::BF16);
     std::string err;
-    CHECK(!run(specs, 2, &err));
-    CHECK(contains(err, "blk.0.ffn_gate_inp.weight"));
+    CHECK(!run(specs, 3, &err));
+    CHECK(contains(err, name));
     CHECK(contains(err, "BF16"));
     CHECK(contains(err, "30"));
   }
 
-  // 19. Missing required tensor (blk.1.ffn_down_exps.weight).
-  {
-    auto specs = make_valid_two_layer_specs();
-    erase_tensor(specs, "blk.1.ffn_down_exps.weight");
+  // 19. Missing required tensors (MoE, raw F32, and source-layer projections/norms).
+  for (const char* name : {"blk.1.ffn_down_exps.weight", "output_norm.weight", "blk.0.attn_norm.weight",
+                           "blk.0.hc_attn_fn.weight", "blk.0.exp_probs_b.bias", "blk.1.engram_kv.weight",
+                           "blk.1.engram_gate.weight", "blk.2.attn_compressor_kv.weight",
+                           "blk.2.attn_compressor_gate.weight", "blk.2.attn_compressor_norm.weight",
+                           "blk.2.indexer.attn_k.weight", "blk.2.indexer.k_norm.weight",
+                           "blk.2.indexer.attn_q_b.weight", "blk.2.indexer.proj.weight"}) {
+    auto specs = make_valid_three_layer_specs();
+    erase_tensor(specs, name);
     std::string err;
-    CHECK(!run(specs, 2, &err));
-    CHECK(contains(err, "blk.1.ffn_down_exps.weight"));
+    CHECK(!run(specs, 3, &err));
+    CHECK(contains(err, name));
+  }
+
+  // 20. Optional tensors present on non-source layers still have their types validated.
+  {
+    auto specs = make_valid_three_layer_specs();
+    specs.push_back({"blk.0.attn_compressor_gate.weight", GType::IQ4_XS});
+    std::string err;
+    CHECK(!run(specs, 3, &err));
+    CHECK(contains(err, "blk.0.attn_compressor_gate.weight"));
+    CHECK(contains(err, "IQ4_XS"));
+  }
+  {
+    auto specs = make_valid_three_layer_specs();
+    specs.push_back({"blk.0.engram_gate.weight", GType::F16});
+    std::string err;
+    CHECK(!run(specs, 3, &err));
+    CHECK(contains(err, "blk.0.engram_gate.weight"));
+    CHECK(contains(err, "F16"));
+  }
+
+  // 21. Full 40-layer DeepSeek-V4.1-Flash layout passes (ratio-1 layer 20 omits attn_compressor_gate.weight;
+  // index-only layers 24/28/32/36 omit compressor/indexer.attn_k/k_norm) and rejects missing index-only projections.
+  {
+    auto specs = make_valid_full_specs();
+    std::string err;
+    CHECK(run(specs, 40, &err));
+    CHECK(err.empty());
+
+    // Present optional attn_compressor_gate on ratio-1 layer 20 is validated if present.
+    auto bad_l20_gate = specs;
+    bad_l20_gate.push_back({"blk.20.attn_compressor_gate.weight", GType::IQ2_S});
+    CHECK(!run(bad_l20_gate, 40, &err));
+    CHECK(contains(err, "blk.20.attn_compressor_gate.weight"));
+    CHECK(contains(err, "IQ2_S"));
+
+    // Missing required indexer projection on index-only source layer 24 fails.
+    for (const char* name : {"blk.24.indexer.attn_q_b.weight", "blk.24.indexer.proj.weight",
+                             "blk.20.attn_compressor_kv.weight", "blk.14.engram_kv.weight"}) {
+      auto missing = specs;
+      erase_tensor(missing, name);
+      CHECK(!run(missing, 40, &err));
+      CHECK(contains(err, name));
+    }
   }
 }
 

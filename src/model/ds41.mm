@@ -203,10 +203,28 @@ bool validate_gguf_types(const Gguf& g, int n_layers, std::string* err, const Gg
     }
     return true;
   };
+  auto check_f32 = [&](const TensorInfo* t) -> bool {
+    if (t->type != GType::F32) {
+      return fail("unsupported F32 tensor type for '" + t->name + "': " + fmt_type(t->type) + " (expected: F32)");
+    }
+    return true;
+  };
+  auto check_idx_k = [&](const TensorInfo* t) -> bool {
+    if (t->type != GType::BF16 && t->type != GType::Q8_0 && t->type != GType::F16 && t->type != GType::F32) {
+      return fail("unsupported indexer.attn_k tensor type for '" + t->name + "': " + fmt_type(t->type) +
+                  " (supported: BF16, Q8_0, F16, F32)");
+    }
+    return true;
+  };
   auto req = [&](const std::string& name) -> const TensorInfo* {
     const TensorInfo* t = g.find(name);
     if (!t) fail("missing required tensor '" + name + "'");
     return t;
+  };
+  auto check_role = [&](const std::string& name, bool required, auto&& check_fn) -> bool {
+    const TensorInfo* t = required ? req(name) : g.find(name);
+    if (!t) return !required;
+    return check_fn(t);
   };
 
   if (n_layers <= 0) return fail("invalid layer count " + std::to_string(n_layers));
@@ -223,37 +241,44 @@ bool validate_gguf_types(const Gguf& g, int n_layers, std::string* err, const Gg
     return fail("unsupported engram tensor type for '" + engram_t->name + "': " + fmt_type(engram_t->type) +
                 " (supported: IQ4_NL, Q4_K, Q3_K, Q2_K, Q5_K, Q6_K, Q8_0, BF16, F8_E4M3)");
   }
-  if (const TensorInfo* t = req("output.weight"); !t) return false;
-  else if (!check_linear(t)) return false;
+  if (!check_role("output.weight", true, check_linear)) return false;
+  if (!check_role("output_norm.weight", true, check_f32)) return false;
 
   static constexpr const char* kReqLinear[] = {
       "attn_q_a.weight", "attn_q_b.weight", "attn_kv.weight", "attn_output_a.weight", "attn_output_b.weight",
   };
-  static constexpr const char* kOptLinear[] = {
-      "attn_compressor_kv.weight", "attn_compressor_gate.weight", "indexer.attn_q_b.weight", "indexer.proj.weight",
-      "engram_kv.weight",
+  static constexpr const char* kReqF32[] = {
+      "attn_norm.weight",      "ffn_norm.weight",      "attn_q_a_norm.weight", "attn_kv_a_norm.weight",
+      "attn_sinks.weight",     "ffn_gate_inp.weight",  "exp_probs_b.bias",     "hc_attn_fn.weight",
+      "hc_attn_scale.weight",  "hc_attn_base.weight",  "hc_ffn_fn.weight",     "hc_ffn_scale.weight",
+      "hc_ffn_base.weight",
   };
 
+  const Config cfg;
   for (int l = 0; l < n_layers; l++) {
     for (const char* s : kReqLinear) {
-      const TensorInfo* t = req(ln(l, s));
-      if (!t || !check_linear(t)) return false;
+      if (!check_role(ln(l, s), true, check_linear)) return false;
     }
-    for (const char* s : kOptLinear) {
-      if (const TensorInfo* t = g.find(ln(l, s))) {
-        if (!check_linear(t)) return false;
-      }
+    for (const char* s : kReqF32) {
+      if (!check_role(ln(l, s), true, check_f32)) return false;
     }
-    if (const TensorInfo* t = req(ln(l, "ffn_gate_inp.weight")); !t) return false;
-    else if (t->type != GType::F32) {
-      return fail("unsupported router tensor type for '" + t->name + "': " + fmt_type(t->type) + " (expected: F32)");
-    }
-    if (const TensorInfo* t = g.find(ln(l, "indexer.attn_k.weight"))) {
-      if (t->type != GType::BF16 && t->type != GType::Q8_0 && t->type != GType::F16 && t->type != GType::F32) {
-        return fail("unsupported indexer.attn_k tensor type for '" + t->name + "': " + fmt_type(t->type) +
-                    " (supported: BF16, Q8_0, F16, F32)");
-      }
-    }
+    if (!check_role(ln(l, "exp_probs_b_vl.bias"), false, check_f32)) return false;
+
+    const bool kvsrc = cfg.is_kv_source(l);
+    const bool idxsrc = cfg.is_index_source(l);
+    const bool engram = cfg.is_engram(l);
+    // Compressor gate is only used (and present in GGUFs) on ratio>1 KV-source layers; layer 20 has ratio 1.
+    const bool cgate_req = kvsrc && l < (int)cfg.compress_ratio.size() && cfg.compress_ratio[l] > 1;
+
+    if (!check_role(ln(l, "attn_compressor_kv.weight"), kvsrc, check_linear)) return false;
+    if (!check_role(ln(l, "attn_compressor_gate.weight"), cgate_req, check_linear)) return false;
+    if (!check_role(ln(l, "attn_compressor_norm.weight"), kvsrc, check_f32)) return false;
+    if (!check_role(ln(l, "indexer.attn_k.weight"), kvsrc, check_idx_k)) return false;
+    if (!check_role(ln(l, "indexer.k_norm.weight"), kvsrc, check_f32)) return false;
+    if (!check_role(ln(l, "indexer.attn_q_b.weight"), idxsrc, check_linear)) return false;
+    if (!check_role(ln(l, "indexer.proj.weight"), idxsrc, check_linear)) return false;
+    if (!check_role(ln(l, "engram_kv.weight"), engram, check_linear)) return false;
+    if (!check_role(ln(l, "engram_gate.weight"), engram, check_f32)) return false;
 
     const TensorInfo* sg = req(ln(l, "ffn_gate_shexp.weight"));
     const TensorInfo* su = sg ? req(ln(l, "ffn_up_shexp.weight")) : nullptr;
