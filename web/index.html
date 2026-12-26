@@ -46,8 +46,28 @@ header .acts button:hover, header .acts button[aria-pressed="true"] { background
 main { display: grid; grid-template-columns: 1fr 340px; min-height: 0; }
 main.nosettings { grid-template-columns: 1fr 0; }
 main.nosettings aside { display: none; }
-.chat { display: grid; grid-template-rows: 1fr auto; min-height: 0; border-right: var(--rule); }
+.chat { display: grid; grid-template-rows: auto 1fr auto; min-height: 0; border-right: var(--rule); }
 main.nosettings .chat { border-right: none; }
+
+/* ---------- storage bar ---------- */
+.sbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  border-bottom: var(--hair); padding: 6px 16px; background: var(--paper); color: var(--ink);
+  font-size: 11px; text-transform: uppercase; letter-spacing: .08em; font-variant-numeric: tabular-nums;
+}
+.sbar.warn { border-bottom: var(--rule); }
+.sbar .sbar-msg { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sbar.warn .sbar-msg { font-weight: 700; white-space: normal; }
+.sbar .sbar-acts { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.sbar button {
+  border: var(--hair); background: var(--paper); color: var(--ink); padding: 2px 10px;
+  font-size: 11px; cursor: pointer; text-transform: uppercase; letter-spacing: .08em; font-weight: 700;
+}
+.sbar button:hover:not(:disabled) { background: var(--ink); color: var(--paper); }
+.sbar button.primary { background: var(--ink); color: var(--paper); }
+.sbar button.primary:hover:not(:disabled) { background: var(--paper); color: var(--ink); }
+.sbar button:disabled { opacity: .4; cursor: not-allowed; }
+.sbar[hidden] { display: none; }
 
 /* ---------- transcript ---------- */
 #log { overflow-y: auto; min-height: 0; }
@@ -77,7 +97,17 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
 .progress { height: 6px; border: var(--hair); margin: 8px 0; position: relative; }
 .progress i { position: absolute; inset: 0 auto 0 0; background: var(--ink); }
 .cursor::after { content: "█"; animation: blink 0.8s steps(2, jump-none) infinite; margin-left: 1px; }
-.err { border: var(--rule); padding: 8px 12px; text-transform: uppercase; font-size: 12px; letter-spacing: .06em; }
+.err { border: var(--rule); padding: 14px 16px; background: var(--paper); }
+.err .err-msg { text-transform: uppercase; font-size: 12px; font-weight: 700; letter-spacing: .06em; line-height: 1.5; }
+.err .err-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+.err .err-acts button {
+  border: var(--hair); background: var(--paper); color: var(--ink); padding: 5px 12px;
+  font-size: 11px; font-weight: 700; cursor: pointer; text-transform: uppercase; letter-spacing: .08em;
+}
+.err .err-acts button:hover:not(:disabled) { background: var(--ink); color: var(--paper); }
+.err .err-acts button.primary { background: var(--ink); color: var(--paper); }
+.err .err-acts button.primary:hover:not(:disabled) { background: var(--paper); color: var(--ink); }
+.err .err-acts button:disabled { opacity: .4; cursor: not-allowed; }
 
 /* markdown */
 .body p { margin: 0 0 .8em; } .body p:last-child { margin-bottom: 0; }
@@ -162,6 +192,20 @@ code.api:hover { background: var(--ink); color: var(--paper); }
 </header>
 <main id="main">
   <div class="chat">
+    <div class="sbar" id="storage-bar">
+      <span class="sbar-msg" id="storage-text">STORAGE · INDEXEDDB ACTIVE · 0 B SAVED</span>
+      <div class="sbar-acts">
+        <button id="export-json" type="button">EXPORT JSON</button>
+      </div>
+    </div>
+    <div class="sbar warn" id="storage-warn" role="alert" hidden>
+      <span class="sbar-msg" id="storage-warn-text">STORAGE WARNING · IN-MEMORY ONLY</span>
+      <div class="sbar-acts">
+        <button class="primary" id="warn-trim" type="button">TRIM OLDEST</button>
+        <button id="warn-export" type="button">EXPORT JSON</button>
+        <button id="warn-dismiss" type="button">DISMISS</button>
+      </div>
+    </div>
     <div id="log"></div>
     <form id="composer" autocomplete="off">
       <textarea id="input" rows="2" placeholder="Message — Enter to send, Shift+Enter for newline"></textarea>
@@ -225,10 +269,170 @@ const FIELDS = [
 const DEFAULTS = Object.fromEntries(FIELDS.map((f) => [f[0], f[3]]));
 const store = {
   get(k, d) { try { const v = localStorage.getItem("macseek." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { localStorage.setItem("macseek." + k, JSON.stringify(v)); },
+  set(k, v) { try { localStorage.setItem("macseek." + k, JSON.stringify(v)); return true; } catch { return false; } },
+  remove(k) { try { localStorage.removeItem("macseek." + k); } catch {} },
 };
 let prefs = Object.assign({ mode: "thinking", effort: "high", system: "", stop: "" }, DEFAULTS, store.get("prefs", {}));
-let msgs = store.get("chat", []);   // {role, content, reasoning?, meta?}
+let msgs = [];   // {role, content, reasoning?, meta?, error?, errorOverflow?}
+
+// ---------- IndexedDB transcript storage ----------
+const IDB_NAME = "macseek", IDB_STORE = "transcripts", IDB_KEY = "active";
+let idbConn = null;
+let transcriptDirty = false;
+let persistQueue = Promise.resolve();
+const storageState = { mode: "idb", bytes: 0, reason: "", warningDismissed: false };
+
+function formatBytes(n) {
+  if (!n || n <= 0) return "0 B";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+function serializeMsgs(list) {
+  const data = list.map(({ progress, progressPct, ...m }) => m);
+  let bytes = 0;
+  try {
+    const raw = JSON.stringify(data);
+    bytes = typeof TextEncoder !== "undefined" ? new TextEncoder().encode(raw).length : raw.length;
+  } catch {}
+  return { data, bytes };
+}
+function renderStorageBar() {
+  const bar = $("#storage-bar"), warn = $("#storage-warn");
+  if (!bar || !warn) return;
+  const sizeStr = formatBytes(storageState.bytes);
+  if (storageState.mode === "fallback" && !storageState.warningDismissed) {
+    bar.hidden = true;
+    warn.hidden = false;
+    $("#storage-warn-text").textContent = `STORAGE WARNING · ${storageState.reason || "INDEXEDDB UNAVAILABLE"} · IN-MEMORY ONLY (${sizeStr})`;
+    $("#warn-trim").disabled = msgs.length === 0 || busy;
+  } else {
+    warn.hidden = true;
+    bar.hidden = false;
+    $("#storage-text").textContent = storageState.mode === "fallback"
+      ? `STORAGE · IN-MEMORY ONLY · ${sizeStr}`
+      : `STORAGE · INDEXEDDB ACTIVE · ${sizeStr} SAVED`;
+  }
+}
+function enterStorageFallback(err) {
+  const msg = String((err && err.name) || "") + " " + String((err && err.message) || err || "");
+  storageState.mode = "fallback";
+  storageState.reason = /quota/i.test(msg) ? "QUOTA EXCEEDED" : "INDEXEDDB UNAVAILABLE";
+  storageState.warningDismissed = false;
+  renderStorageBar();
+}
+function idbOpen() {
+  if (idbConn) return Promise.resolve(idbConn);
+  return new Promise((resolve, reject) => {
+    try {
+      if (typeof indexedDB === "undefined" || !indexedDB) return reject(new Error("IndexedDB unavailable"));
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
+      };
+      req.onsuccess = () => {
+        idbConn = req.result;
+        idbConn.onclose = () => { idbConn = null; };
+        resolve(idbConn);
+      };
+      req.onerror = () => reject(req.error || new Error("IndexedDB open failed"));
+      req.onblocked = () => reject(new Error("IndexedDB blocked"));
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+function idbGet(db, key) {
+  return new Promise((resolve, reject) => {
+    try {
+      const tx = db.transaction(IDB_STORE, "readonly");
+      const req = tx.objectStore(IDB_STORE).get(key);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error("IndexedDB read failed"));
+      tx.onabort = () => reject(tx.error || new Error("IndexedDB read aborted"));
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+function idbPut(db, key, val) {
+  return new Promise((resolve, reject) => {
+    try {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      const req = tx.objectStore(IDB_STORE).put(val, key);
+      tx.oncomplete = () => resolve();
+      req.onerror = () => reject(req.error || tx.error || new Error("IndexedDB write failed"));
+      tx.onerror = () => reject(tx.error || req.error || new Error("IndexedDB write failed"));
+      tx.onabort = () => reject(tx.error || req.error || new Error("IndexedDB write aborted"));
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+async function initStorage() {
+  const legacy = store.get("chat", null);
+  const hasLegacy = Array.isArray(legacy) && legacy.length > 0;
+  if (hasLegacy && !msgs.length) {
+    msgs = legacy;
+    storageState.bytes = serializeMsgs(msgs).bytes;
+    render();
+  }
+  try {
+    const db = await idbOpen();
+    const saved = await idbGet(db, IDB_KEY);
+    if (transcriptDirty) {
+      save();
+      return;
+    }
+    if (Array.isArray(saved) && saved.length > 0) {
+      msgs = saved;
+      if (legacy != null) store.remove("chat");
+      storageState.mode = "idb";
+      storageState.bytes = serializeMsgs(msgs).bytes;
+      render();
+      renderStorageBar();
+    } else if (hasLegacy) {
+      const { data, bytes } = serializeMsgs(legacy);
+      await idbPut(db, IDB_KEY, data);
+      store.remove("chat");
+      msgs = legacy;
+      storageState.mode = "idb";
+      storageState.bytes = bytes;
+      render();
+      renderStorageBar();
+    } else {
+      if (legacy != null) store.remove("chat");
+      storageState.mode = "idb";
+      storageState.bytes = serializeMsgs(msgs).bytes;
+      renderStorageBar();
+    }
+  } catch (e) {
+    storageState.bytes = serializeMsgs(msgs).bytes;
+    enterStorageFallback(e);
+  }
+}
+function exportTranscript() {
+  const { data } = serializeMsgs(msgs);
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "macseek-transcript.json";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+$("#export-json").addEventListener("click", exportTranscript);
+$("#warn-export").addEventListener("click", exportTranscript);
+$("#warn-dismiss").addEventListener("click", () => { storageState.warningDismissed = true; renderStorageBar(); });
+$("#warn-trim").addEventListener("click", () => {
+  if (busy || !msgs.length) return;
+  if (msgs.length >= 2 && msgs[0].role === "user" && msgs[1].role === "assistant") msgs.splice(0, 2);
+  else msgs.splice(0, 1);
+  save(); render();
+});
 
 function renderFields() {
   $("#fields").innerHTML = FIELDS.map(([k, label, sub, , step]) =>
@@ -319,6 +523,9 @@ function metaHtml(m) {
   if (m.finish && m.finish !== "stop") parts.push(`FINISH <b>${m.finish.toUpperCase()}</b>`);
   return parts.length ? `<div class="meta">${parts.map((p) => `<span>${p}</span>`).join("")}</div>` : "";
 }
+function isContextOverflowError(msg) {
+  return /context\s*(limit|length|window)?|max_ctx|exceeds.*context|too many tokens/i.test(String(msg || ""));
+}
 function msgHtml(m, idx, live) {
   const who = m.role === "user" ? "USER" : "MODEL";
   let body = "";
@@ -326,13 +533,24 @@ function msgHtml(m, idx, live) {
     if (m.reasoning) body += `<details class="think"${live && !m.content ? " open" : ""}><summary><span>THINKING · ${m.reasoning.length} CH</span></summary><div class="tbody">${esc(m.reasoning)}</div></details>`;
     if (m.progress != null) body += `<div class="meta"><span>PREFILL <b>${m.progress}</b></span></div><div class="progress"><i style="width:${m.progressPct || 0}%"></i></div>`;
     body += m.content ? md(m.content) : "";
-    if (m.error) body += `<div class="err">ERROR · ${esc(m.error)}</div>`;
+    if (m.error) {
+      const overflow = Boolean(m.errorOverflow || isContextOverflowError(m.error));
+      const canTrim = idx >= 2;
+      const acts = overflow
+        ? `<button class="primary" data-act="trim-retry" data-i="${idx}"${canTrim ? "" : ' disabled title="No earlier turns to trim"'}>TRIM OLDEST</button>` +
+          `<button data-act="retry" data-i="${idx}">RETRY</button>` +
+          `<button data-act="dismiss" data-i="${idx}">DISMISS</button>`
+        : `<button class="primary" data-act="retry" data-i="${idx}">RETRY</button>` +
+          `<button data-act="dismiss" data-i="${idx}">DISMISS</button>`;
+      body += `<div class="err" role="alert"><div class="err-msg">ERROR · ${esc(m.error)}</div><div class="err-acts">${acts}</div></div>`;
+    }
     if (live) body += `<span class="cursor"></span>`;
-    else body += metaHtml(m.meta);
+    else if (!m.error || m.content || m.reasoning) body += metaHtml(m.meta);
   } else {
     body = `<p>${esc(m.content).replace(/\n/g, "<br>")}</p>`;
   }
-  const tools = live ? "" : `<div class="tools">` +
+  const hideTools = live || (m.role === "assistant" && m.error && !m.content && !m.reasoning);
+  const tools = hideTools ? "" : `<div class="tools">` +
     (m.role === "assistant" ? `<button data-act="copy" data-i="${idx}">COPY</button><button data-act="regen" data-i="${idx}">REGEN</button>` : `<button data-act="edit" data-i="${idx}">EDIT</button>`) +
     `<button data-act="del" data-i="${idx}">DELETE</button></div>`;
   return `<div class="msg ${m.role}" data-i="${idx}"><div class="who"><span class="n">${pad(idx + 1)}</span><span>${who}</span></div><div class="body">${body}${tools}</div></div>`;
@@ -349,15 +567,46 @@ function render() {
 }
 let renderQueued = false;
 function renderSoon() { if (!renderQueued) { renderQueued = true; requestAnimationFrame(() => { renderQueued = false; render(); }); } }
-function save() { store.set("chat", msgs.map(({ progress, progressPct, ...m }) => m)); }
+function save() {
+  transcriptDirty = true;
+  const { data, bytes } = serializeMsgs(msgs);
+  storageState.bytes = bytes;
+  renderStorageBar();
+  persistQueue = persistQueue.then(async () => {
+    try {
+      const db = await idbOpen();
+      await idbPut(db, IDB_KEY, data);
+      storageState.mode = "idb";
+      storageState.reason = "";
+      storageState.warningDismissed = false;
+      renderStorageBar();
+    } catch (e) {
+      enterStorageFallback(e);
+    }
+  });
+}
 
 $("#log").addEventListener("click", async (e) => {
-  const b = e.target.closest("button[data-act]"); if (!b || busy) return;
+  const b = e.target.closest("button[data-act]"); if (!b || busy || b.disabled) return;
   const i = Number(b.dataset.i), act = b.dataset.act;
   if (act === "copy") { await navigator.clipboard.writeText(msgs[i].content || ""); b.textContent = "COPIED"; setTimeout(() => (b.textContent = "COPY"), 900); return; }
   if (act === "del") { msgs.splice(i, 1); save(); render(); return; }
   if (act === "edit") { $("#input").value = msgs[i].content; msgs.splice(i); save(); render(); $("#input").focus(); return; }
-  if (act === "regen") { msgs.splice(i); save(); render(); generate(); }
+  if (act === "regen") { msgs.splice(i); save(); render(); generate(); return; }
+  if (act === "retry") { msgs.splice(i, 1); save(); render(); generate(); return; }
+  if (act === "trim-retry") {
+    if (i < 2) return;
+    msgs.splice(i, 1);
+    if (msgs.length >= 3 && msgs[0].role === "user" && msgs[1].role === "assistant") msgs.splice(0, 2);
+    else if (msgs.length >= 2) msgs.splice(0, 1);
+    save(); render(); generate();
+    return;
+  }
+  if (act === "dismiss") {
+    if (msgs[i] && !msgs[i].content && !msgs[i].reasoning) msgs.splice(i, 1);
+    else if (msgs[i]) { delete msgs[i].error; delete msgs[i].errorOverflow; }
+    save(); render();
+  }
 });
 
 // ---------- generation ----------
@@ -396,7 +645,16 @@ async function generate() {
   }, 700);
   try {
     const r = await fetch(BASE + "/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(buildBody()), signal: ctrl.signal });
-    if (!r.ok) throw new Error((await r.text()).slice(0, 300));
+    if (!r.ok) {
+      const raw = await r.text();
+      let msg = raw.slice(0, 300);
+      try {
+        const j = JSON.parse(raw);
+        if (j && j.error && typeof j.error.message === "string" && j.error.message.trim()) msg = j.error.message;
+        else if (j && typeof j.message === "string" && j.message.trim()) msg = j.message;
+      } catch {}
+      throw new Error(msg || `HTTP ${r.status}`);
+    }
     const rd = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
     for (;;) {
       const { value, done } = await rd.read(); if (done) break;
@@ -415,15 +673,25 @@ async function generate() {
             if (ch.delta.content) a.content += ch.delta.content;
             if (ch.delta.tool_calls) a.content += "\n```json\n" + JSON.stringify(ch.delta.tool_calls, null, 2) + "\n```";
           }
-          if (ch && ch.finish_reason) a.meta = Object.assign(a.meta || {}, { finish: ch.finish_reason });
+          if (ch && ch.finish_reason) {
+            a.meta = Object.assign(a.meta || {}, { finish: ch.finish_reason });
+            if (ch.finish_reason === "error" && !a.error) {
+              a.error = "Generation failed (backend returned error)";
+              a.errorOverflow = false;
+            }
+          }
           if (j.timings) a.meta = Object.assign(a.meta || {}, { t: j.timings });
           renderSoon();
         }
       }
     }
   } catch (e) {
-    if (e.name !== "AbortError") a.error = String(e.message || e);
-    else a.meta = Object.assign(a.meta || {}, { finish: "stopped" });
+    if (e.name !== "AbortError") {
+      a.error = String(e.message || e);
+      a.errorOverflow = isContextOverflowError(a.error);
+    } else {
+      a.meta = Object.assign(a.meta || {}, { finish: "stopped" });
+    }
   } finally {
     clearInterval(poll); delete a.progress; delete a.progressPct;
     a.meta = Object.assign(a.meta || {}, { ttft: first });
@@ -474,7 +742,7 @@ $("#api-base").textContent = BASE + "/v1";
 $("#api-curl").textContent = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"macseek","messages":[{"role":"user","content":"hi"}]}'`;
 document.querySelectorAll("code.api").forEach((c) => c.addEventListener("click", () => navigator.clipboard.writeText(c.textContent)));
 
-renderFields(); render(); refreshStats(); autosize(); input.focus();
+renderFields(); render(); renderStorageBar(); initStorage(); refreshStats(); autosize(); input.focus();
 </script>
 </body>
 </html>
