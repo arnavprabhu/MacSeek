@@ -28,9 +28,10 @@ header {
   text-transform: uppercase; letter-spacing: .08em; font-size: 12px;
 }
 header .brand { background: var(--ink); color: var(--paper); padding: 10px 16px; font-weight: 700; letter-spacing: .2em; }
-header .status { display: flex; gap: 0; align-items: stretch; overflow: hidden; }
-header .status > span { padding: 10px 14px; border-right: var(--hair); white-space: nowrap; }
+header .status { display: flex; gap: 0; align-items: stretch; overflow: hidden; min-width: 0; }
+header .status > span { padding: 10px 14px; border-right: var(--hair); white-space: nowrap; flex: 0 0 auto; }
 header .status > span:first-child { border-left: none; }
+header .status > #model { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 header .status b { font-weight: 700; }
 header .acts { display: flex; }
 header .acts button { border: none; border-left: var(--rule); background: var(--paper); padding: 0 16px; cursor: pointer;
@@ -85,13 +86,16 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
   border-bottom: var(--hair); padding-bottom: 2px; }
 .body ul, .body ol { margin: 0 0 .8em; padding-left: 1.6em; }
 .body code { background: #ececec; padding: 0 3px; font-size: 13px; }
-.body pre { border: var(--hair); margin: 0 0 .8em; position: relative; }
-.body pre .lang { position: absolute; top: 0; right: 0; background: var(--ink); color: var(--paper); font-size: 10px;
-  padding: 1px 6px; text-transform: uppercase; letter-spacing: .1em; }
+.body pre { border: var(--hair); margin: 0 0 .8em; }
+.body pre .lang { display: block; background: var(--ink); color: var(--paper); font-size: 10px; line-height: 1.4;
+  padding: 2px 10px; text-transform: uppercase; letter-spacing: .1em; border-bottom: var(--hair); }
 .body pre code { display: block; background: none; padding: 10px 12px; overflow-x: auto; white-space: pre; }
 .body blockquote { margin: 0 0 .8em; padding-left: 12px; border-left: 4px solid var(--ink); }
+.body .table-wrap { overflow-x: auto; max-width: 100%; margin: 0 0 .8em; }
+.body .table-wrap:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.body .table-wrap table { margin: 0; }
 .body table { border-collapse: collapse; margin: 0 0 .8em; }
-.body th, .body td { border: var(--hair); padding: 3px 8px; text-align: left; }
+.body th, .body td { border: var(--hair); padding: 3px 8px; text-align: left; overflow-wrap: normal; word-break: normal; }
 .body hr { border: none; border-top: var(--rule); }
 .body a { color: var(--ink); }
 
@@ -105,7 +109,7 @@ form#composer { display: grid; grid-template-columns: 1fr auto; border-top: var(
 #send.stop { background: var(--paper); color: var(--ink); }
 #send.stop:hover { background: var(--ink); color: var(--paper); }
 .hint { grid-column: 1 / -1; border-top: var(--hair); font-size: 10px; text-transform: uppercase; letter-spacing: .1em;
-  color: var(--mute); padding: 4px 18px; display: flex; justify-content: space-between; }
+  color: var(--mute); padding: 4px 18px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 4px 16px; }
 
 /* ---------- settings ---------- */
 aside { overflow-y: auto; min-height: 0; }
@@ -135,6 +139,9 @@ textarea.box { display: block; width: 100%; border: none; border-top: var(--hair
 code.api { display: block; border-top: var(--hair); padding: 8px 10px; font-size: 11px; word-break: break-all; cursor: copy; }
 code.api:hover { background: var(--ink); color: var(--paper); }
 
+@media (max-width: 1020px) {
+  header .status > span:nth-child(n+3) { display: none; }
+}
 @media (max-width: 860px) {
   main { grid-template-columns: 1fr; }
   main aside { display: none; }
@@ -142,7 +149,17 @@ code.api:hover { background: var(--ink); color: var(--paper); }
   main.showsettings-mobile aside { display: block; }
   .msg { grid-template-columns: 1fr; }
   .msg .who { flex-direction: row; align-items: baseline; border-right: none; border-bottom: var(--hair); padding: 6px 12px; }
-  header .status > span:nth-child(n+3) { display: none; }
+}
+@media (max-width: 480px) {
+  .hint { padding: 4px 12px; }
+  .hint .hint-extra { display: none; }
+}
+@media (max-width: 420px) {
+  header .brand { padding: 10px 10px; letter-spacing: .12em; }
+  header .status > span { padding: 10px 8px; }
+  header .status > span:first-child { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  header .status > #model { display: none; }
+  header .acts button { padding: 0 10px; letter-spacing: .06em; }
 }
 </style>
 </head>
@@ -166,7 +183,7 @@ code.api:hover { background: var(--ink); color: var(--paper); }
     <form id="composer" autocomplete="off">
       <textarea id="input" rows="2" placeholder="Message — Enter to send, Shift+Enter for newline"></textarea>
       <button id="send" type="submit">SEND</button>
-      <div class="hint"><span id="hint-left">READY</span><span>ENTER SEND · SHIFT+ENTER NEWLINE · ESC STOP</span></div>
+      <div class="hint"><span id="hint-left">READY</span><span class="hint-keys">ENTER SEND<span class="hint-extra"> · SHIFT+ENTER NEWLINE · ESC STOP</span></span></div>
     </form>
   </div>
   <aside id="settings">
@@ -293,7 +310,7 @@ function md(src) {
       const row = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(esc(c.trim())));
       const head = row(l); i += 2; const body = [];
       while (i < lines.length && /^\|.*\|\s*$/.test(lines[i])) body.push(row(lines[i++]));
-      out.push(`<table><tr>${head.map((c) => `<th>${c}</th>`).join("")}</tr>${body.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</table>`);
+      out.push(`<div class="table-wrap" tabindex="0"><table><tr>${head.map((c) => `<th>${c}</th>`).join("")}</tr>${body.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</table></div>`);
       continue;
     }
     const buf = [];
@@ -455,6 +472,7 @@ async function refreshStats() {
     $("#phase").textContent = s.phase === "prefill" && s.prefill_total ? `PREFILL ${Math.round((100 * s.prefill_done) / s.prefill_total)}%` :
       s.phase === "decode" ? `DECODE ${s.decode_tok_s.toFixed(1)} TOK/S` : "IDLE";
     $("#model").textContent = s.model;
+    $("#model").title = s.model || "";
     $("#ctx").textContent = s.context_used.toLocaleString(); $("#ctxmax").textContent = s.context_max.toLocaleString();
     const l = s.last || {};
     $("#lastspeed").textContent = l.predicted_ms > 0 ? `${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(1)} TOK/S` : "—";
