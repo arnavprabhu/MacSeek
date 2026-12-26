@@ -35,7 +35,7 @@ header .status b { font-weight: 700; }
 header .acts { display: flex; }
 header .acts button { border: none; border-left: var(--rule); background: var(--paper); padding: 0 16px; cursor: pointer;
   text-transform: uppercase; letter-spacing: .1em; font-size: 12px; }
-header .acts button:hover, header .acts button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
+header .acts button:hover, header .acts button[aria-pressed="true"], header .acts button[data-confirm="true"] { background: var(--ink); color: var(--paper); }
 .dot { display: inline-block; width: 8px; height: 8px; background: var(--ink); margin-right: 8px; vertical-align: 1px; }
 .dot.off { background: transparent; outline: var(--hair); }
 .dot.busy { animation: blink 0.8s steps(2, jump-none) infinite; }
@@ -156,7 +156,7 @@ code.api:hover { background: var(--ink); color: var(--paper); }
     <span>LAST <b id="lastspeed">—</b></span>
   </div>
   <div class="acts">
-    <button id="newchat" title="New chat (Ctrl+K)">NEW</button>
+    <button id="newchat" title="New chat (Alt+Shift+N)">NEW</button>
     <button id="togglesettings" aria-pressed="true">SETTINGS</button>
   </div>
 </header>
@@ -363,6 +363,7 @@ $("#log").addEventListener("click", async (e) => {
 // ---------- generation ----------
 let busy = false, ctrl = null, poll = null;
 function setBusy(b) {
+  if (b) resetNewchatConfirm();
   busy = b;
   const s = $("#send"); s.textContent = b ? "STOP" : "SEND"; s.classList.toggle("stop", b);
   $("#hint-left").textContent = b ? "GENERATING" : "READY";
@@ -435,17 +436,48 @@ $("#composer").addEventListener("submit", (e) => {
   e.preventDefault();
   if (busy) { ctrl && ctrl.abort(); return; }
   const text = $("#input").value; if (!text.trim()) return;
+  resetNewchatConfirm();
   msgs.push({ role: "user", content: text }); $("#input").value = ""; autosize(); save(); generate();
 });
 const input = $("#input");
+const newchat = $("#newchat");
+let newchatConfirmTimer = null;
+function resetNewchatConfirm() {
+  const armed = newchat.dataset.confirm === "true" || newchatConfirmTimer !== null;
+  if (newchatConfirmTimer !== null) { clearTimeout(newchatConfirmTimer); newchatConfirmTimer = null; }
+  if (!armed) return;
+  delete newchat.dataset.confirm;
+  newchat.textContent = "NEW";
+  newchat.removeAttribute("aria-label");
+  if (!busy) $("#hint-left").textContent = "READY";
+}
 function autosize() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, innerHeight * 0.4) + "px"; }
 input.addEventListener("input", autosize);
 input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#composer").requestSubmit(); } });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && busy) ctrl && ctrl.abort();
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); $("#newchat").click(); }
+  if (e.key === "Escape") {
+    if (busy) ctrl && ctrl.abort();
+    else resetNewchatConfirm();
+  }
+  if (!busy && e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && (e.key.toLowerCase() === "n" || e.code === "KeyN")) {
+    e.preventDefault();
+    newchat.click();
+  }
 });
-$("#newchat").addEventListener("click", () => { if (busy) return; msgs = []; save(); render(); input.focus(); });
+newchat.addEventListener("click", () => {
+  if (busy) return;
+  if (msgs.length === 0) { resetNewchatConfirm(); input.focus(); return; }
+  if (newchat.dataset.confirm !== "true") {
+    newchat.dataset.confirm = "true";
+    newchat.textContent = "CLEAR?";
+    newchat.setAttribute("aria-label", "Confirm clearing chat");
+    $("#hint-left").textContent = "CLICK AGAIN TO CLEAR · ESC CANCEL";
+    newchatConfirmTimer = setTimeout(resetNewchatConfirm, 4000);
+    return;
+  }
+  resetNewchatConfirm();
+  msgs = []; save(); render(); input.focus();
+});
 
 // ---------- engine status ----------
 async function refreshStats() {
