@@ -62,6 +62,9 @@ class ModelBackend : public server::Backend {
   int pf_done_ = 0, pf_total_ = 0, gen_n_ = 0;
   double gen_ms_ = 0;
   long long requests_ = 0;
+  bool spec_active_ = false;
+  int spec_steps_ = 0;
+  long drafts_acc_ = 0, drafts_prop_ = 0;
 };
 
 }  // namespace ms
