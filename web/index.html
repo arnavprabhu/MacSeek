@@ -196,6 +196,8 @@ code.api:hover { background: var(--ink); color: var(--paper); }
       <div class="kv"><span>Decode</span><span id="e-decode">—</span></div>
       <div class="kv"><span>Context</span><span id="e-ctx">—</span></div>
       <div class="kv"><span>Requests</span><span id="e-req">—</span></div>
+      <div class="kv"><span>Vision</span><span id="e-vision">—</span></div>
+      <div class="kv"><span>Spec</span><span id="e-spec">—</span></div>
     </section>
     <section>
       <h2><span>05</span><em>API · CLICK TO COPY</em></h2>
@@ -227,14 +229,26 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem("macseek." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { localStorage.setItem("macseek." + k, JSON.stringify(v)); },
 };
-let prefs = Object.assign({ mode: "thinking", effort: "high", system: "", stop: "" }, DEFAULTS, store.get("prefs", {}));
+const savedPrefs = store.get("prefs", null);
+const hasSavedMaxTokens = !!(savedPrefs && Object.prototype.hasOwnProperty.call(savedPrefs, "max_tokens") && savedPrefs.max_tokens !== "" && savedPrefs.max_tokens != null);
+let userEditedMaxTokens = false;
+let serverProps = null;
+let prefs = Object.assign({ mode: "thinking", effort: "high", system: "", stop: "" }, DEFAULTS, savedPrefs || {});
 let msgs = store.get("chat", []);   // {role, content, reasoning?, meta?}
+
+function currentModel() {
+  return (serverProps && typeof serverProps.model === "string" && serverProps.model) ? serverProps.model : "macseek";
+}
 
 function renderFields() {
   $("#fields").innerHTML = FIELDS.map(([k, label, sub, , step]) =>
     `<div class="field"><label for="f-${k}">${label}<small>${sub}</small></label>` +
     `<input id="f-${k}" type="number" step="${step}" value="${prefs[k]}"></div>`).join("");
-  for (const [k] of FIELDS) $("#f-" + k).addEventListener("input", (e) => { prefs[k] = e.target.value === "" ? "" : Number(e.target.value); savePrefs(); });
+  for (const [k] of FIELDS) $("#f-" + k).addEventListener("input", (e) => {
+    if (k === "max_tokens") userEditedMaxTokens = true;
+    prefs[k] = e.target.value === "" ? "" : Number(e.target.value);
+    savePrefs();
+  });
   $("#f-stop").value = prefs.stop;
   $("#system").value = prefs.system;
   for (const seg of ["mode", "effort"])
@@ -372,7 +386,7 @@ function buildBody() {
   if (prefs.system.trim()) out.push({ role: "system", content: prefs.system });
   for (const m of msgs) if (m.content || m.role === "user") out.push({ role: m.role, content: m.content });
   const body = {
-    model: "macseek", messages: out, stream: true, stream_options: { include_usage: true },
+    model: currentModel(), messages: out, stream: true, stream_options: { include_usage: true },
     chat_template_kwargs: { thinking_mode: prefs.mode }, reasoning_effort: prefs.effort,
   };
   for (const [k] of FIELDS) if (prefs[k] !== "" && prefs[k] != null && !Number.isNaN(prefs[k])) body[k] = prefs[k];
@@ -469,12 +483,56 @@ async function refreshStats() {
 }
 setInterval(refreshStats, 1500);
 
+// ---------- server props & capabilities ----------
+function renderApiBox() {
+  const payload = JSON.stringify({ model: currentModel(), messages: [{ role: "user", content: "hi" }] }).replace(/'/g, "'\\''");
+  $("#api-base").textContent = BASE + "/v1";
+  $("#api-curl").textContent = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json' -d '${payload}'`;
+}
+function renderCapabilities() {
+  if (!serverProps) return;
+  const v = serverProps.modalities && typeof serverProps.modalities.vision === "boolean"
+    ? serverProps.modalities.vision
+    : (typeof serverProps.vision_loaded === "boolean" ? serverProps.vision_loaded : null);
+  if (v !== null) {
+    const lim = serverProps.vision_limits;
+    $("#e-vision").textContent = v
+      ? (lim && lim.max_images_per_request > 0 ? `ON · MAX ${lim.max_images_per_request} IMG` : "ON")
+      : "OFF";
+  }
+  const sp = serverProps.speculation;
+  if (sp && typeof sp.enabled === "boolean") {
+    $("#e-spec").textContent = sp.enabled ? `ON · K=${sp.spec_k}` : "OFF";
+  }
+}
+async function loadProps() {
+  try {
+    const r = await fetch(BASE + "/props");
+    if (!r.ok) return;
+    const p = await r.json();
+    if (!p || typeof p !== "object") return;
+    serverProps = p;
+    if (typeof p.default_max_tokens === "number" && p.default_max_tokens > 0) {
+      DEFAULTS.max_tokens = p.default_max_tokens;
+      if (!hasSavedMaxTokens && !userEditedMaxTokens) {
+        prefs.max_tokens = p.default_max_tokens;
+        const el = $("#f-max_tokens");
+        if (el) el.value = prefs.max_tokens;
+      }
+    }
+    if (p.model && $("#model").textContent === "—") $("#model").textContent = p.model;
+    if (typeof p.n_ctx === "number" && p.n_ctx > 0 && $("#ctxmax").textContent === "—")
+      $("#ctxmax").textContent = p.n_ctx.toLocaleString();
+    renderApiBox();
+    renderCapabilities();
+  } catch {}
+}
+
 // ---------- API box ----------
-$("#api-base").textContent = BASE + "/v1";
-$("#api-curl").textContent = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"macseek","messages":[{"role":"user","content":"hi"}]}'`;
+renderApiBox();
 document.querySelectorAll("code.api").forEach((c) => c.addEventListener("click", () => navigator.clipboard.writeText(c.textContent)));
 
-renderFields(); render(); refreshStats(); autosize(); input.focus();
+renderFields(); render(); loadProps(); refreshStats(); autosize(); input.focus();
 </script>
 </body>
 </html>

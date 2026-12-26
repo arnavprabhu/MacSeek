@@ -295,10 +295,12 @@ bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
   }
   if (rq.path == "/v1/stats" || rq.path == "/stats") return send_response(fd, 200, be_.status_json(), keep_alive);
   if (rq.path == "/props" || rq.path == "/v1/props") {
+    const BackendCapabilities cap = be_.capabilities();
     Value r = Value::object();
     r.set("model", Value(cfg_.model_name));
     r.set("n_ctx", Value((long long)be_.max_context()));
     r.set("default_max_tokens", Value((long long)cfg_.default_max_tokens));
+    r.set("max_body_bytes", Value((long long)cfg_.max_body_bytes));
     Value sp = Value::array();
     for (const char* k : {"temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty",
                           "repeat_last_n", "seed", "max_tokens", "max_completion_tokens", "stop", "logit_bias", "ignore_eos",
@@ -306,6 +308,23 @@ bool Server::handle(int fd, const HttpRequest& rq, bool keep_alive) {
                           "tools", "tool_choice", "response_format"})
       sp.push_back(Value(k));
     r.set("supported_params", std::move(sp));
+    Value mod = Value::object();
+    mod.set("vision", Value(cap.vision_loaded));
+    r.set("modalities", std::move(mod));
+    r.set("vision_loaded", Value(cap.vision_loaded));
+    if (cap.vision_loaded) {
+      Value vl = Value::object();
+      vl.set("max_images_per_request", Value((long long)cap.max_images_per_request));
+      vl.set("max_image_edge", Value((long long)cap.max_image_edge));
+      vl.set("max_image_pixels", Value((long long)cap.max_image_pixels));
+      vl.set("max_request_pixels", Value((long long)cap.max_request_pixels));
+      vl.set("max_image_bytes", Value((long long)cap.max_image_bytes));
+      r.set("vision_limits", std::move(vl));
+    }
+    Value spec = Value::object();
+    spec.set("enabled", Value(cap.spec_k >= 2));
+    spec.set("spec_k", Value((long long)cap.spec_k));
+    r.set("speculation", std::move(spec));
     return send_response(fd, 200, r.dump(), keep_alive);
   }
   if (rq.path == "/v1/models" || rq.path == "/models") {

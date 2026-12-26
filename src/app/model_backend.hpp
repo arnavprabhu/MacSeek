@@ -30,6 +30,7 @@ class ModelBackend : public server::Backend {
   server::GenStats last_stats() const override;
   std::string status_json() const override;
   int max_context() const override { return max_ctx_; }
+  server::BackendCapabilities capabilities() const override;
 
  private:
   int32_t sample(std::vector<float>& lg, const server::GenParams& p, const std::vector<int32_t>& gen);
