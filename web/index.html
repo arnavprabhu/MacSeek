@@ -21,6 +21,11 @@ body {
 }
 button, input, textarea, select { font: inherit; color: inherit; }
 ::selection { background: var(--ink); color: var(--paper); }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
+button:focus-visible, summary:focus-visible { outline: 2px solid var(--ink); outline-offset: -2px; }
 
 /* ---------- top bar ---------- */
 header {
@@ -132,8 +137,13 @@ textarea.box { display: block; width: 100%; border: none; border-top: var(--hair
 .row-btns button:hover { background: var(--ink); color: var(--paper); }
 .kv { display: grid; grid-template-columns: 1fr auto; border-top: var(--hair); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
 .kv span { padding: 5px 10px; } .kv span + span { font-variant-numeric: tabular-nums; font-weight: 700; }
-code.api { display: block; border-top: var(--hair); padding: 8px 10px; font-size: 11px; word-break: break-all; cursor: copy; }
-code.api:hover { background: var(--ink); color: var(--paper); }
+code.api { display: block; position: relative; border-top: var(--hair); padding: 8px 10px; font-size: 11px; word-break: break-all; cursor: copy; }
+code.api:hover, code.api:focus-visible, code.api.copied { background: var(--ink); color: var(--paper); outline: none; }
+code.api .copied-badge {
+  position: absolute; top: 0; right: 0; background: var(--paper); color: var(--ink);
+  border-left: var(--hair); border-bottom: var(--hair); padding: 1px 6px;
+  font-size: 10px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase;
+}
 
 @media (max-width: 860px) {
   main { grid-template-columns: 1fr; }
@@ -150,7 +160,7 @@ code.api:hover { background: var(--ink); color: var(--paper); }
 <header>
   <div class="brand">MACSEEK</div>
   <div class="status" id="status">
-    <span><i class="dot off" id="dot"></i><b id="phase">CONNECTING</b></span>
+    <span><i class="dot off" id="dot" aria-hidden="true"></i><b id="phase">CONNECTING</b></span>
     <span id="model">—</span>
     <span>CTX <b id="ctx">0</b> / <span id="ctxmax">—</span></span>
     <span>LAST <b id="lastspeed">—</b></span>
@@ -162,7 +172,7 @@ code.api:hover { background: var(--ink); color: var(--paper); }
 </header>
 <main id="main">
   <div class="chat">
-    <div id="log"></div>
+    <div id="log" role="log" aria-label="Chat transcript" aria-busy="false"></div>
     <form id="composer" autocomplete="off">
       <textarea id="input" rows="2" placeholder="Message — Enter to send, Shift+Enter for newline"></textarea>
       <button id="send" type="submit">SEND</button>
@@ -199,11 +209,13 @@ code.api:hover { background: var(--ink); color: var(--paper); }
     </section>
     <section>
       <h2><span>05</span><em>API · CLICK TO COPY</em></h2>
-      <code class="api" id="api-base"></code>
-      <code class="api" id="api-curl"></code>
+      <code class="api" id="api-base" role="button" tabindex="0" aria-label="Copy API base URL"></code>
+      <code class="api" id="api-curl" role="button" tabindex="0" aria-label="Copy API curl command"></code>
     </section>
   </aside>
 </main>
+<div id="live-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+<div id="live-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
 <script>
 "use strict";
 const $ = (s) => document.querySelector(s);
@@ -303,9 +315,25 @@ function md(src) {
   return out.join("");
 }
 
+// ---------- live announcements ----------
+function announce(text, assertive = false) {
+  const el = $(assertive ? "#live-assertive" : "#live-polite");
+  if (!el || !text) return;
+  if (el.textContent === text) {
+    el.textContent = "";
+    void el.offsetHeight;
+  }
+  el.textContent = text;
+}
+
 // ---------- transcript ----------
 const pad = (n) => String(n).padStart(2, "0");
-function metaHtml(m) {
+let nextMsgId = 1;
+function ensureId(m) {
+  if (!m._id) m._id = "m" + nextMsgId++;
+  return m._id;
+}
+function metaInnerHtml(m) {
   if (!m) return "";
   const parts = [];
   if (m.ttft != null) parts.push(`TTFT <b>${(m.ttft / 1000).toFixed(2)}S</b>`);
@@ -317,44 +345,285 @@ function metaHtml(m) {
     if (t.predicted_per_second) parts.push(`DECODE <b>${t.predicted_per_second.toFixed(2)}</b> TOK/S`);
   }
   if (m.finish && m.finish !== "stop") parts.push(`FINISH <b>${m.finish.toUpperCase()}</b>`);
-  return parts.length ? `<div class="meta">${parts.map((p) => `<span>${p}</span>`).join("")}</div>` : "";
+  return parts.length ? parts.map((p) => `<span>${p}</span>`).join("") : "";
 }
-function msgHtml(m, idx, live) {
-  const who = m.role === "user" ? "USER" : "MODEL";
-  let body = "";
-  if (m.role === "assistant") {
-    if (m.reasoning) body += `<details class="think"${live && !m.content ? " open" : ""}><summary><span>THINKING · ${m.reasoning.length} CH</span></summary><div class="tbody">${esc(m.reasoning)}</div></details>`;
-    if (m.progress != null) body += `<div class="meta"><span>PREFILL <b>${m.progress}</b></span></div><div class="progress"><i style="width:${m.progressPct || 0}%"></i></div>`;
-    body += m.content ? md(m.content) : "";
-    if (m.error) body += `<div class="err">ERROR · ${esc(m.error)}</div>`;
-    if (live) body += `<span class="cursor"></span>`;
-    else body += metaHtml(m.meta);
-  } else {
-    body = `<p>${esc(m.content).replace(/\n/g, "<br>")}</p>`;
+function insertSlot(body, el, order) {
+  el.dataset.slotOrder = String(order);
+  for (const child of body.children) {
+    if (Number(child.dataset.slotOrder || 99) > order) {
+      body.insertBefore(el, child);
+      return;
+    }
   }
-  const tools = live ? "" : `<div class="tools">` +
-    (m.role === "assistant" ? `<button data-act="copy" data-i="${idx}">COPY</button><button data-act="regen" data-i="${idx}">REGEN</button>` : `<button data-act="edit" data-i="${idx}">EDIT</button>`) +
-    `<button data-act="del" data-i="${idx}">DELETE</button></div>`;
-  return `<div class="msg ${m.role}" data-i="${idx}"><div class="who"><span class="n">${pad(idx + 1)}</span><span>${who}</span></div><div class="body">${body}${tools}</div></div>`;
+  body.appendChild(el);
 }
-function render() {
+function createToolsEl(role, idx) {
+  const tools = document.createElement("div");
+  tools.className = "tools";
+  const defs = role === "assistant"
+    ? [["copy", "COPY"], ["regen", "REGEN"], ["del", "DELETE"]]
+    : [["edit", "EDIT"], ["del", "DELETE"]];
+  for (const [act, label] of defs) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.dataset.act = act;
+    b.dataset.i = String(idx);
+    b.textContent = label;
+    tools.appendChild(b);
+  }
+  return tools;
+}
+function updateMsgIndex(el, idx) {
+  const idxStr = String(idx);
+  if (el.dataset.i !== idxStr) el.dataset.i = idxStr;
+  const numEl = el.querySelector(".who .n");
+  const numText = pad(idx + 1);
+  if (numEl && numEl.textContent !== numText) numEl.textContent = numText;
+  el.querySelectorAll(".tools button[data-act]").forEach((b) => {
+    if (b.dataset.i !== idxStr) b.dataset.i = idxStr;
+  });
+}
+function patchMsgNode(el, m, idx, live) {
+  updateMsgIndex(el, idx);
+  const body = el.querySelector(".body");
+  if (m.role !== "assistant") {
+    let contentEl = body.querySelector(":scope > .content");
+    if (!contentEl) {
+      contentEl = document.createElement("div");
+      contentEl.className = "content";
+      insertSlot(body, contentEl, 3);
+    }
+    if (el._lastContent !== m.content) {
+      contentEl.innerHTML = `<p>${esc(m.content).replace(/\n/g, "<br>")}</p>`;
+      el._lastContent = m.content;
+    }
+    let toolsEl = body.querySelector(":scope > .tools");
+    if (!toolsEl) {
+      insertSlot(body, createToolsEl(m.role, idx), 7);
+    }
+    return;
+  }
+
+  // 1. Thinking block (preserve user-toggled open state)
+  let thinkEl = body.querySelector(":scope > details.think");
+  if (m.reasoning) {
+    if (!thinkEl) {
+      thinkEl = document.createElement("details");
+      thinkEl.className = "think";
+      const summary = document.createElement("summary");
+      const labelSpan = document.createElement("span");
+      summary.appendChild(labelSpan);
+      const tbody = document.createElement("div");
+      tbody.className = "tbody";
+      thinkEl.appendChild(summary);
+      thinkEl.appendChild(tbody);
+      const initialOpen = Boolean(live && !m.content);
+      thinkEl._expectedOpen = initialOpen;
+      thinkEl.open = initialOpen;
+      thinkEl.addEventListener("toggle", () => {
+        if (thinkEl.open !== thinkEl._expectedOpen) {
+          thinkEl.dataset.userToggled = "1";
+          thinkEl._expectedOpen = thinkEl.open;
+        }
+      });
+      insertSlot(body, thinkEl, 1);
+    } else if (!thinkEl.dataset.userToggled) {
+      const wantOpen = Boolean(live && !m.content);
+      if (thinkEl.open !== wantOpen) {
+        thinkEl._expectedOpen = wantOpen;
+        thinkEl.open = wantOpen;
+      }
+    }
+    if (el._lastReasoning !== m.reasoning) {
+      thinkEl.querySelector("summary span").textContent = `THINKING · ${m.reasoning.length} CH`;
+      thinkEl.querySelector(".tbody").textContent = m.reasoning;
+      el._lastReasoning = m.reasoning;
+    }
+  } else if (thinkEl) {
+    thinkEl.remove();
+    el._lastReasoning = undefined;
+  }
+
+  // 2. Prefill progress
+  let prefillEl = body.querySelector(":scope > .prefill");
+  if (m.progress != null) {
+    if (!prefillEl) {
+      prefillEl = document.createElement("div");
+      prefillEl.className = "prefill";
+      prefillEl.innerHTML = `<div class="meta"><span>PREFILL <b></b></span></div><div class="progress"><i></i></div>`;
+      insertSlot(body, prefillEl, 2);
+    }
+    const pct = m.progressPct || 0;
+    const key = `${m.progress}|${pct}`;
+    if (el._lastProgress !== key) {
+      prefillEl.querySelector("b").textContent = m.progress;
+      prefillEl.querySelector(".progress i").style.width = `${pct}%`;
+      el._lastProgress = key;
+    }
+  } else if (prefillEl) {
+    prefillEl.remove();
+    el._lastProgress = undefined;
+  }
+
+  // 3. Rendered markdown content
+  let contentEl = body.querySelector(":scope > .content");
+  if (m.content) {
+    if (!contentEl) {
+      contentEl = document.createElement("div");
+      contentEl.className = "content";
+      insertSlot(body, contentEl, 3);
+    }
+    if (el._lastContent !== m.content) {
+      contentEl.innerHTML = md(m.content);
+      el._lastContent = m.content;
+    }
+  } else if (contentEl) {
+    contentEl.remove();
+    el._lastContent = undefined;
+  }
+
+  // 4. Error banner
+  let errEl = body.querySelector(":scope > .err");
+  if (m.error) {
+    if (!errEl) {
+      errEl = document.createElement("div");
+      errEl.className = "err";
+      errEl.setAttribute("role", "alert");
+      insertSlot(body, errEl, 4);
+    }
+    const errText = `ERROR · ${m.error}`;
+    if (errEl.textContent !== errText) errEl.textContent = errText;
+  } else if (errEl) {
+    errEl.remove();
+  }
+
+  // 5. Streaming cursor
+  let cursorEl = body.querySelector(":scope > .cursor");
+  if (live) {
+    if (!cursorEl) {
+      cursorEl = document.createElement("span");
+      cursorEl.className = "cursor";
+      cursorEl.setAttribute("aria-hidden", "true");
+      insertSlot(body, cursorEl, 5);
+    }
+  } else if (cursorEl) {
+    cursorEl.remove();
+  }
+
+  // 6. Final metadata
+  let metaEl = body.querySelector(':scope > .meta[data-slot="final"]');
+  const metaHtmlStr = !live ? metaInnerHtml(m.meta) : "";
+  if (metaHtmlStr) {
+    if (!metaEl) {
+      metaEl = document.createElement("div");
+      metaEl.className = "meta";
+      metaEl.dataset.slot = "final";
+      insertSlot(body, metaEl, 6);
+    }
+    if (el._lastMeta !== metaHtmlStr) {
+      metaEl.innerHTML = metaHtmlStr;
+      el._lastMeta = metaHtmlStr;
+    }
+  } else if (metaEl) {
+    metaEl.remove();
+    el._lastMeta = undefined;
+  }
+
+  // 7. Action tools
+  let toolsEl = body.querySelector(":scope > .tools");
+  if (!live) {
+    if (!toolsEl) {
+      insertSlot(body, createToolsEl(m.role, idx), 7);
+    }
+  } else if (toolsEl) {
+    toolsEl.remove();
+  }
+}
+function createMsgNode(m, idx, live) {
+  const el = document.createElement("div");
+  el.className = `msg ${m.role}`;
+  el.dataset.id = ensureId(m);
+  el.dataset.i = String(idx);
+  const who = m.role === "user" ? "USER" : "MODEL";
+  el.innerHTML = `<div class="who"><span class="n">${pad(idx + 1)}</span><span>${who}</span></div><div class="body"></div>`;
+  patchMsgNode(el, m, idx, live);
+  return el;
+}
+function render(activeOnly = false) {
   const log = $("#log");
   if (!msgs.length) {
-    log.innerHTML = `<div class="empty"><h1>MacSeek</h1>DeepSeek V4.1 Flash · local Metal engine<br>Type below to start.</div>`;
+    if (!log.querySelector(":scope > .empty") || log.children.length !== 1) {
+      log.innerHTML = `<div class="empty"><h1>MacSeek</h1>DeepSeek V4.1 Flash · local Metal engine<br>Type below to start.</div>`;
+    }
     return;
   }
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-  log.innerHTML = msgs.map((m, i) => msgHtml(m, i, busy && i === msgs.length - 1 && m.role === "assistant")).join("");
+  if (activeOnly && busy) {
+    const lastIdx = msgs.length - 1;
+    const lastMsg = msgs[lastIdx];
+    if (lastMsg && lastMsg.role === "assistant") {
+      const existing = log.querySelector(`:scope > .msg[data-id="${ensureId(lastMsg)}"]`);
+      if (existing) {
+        patchMsgNode(existing, lastMsg, lastIdx, true);
+        if (atBottom || busy) log.scrollTop = log.scrollHeight;
+        return;
+      }
+    }
+  }
+
+  const emptyEl = log.querySelector(":scope > .empty");
+  if (emptyEl) emptyEl.remove();
+
+  const byId = new Map();
+  for (const child of Array.from(log.children)) {
+    if (child.classList.contains("msg") && child.dataset.id) byId.set(child.dataset.id, child);
+    else child.remove();
+  }
+
+  const keepIds = new Set(msgs.map((m) => ensureId(m)));
+  for (const [id, node] of byId) {
+    if (!keepIds.has(id)) {
+      node.remove();
+      byId.delete(id);
+    }
+  }
+
+  for (let i = 0; i < msgs.length; i++) {
+    const m = msgs[i];
+    const id = ensureId(m);
+    const live = busy && i === msgs.length - 1 && m.role === "assistant";
+    let node = byId.get(id);
+    if (!node) {
+      node = createMsgNode(m, i, live);
+      const refNode = log.children[i] || null;
+      log.insertBefore(node, refNode);
+    } else {
+      if (log.children[i] !== node) log.insertBefore(node, log.children[i] || null);
+      patchMsgNode(node, m, i, live);
+    }
+  }
   if (atBottom || busy) log.scrollTop = log.scrollHeight;
 }
 let renderQueued = false;
-function renderSoon() { if (!renderQueued) { renderQueued = true; requestAnimationFrame(() => { renderQueued = false; render(); }); } }
-function save() { store.set("chat", msgs.map(({ progress, progressPct, ...m }) => m)); }
+function renderSoon() { if (!renderQueued) { renderQueued = true; requestAnimationFrame(() => { renderQueued = false; render(true); }); } }
+function save() { store.set("chat", msgs.map(({ progress, progressPct, _id, ...m }) => m)); }
 
 $("#log").addEventListener("click", async (e) => {
-  const b = e.target.closest("button[data-act]"); if (!b || busy) return;
+  const b = e.target.closest("button[data-act]"); if (!b) return;
   const i = Number(b.dataset.i), act = b.dataset.act;
-  if (act === "copy") { await navigator.clipboard.writeText(msgs[i].content || ""); b.textContent = "COPIED"; setTimeout(() => (b.textContent = "COPY"), 900); return; }
+  if (act === "copy") {
+    try {
+      await navigator.clipboard.writeText((msgs[i] && msgs[i].content) || "");
+      b.textContent = "COPIED";
+      announce("Message copied to clipboard.");
+      clearTimeout(b._copyTimer);
+      b._copyTimer = setTimeout(() => { b.textContent = "COPY"; }, 900);
+    } catch {
+      announce("Failed to copy message.", true);
+    }
+    return;
+  }
+  if (busy) return;
   if (act === "del") { msgs.splice(i, 1); save(); render(); return; }
   if (act === "edit") { $("#input").value = msgs[i].content; msgs.splice(i); save(); render(); $("#input").focus(); return; }
   if (act === "regen") { msgs.splice(i); save(); render(); generate(); }
@@ -366,6 +635,7 @@ function setBusy(b) {
   busy = b;
   const s = $("#send"); s.textContent = b ? "STOP" : "SEND"; s.classList.toggle("stop", b);
   $("#hint-left").textContent = b ? "GENERATING" : "READY";
+  $("#log").setAttribute("aria-busy", String(b));
 }
 function buildBody() {
   const out = [];
@@ -382,9 +652,12 @@ function buildBody() {
 }
 async function generate() {
   const a = { role: "assistant", content: "", reasoning: "" };
+  ensureId(a);
   msgs.push(a); setBusy(true); render();
+  announce("Generating response.");
   ctrl = new AbortController();
   const t0 = performance.now(); let first = null;
+  let stopped = false, hadError = false;
   poll = setInterval(async () => {
     try {
       const s = await (await fetch(BASE + "/v1/stats")).json();
@@ -422,13 +695,22 @@ async function generate() {
       }
     }
   } catch (e) {
-    if (e.name !== "AbortError") a.error = String(e.message || e);
-    else a.meta = Object.assign(a.meta || {}, { finish: "stopped" });
+    if (e.name !== "AbortError") {
+      hadError = true;
+      a.error = String(e.message || e);
+      announce(`Generation error: ${a.error}`, true);
+    } else {
+      stopped = true;
+      a.meta = Object.assign(a.meta || {}, { finish: "stopped" });
+    }
   } finally {
     clearInterval(poll); delete a.progress; delete a.progressPct;
     a.meta = Object.assign(a.meta || {}, { ttft: first });
     if (!a.reasoning) delete a.reasoning;
-    setBusy(false); ctrl = null; save(); render(); refreshStats();
+    setBusy(false); ctrl = null; save(); render();
+    if (stopped) announce("Generation stopped.");
+    else if (!hadError) announce("Response complete.");
+    refreshStats();
   }
 }
 $("#composer").addEventListener("submit", (e) => {
@@ -448,9 +730,12 @@ document.addEventListener("keydown", (e) => {
 $("#newchat").addEventListener("click", () => { if (busy) return; msgs = []; save(); render(); input.focus(); });
 
 // ---------- engine status ----------
+let engineOnline = null;
 async function refreshStats() {
   try {
-    const s = await (await fetch(BASE + "/v1/stats")).json();
+    const r = await fetch(BASE + "/v1/stats");
+    if (!r.ok) throw new Error("stats error");
+    const s = await r.json();
     $("#dot").className = "dot" + (s.phase === "idle" ? "" : " busy");
     $("#phase").textContent = s.phase === "prefill" && s.prefill_total ? `PREFILL ${Math.round((100 * s.prefill_done) / s.prefill_total)}%` :
       s.phase === "decode" ? `DECODE ${s.decode_tok_s.toFixed(1)} TOK/S` : "IDLE";
@@ -463,16 +748,60 @@ async function refreshStats() {
     $("#e-decode").textContent = l.predicted_ms > 0 ? `${l.predicted_n} TOK · ${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(2)}/S` : "—";
     $("#e-ctx").textContent = `${s.context_used.toLocaleString()} / ${s.context_max.toLocaleString()}`;
     $("#e-req").textContent = s.requests;
+    if (engineOnline !== true) {
+      engineOnline = true;
+      announce("Engine online.");
+    }
   } catch {
     $("#dot").className = "dot off"; $("#phase").textContent = "OFFLINE";
+    if (engineOnline !== false) {
+      engineOnline = false;
+      announce("Engine offline.");
+    }
   }
 }
 setInterval(refreshStats, 1500);
 
 // ---------- API box ----------
-$("#api-base").textContent = BASE + "/v1";
-$("#api-curl").textContent = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"macseek","messages":[{"role":"user","content":"hi"}]}'`;
-document.querySelectorAll("code.api").forEach((c) => c.addEventListener("click", () => navigator.clipboard.writeText(c.textContent)));
+const apiBaseText = BASE + "/v1";
+const apiCurlText = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"macseek","messages":[{"role":"user","content":"hi"}]}'`;
+$("#api-base").textContent = apiBaseText;
+$("#api-base").dataset.copy = apiBaseText;
+$("#api-curl").textContent = apiCurlText;
+$("#api-curl").dataset.copy = apiCurlText;
+async function copyApiBlock(c) {
+  const text = c.dataset.copy || c.textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    c.classList.add("copied");
+    let badge = c.querySelector(".copied-badge");
+    if (!badge) {
+      badge = document.createElement("span");
+      badge.className = "copied-badge";
+      badge.setAttribute("aria-hidden", "true");
+      badge.textContent = "COPIED";
+      c.appendChild(badge);
+    }
+    announce("API snippet copied to clipboard.");
+    clearTimeout(c._copyTimer);
+    c._copyTimer = setTimeout(() => {
+      c.classList.remove("copied");
+      const b = c.querySelector(".copied-badge");
+      if (b) b.remove();
+    }, 900);
+  } catch {
+    announce("Failed to copy API snippet.", true);
+  }
+}
+document.querySelectorAll("code.api").forEach((c) => {
+  c.addEventListener("click", () => copyApiBlock(c));
+  c.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      copyApiBlock(c);
+    }
+  });
+});
 
 renderFields(); render(); refreshStats(); autosize(); input.focus();
 </script>
