@@ -46,8 +46,15 @@ header .acts button:hover, header .acts button[aria-pressed="true"] { background
 main { display: grid; grid-template-columns: 1fr 340px; min-height: 0; }
 main.nosettings { grid-template-columns: 1fr 0; }
 main.nosettings aside { display: none; }
-.chat { display: grid; grid-template-rows: 1fr auto; min-height: 0; border-right: var(--rule); }
+.chat { display: grid; grid-template-rows: 1fr auto; min-height: 0; border-right: var(--rule); position: relative; }
 main.nosettings .chat { border-right: none; }
+.drop-overlay {
+  display: none; position: absolute; inset: 0; z-index: 40;
+  background: rgba(255, 255, 255, 0.92); border: 2px dashed var(--ink); margin: 8px;
+  align-items: center; justify-content: center; pointer-events: none;
+  text-transform: uppercase; letter-spacing: .16em; font-size: 13px; font-weight: 700;
+}
+.chat.dragover .drop-overlay { display: flex; }
 
 /* ---------- transcript ---------- */
 #log { overflow-y: auto; min-height: 0; }
@@ -59,6 +66,13 @@ main.nosettings .chat { border-right: none; }
 .msg .who .n { font-size: 22px; font-weight: 700; letter-spacing: 0; line-height: 1; }
 .msg.user .who { background: var(--ink); color: var(--paper); }
 .msg .body { padding: 14px 20px; min-width: 0; overflow-wrap: anywhere; }
+.msg-imgs { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 12px; }
+.msg-thumb {
+  width: 96px; height: 96px; border: var(--hair); background: #f5f5f5; padding: 3px;
+  cursor: zoom-in; display: block; flex-shrink: 0;
+}
+.msg-thumb:hover { outline: 2px solid var(--ink); outline-offset: -2px; }
+.msg-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .msg .tools { display: flex; gap: 0; margin-top: 12px; }
 .msg .tools button { border: var(--hair); background: var(--paper); padding: 2px 8px; font-size: 11px; cursor: pointer;
   text-transform: uppercase; letter-spacing: .08em; margin-right: -1px; }
@@ -95,17 +109,83 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
 .body hr { border: none; border-top: var(--rule); }
 .body a { color: var(--ink); }
 
-/* ---------- composer ---------- */
-form#composer { display: grid; grid-template-columns: 1fr auto; border-top: var(--rule); }
+/* ---------- attachment tray & composer ---------- */
+.dock { min-width: 0; background: var(--paper); }
+#attach-err {
+  display: none; border-top: var(--rule); background: var(--ink); color: var(--paper);
+  padding: 7px 14px; font-size: 11px; text-transform: uppercase; letter-spacing: .08em;
+  align-items: center; justify-content: space-between; gap: 12px;
+}
+#attach-err.show { display: flex; }
+#attach-err button {
+  border: 1px solid var(--paper); background: var(--ink); color: var(--paper);
+  padding: 1px 7px; font-size: 10px; font-weight: 700; cursor: pointer; flex-shrink: 0;
+}
+#attach-err button:hover { background: var(--paper); color: var(--ink); }
+#attach-tray { display: none; border-top: var(--hair); background: var(--paper); }
+#attach-tray.show { display: block; }
+.tray-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 5px 14px; border-bottom: var(--hair); background: #fafafa;
+  font-size: 11px; text-transform: uppercase; letter-spacing: .08em; font-variant-numeric: tabular-nums;
+}
+.tray-bar b { font-weight: 700; }
+.tray-tiles { display: flex; align-items: flex-start; gap: 14px; padding: 12px 14px; overflow-x: auto; }
+.tile { width: 112px; flex-shrink: 0; display: flex; flex-direction: column; }
+.tile-box { position: relative; width: 112px; height: 112px; border: var(--hair); background: #f5f5f5; }
+.tile-box img { width: 100%; height: 100%; object-fit: cover; display: block; cursor: zoom-in; }
+.tile-rm {
+  position: absolute; top: 0; right: 0; width: 20px; height: 20px; border: none;
+  background: var(--ink); color: var(--paper); font-size: 10px; font-weight: 700;
+  line-height: 1; padding: 0; cursor: pointer; display: flex; align-items: center; justify-content: center;
+}
+.tile-rm:hover { background: var(--paper); color: var(--ink); outline: var(--hair); outline-offset: -1px; }
+.tile-meta {
+  margin-top: 4px; font-size: 10px; line-height: 1.35; color: var(--mute);
+  font-variant-numeric: tabular-nums;
+}
+.tile-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+form#composer { display: grid; grid-template-columns: 1fr auto auto; border-top: var(--rule); }
 #input { border: none; resize: none; padding: 14px 18px; min-height: 64px; max-height: 40vh; outline: none; background: var(--paper); }
 #input::placeholder { color: var(--mute); text-transform: uppercase; letter-spacing: .08em; font-size: 12px; }
-#send { border: none; border-left: var(--rule); background: var(--ink); color: var(--paper); padding: 0 28px; cursor: pointer;
+#attach {
+  border: none; border-left: var(--rule); background: var(--paper); color: var(--ink); padding: 0 22px; cursor: pointer;
+  text-transform: uppercase; letter-spacing: .16em; font-weight: 700; min-width: 104px;
+}
+#attach:hover:not(:disabled) { background: var(--ink); color: var(--paper); }
+#attach:disabled { opacity: 0.38; cursor: not-allowed; }
+#send { border: none; border-left: var(--hair); background: var(--ink); color: var(--paper); padding: 0 28px; cursor: pointer;
   text-transform: uppercase; letter-spacing: .16em; font-weight: 700; min-width: 120px; }
-#send:hover { background: var(--paper); color: var(--ink); }
+#send:hover:not(:disabled) { background: var(--paper); color: var(--ink); }
+#send:disabled { opacity: 0.38; cursor: not-allowed; }
 #send.stop { background: var(--paper); color: var(--ink); }
 #send.stop:hover { background: var(--ink); color: var(--paper); }
 .hint { grid-column: 1 / -1; border-top: var(--hair); font-size: 10px; text-transform: uppercase; letter-spacing: .1em;
-  color: var(--mute); padding: 4px 18px; display: flex; justify-content: space-between; }
+  color: var(--mute); padding: 4px 18px; display: flex; justify-content: space-between; gap: 12px; }
+#hint-left { color: var(--ink); font-weight: 700; }
+
+/* ---------- zoom modal ---------- */
+#zoom-modal {
+  display: none; position: fixed; inset: 0; z-index: 1000;
+  background: rgba(0, 0, 0, 0.84); padding: 24px; align-items: center; justify-content: center;
+}
+#zoom-modal.show { display: flex; }
+.zoom-frame {
+  background: var(--paper); border: var(--rule); max-width: 92vw; max-height: 92vh;
+  display: flex; flex-direction: column;
+}
+.zoom-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 6px 12px; border-bottom: var(--hair); font-size: 11px; text-transform: uppercase;
+  letter-spacing: .08em; font-variant-numeric: tabular-nums;
+}
+.zoom-bar button {
+  border: var(--hair); background: var(--ink); color: var(--paper);
+  padding: 2px 10px; font-size: 11px; font-weight: 700; cursor: pointer; text-transform: uppercase; letter-spacing: .1em;
+}
+.zoom-bar button:hover { background: var(--paper); color: var(--ink); }
+.zoom-body { padding: 12px; background: #f5f5f5; display: flex; align-items: center; justify-content: center; overflow: auto; }
+.zoom-body img { max-width: 86vw; max-height: 80vh; object-fit: contain; display: block; border: var(--hair); background: var(--paper); }
 
 /* ---------- settings ---------- */
 aside { overflow-y: auto; min-height: 0; }
@@ -143,6 +223,8 @@ code.api:hover { background: var(--ink); color: var(--paper); }
   .msg { grid-template-columns: 1fr; }
   .msg .who { flex-direction: row; align-items: baseline; border-right: none; border-bottom: var(--hair); padding: 6px 12px; }
   header .status > span:nth-child(n+3) { display: none; }
+  #attach { min-width: 76px; padding: 0 12px; }
+  #send { min-width: 80px; padding: 0 14px; }
 }
 </style>
 </head>
@@ -154,6 +236,7 @@ code.api:hover { background: var(--ink); color: var(--paper); }
     <span id="model">—</span>
     <span>CTX <b id="ctx">0</b> / <span id="ctxmax">—</span></span>
     <span>LAST <b id="lastspeed">—</b></span>
+    <span id="vision-cell"><b id="vision-status">VISION —</b></span>
   </div>
   <div class="acts">
     <button id="newchat" title="New chat (Ctrl+K)">NEW</button>
@@ -161,13 +244,29 @@ code.api:hover { background: var(--ink); color: var(--paper); }
   </div>
 </header>
 <main id="main">
-  <div class="chat">
+  <div class="chat" id="chat">
     <div id="log"></div>
-    <form id="composer" autocomplete="off">
-      <textarea id="input" rows="2" placeholder="Message — Enter to send, Shift+Enter for newline"></textarea>
-      <button id="send" type="submit">SEND</button>
-      <div class="hint"><span id="hint-left">READY</span><span>ENTER SEND · SHIFT+ENTER NEWLINE · ESC STOP</span></div>
-    </form>
+    <div class="drop-overlay" aria-hidden="true">DROP IMAGES TO ATTACH</div>
+    <div class="dock">
+      <div id="attach-err" role="alert">
+        <span id="attach-err-msg"></span>
+        <button id="attach-err-close" type="button" aria-label="Dismiss error">X</button>
+      </div>
+      <div id="attach-tray">
+        <div class="tray-bar">
+          <b>ATTACHMENTS</b>
+          <span id="tray-budget">0 / 16 IMG · 0.0 / 72.0 MP</span>
+        </div>
+        <div class="tray-tiles" id="tray-tiles"></div>
+      </div>
+      <form id="composer" autocomplete="off">
+        <input id="file-input" type="file" accept="image/*" multiple hidden>
+        <textarea id="input" rows="2" placeholder="Message — Enter to send, Shift+Enter for newline"></textarea>
+        <button id="attach" type="button" title="Attach images">ATTACH</button>
+        <button id="send" type="submit">SEND</button>
+        <div class="hint"><span id="hint-left">READY</span><span>ENTER SEND · PASTE IMAGE · SHIFT+ENTER NEWLINE · ESC STOP</span></div>
+      </form>
+    </div>
   </div>
   <aside id="settings">
     <section>
@@ -204,6 +303,15 @@ code.api:hover { background: var(--ink); color: var(--paper); }
     </section>
   </aside>
 </main>
+<div id="zoom-modal" role="dialog" aria-modal="true" aria-label="Image preview">
+  <div class="zoom-frame">
+    <div class="zoom-bar">
+      <span id="zoom-caption"></span>
+      <button id="zoom-close" type="button">CLOSE [ESC]</button>
+    </div>
+    <div class="zoom-body"><img id="zoom-img" alt="Zoomed image preview"></div>
+  </div>
+</div>
 <script>
 "use strict";
 const $ = (s) => document.querySelector(s);
@@ -225,10 +333,205 @@ const FIELDS = [
 const DEFAULTS = Object.fromEntries(FIELDS.map((f) => [f[0], f[3]]));
 const store = {
   get(k, d) { try { const v = localStorage.getItem("macseek." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { localStorage.setItem("macseek." + k, JSON.stringify(v)); },
+  set(k, v) { try { localStorage.setItem("macseek." + k, JSON.stringify(v)); return true; } catch { return false; } },
 };
 let prefs = Object.assign({ mode: "thinking", effort: "high", system: "", stop: "" }, DEFAULTS, store.get("prefs", {}));
-let msgs = store.get("chat", []);   // {role, content, reasoning?, meta?}
+const savedMsgs = store.get("chat", []);
+let msgs = Array.isArray(savedMsgs) ? savedMsgs : [];   // {role, content, images?, reasoning?, meta?}
+
+// ---------- vision & attachments ----------
+const DEFAULT_VISION_LIMITS = {
+  max_images_per_request: 16,
+  max_image_edge: 16384,
+  max_image_pixels: 36000000,
+  max_request_pixels: 72000000,
+  max_image_bytes: 32 * 1024 * 1024,
+  max_body_bytes: 64 * 1024 * 1024,
+};
+let visionEnabled = null;   // null = unknown, true = on, false = off
+let visionLimits = Object.assign({}, DEFAULT_VISION_LIMITS);
+let staged = [];            // {id, name, type, bytes, width, height, dataUrl}
+let attachErr = "";
+let nextImgId = 1;
+
+function fmtBytes(b) {
+  if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + " MB";
+  if (b >= 1024) return (b / 1024).toFixed(1) + " KB";
+  return b + " B";
+}
+function fmtMp(px) { return (px / 1e6).toFixed(1); }
+function historyImageStats() {
+  let count = 0, pixels = 0, bytes = 0;
+  for (const m of msgs) {
+    if (m.role === "user" && Array.isArray(m.images)) {
+      for (const img of m.images) {
+        count++;
+        pixels += (img.width || 0) * (img.height || 0);
+        bytes += img.dataUrl ? img.dataUrl.length : 0;
+      }
+    }
+  }
+  return { count, pixels, bytes };
+}
+function estimateRequestBodyBytes(extraImages) {
+  const out = buildMessagesPayload(extraImages);
+  let len = 512;
+  for (const m of out) {
+    if (typeof m.content === "string") len += m.content.length + 48;
+    else if (Array.isArray(m.content)) {
+      for (const b of m.content) {
+        if (b.type === "image_url" && b.image_url && b.image_url.url) len += b.image_url.url.length + 64;
+        else if (b.type === "text" && b.text) len += b.text.length + 48;
+      }
+    }
+  }
+  return len;
+}
+function setAttachError(msg) {
+  attachErr = msg || "";
+  const el = $("#attach-err");
+  $("#attach-err-msg").textContent = attachErr;
+  el.classList.toggle("show", !!attachErr);
+}
+function updateHintLeft() {
+  if (busy) { $("#hint-left").textContent = "GENERATING"; return; }
+  if (visionEnabled === false) { $("#hint-left").textContent = "VISION OFF — NO MMPROJ LOADED"; return; }
+  $("#hint-left").textContent = "READY";
+}
+function validateStagedForSend() {
+  if (!staged.length) return "";
+  if (visionEnabled === false) return "VISION DISABLED — NO MMPROJ PROJECTOR LOADED ON SERVER";
+  const lim = visionLimits;
+  const hist = historyImageStats();
+  const stagedPx = staged.reduce((s, img) => s + img.width * img.height, 0);
+  if (hist.count + staged.length > lim.max_images_per_request)
+    return `IMAGE LIMIT EXCEEDED (${hist.count + staged.length} / ${lim.max_images_per_request} MAX PER REQUEST)`;
+  if (hist.pixels + stagedPx > lim.max_request_pixels)
+    return `REQUEST PIXEL BUDGET EXCEEDED (${fmtMp(hist.pixels + stagedPx)} / ${fmtMp(lim.max_request_pixels)} MP MAX)`;
+  const estBytes = estimateRequestBodyBytes(staged);
+  if (estBytes > lim.max_body_bytes)
+    return `REQUEST BODY LIMIT EXCEEDED (${fmtBytes(estBytes)} > ${fmtBytes(lim.max_body_bytes)} MAX)`;
+  return "";
+}
+function syncComposerState() {
+  const attachBtn = $("#attach");
+  attachBtn.disabled = visionEnabled === false || busy;
+  attachBtn.title = visionEnabled === false ? "Vision disabled (no mmproj loaded)" : "Attach images";
+  const sendBtn = $("#send");
+  if (busy) {
+    sendBtn.disabled = false;
+  } else {
+    const blocked = validateStagedForSend();
+    sendBtn.disabled = !!blocked;
+    if (blocked && !attachErr) setAttachError(blocked);
+  }
+  updateHintLeft();
+}
+function renderTray() {
+  const tray = $("#attach-tray");
+  tray.classList.toggle("show", staged.length > 0);
+  const lim = visionLimits;
+  const stagedPx = staged.reduce((s, img) => s + img.width * img.height, 0);
+  $("#tray-budget").textContent = `${staged.length} / ${lim.max_images_per_request} IMG · ${fmtMp(stagedPx)} / ${fmtMp(lim.max_request_pixels)} MP`;
+  $("#tray-tiles").innerHTML = staged.map((img, idx) =>
+    `<div class="tile" data-staged="${idx}">` +
+      `<div class="tile-box">` +
+        `<img src="${img.dataUrl}" alt="${esc(img.name)} preview" data-zoom-staged="${idx}">` +
+        `<button class="tile-rm" type="button" data-rm-staged="${idx}" aria-label="Remove ${esc(img.name)}">X</button>` +
+      `</div>` +
+      `<div class="tile-meta"><div class="tile-name" title="${esc(img.name)}">${esc(img.name)}</div><div>${img.width}x${img.height} · ${fmtBytes(img.bytes)}</div></div>` +
+    `</div>`
+  ).join("");
+  syncComposerState();
+}
+function openZoom(img) {
+  if (!img || !img.dataUrl) return;
+  $("#zoom-img").src = img.dataUrl;
+  $("#zoom-img").alt = img.name || "Attached image";
+  $("#zoom-caption").textContent = `${img.name || "image"} · ${img.width || 0}x${img.height || 0} · ${fmtBytes(img.bytes || 0)}`;
+  $("#zoom-modal").classList.add("show");
+}
+function closeZoom() {
+  $("#zoom-modal").classList.remove("show");
+  $("#zoom-img").src = "";
+}
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result || ""));
+    r.onerror = () => reject(new Error("failed to read file"));
+    r.readAsDataURL(file);
+  });
+}
+function decodeImageDims(dataUrl) {
+  return new Promise((resolve, reject) => {
+    const im = new Image();
+    im.onload = () => resolve({ width: im.naturalWidth, height: im.naturalHeight });
+    im.onerror = () => reject(new Error("unreadable image"));
+    im.src = dataUrl;
+  });
+}
+async function addImageFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  if (visionEnabled === false) {
+    setAttachError("VISION DISABLED — NO MMPROJ PROJECTOR LOADED ON SERVER");
+    return;
+  }
+  const lim = visionLimits;
+  const errs = [];
+  for (const file of files) {
+    const name = file.name || `paste-${nextImgId}.png`;
+    if (!file.type || !file.type.startsWith("image/")) {
+      errs.push(`UNSUPPORTED FILE: ${name}`);
+      continue;
+    }
+    if (file.size > lim.max_image_bytes) {
+      errs.push(`${name}: SIZE ${fmtBytes(file.size)} EXCEEDS MAX ${fmtBytes(lim.max_image_bytes)}`);
+      continue;
+    }
+    const hist = historyImageStats();
+    if (hist.count + staged.length + 1 > lim.max_images_per_request) {
+      errs.push(`${name}: MAX ${lim.max_images_per_request} IMAGES PER REQUEST EXCEEDED`);
+      continue;
+    }
+    let dataUrl, dims;
+    try {
+      dataUrl = await readFileAsDataUrl(file);
+      dims = await decodeImageDims(dataUrl);
+    } catch {
+      errs.push(`${name}: FAILED TO DECODE IMAGE`);
+      continue;
+    }
+    if (dims.width <= 0 || dims.height <= 0) {
+      errs.push(`${name}: INVALID IMAGE DIMENSIONS`);
+      continue;
+    }
+    if (dims.width > lim.max_image_edge || dims.height > lim.max_image_edge) {
+      errs.push(`${name}: ${dims.width}x${dims.height} EXCEEDS MAX EDGE ${lim.max_image_edge} PX`);
+      continue;
+    }
+    const px = dims.width * dims.height;
+    if (px > lim.max_image_pixels) {
+      errs.push(`${name}: ${fmtMp(px)} MP EXCEEDS MAX ${fmtMp(lim.max_image_pixels)} MP PER IMAGE`);
+      continue;
+    }
+    const stagedPx = staged.reduce((s, img) => s + img.width * img.height, 0);
+    if (hist.pixels + stagedPx + px > lim.max_request_pixels) {
+      errs.push(`${name}: CUMULATIVE ${fmtMp(hist.pixels + stagedPx + px)} MP EXCEEDS MAX ${fmtMp(lim.max_request_pixels)} MP`);
+      continue;
+    }
+    const candidate = { id: nextImgId++, name, type: file.type, bytes: file.size, width: dims.width, height: dims.height, dataUrl };
+    const estBytes = estimateRequestBodyBytes(staged.concat([candidate]));
+    if (estBytes > lim.max_body_bytes) {
+      errs.push(`${name}: REQUEST BODY ${fmtBytes(estBytes)} EXCEEDS MAX ${fmtBytes(lim.max_body_bytes)}`);
+      continue;
+    }
+    staged.push(candidate);
+  }
+  setAttachError(errs.length ? errs[0] + (errs.length > 1 ? ` (+${errs.length - 1} MORE)` : "") : "");
+  renderTray();
+}
 
 function renderFields() {
   $("#fields").innerHTML = FIELDS.map(([k, label, sub, , step]) =>
@@ -330,7 +633,14 @@ function msgHtml(m, idx, live) {
     if (live) body += `<span class="cursor"></span>`;
     else body += metaHtml(m.meta);
   } else {
-    body = `<p>${esc(m.content).replace(/\n/g, "<br>")}</p>`;
+    if (Array.isArray(m.images) && m.images.length) {
+      body += `<div class="msg-imgs">` + m.images.map((img, j) =>
+        `<button class="msg-thumb" type="button" data-zoom-msg="${idx}" data-zoom-img="${j}" title="${esc(img.name || "image")} (${img.width || 0}x${img.height || 0})">` +
+          `<img src="${img.dataUrl}" alt="${esc(img.name || "attached image")}">` +
+        `</button>`
+      ).join("") + `</div>`;
+    }
+    if (m.content) body += `<p>${esc(String(m.content)).replace(/\n/g, "<br>")}</p>`;
   }
   const tools = live ? "" : `<div class="tools">` +
     (m.role === "assistant" ? `<button data-act="copy" data-i="${idx}">COPY</button><button data-act="regen" data-i="${idx}">REGEN</button>` : `<button data-act="edit" data-i="${idx}">EDIT</button>`) +
@@ -349,15 +659,96 @@ function render() {
 }
 let renderQueued = false;
 function renderSoon() { if (!renderQueued) { renderQueued = true; requestAnimationFrame(() => { renderQueued = false; render(); }); } }
-function save() { store.set("chat", msgs.map(({ progress, progressPct, ...m }) => m)); }
+function save() {
+  const clean = msgs.map(({ progress, progressPct, ...m }) => m);
+  if (!store.set("chat", clean)) {
+    // Quota exceeded on large base64 payloads: keep full images in memory and persist text-only fallback.
+    store.set("chat", clean.map(({ images, ...m }) => m));
+  }
+}
 
 $("#log").addEventListener("click", async (e) => {
+  const z = e.target.closest("[data-zoom-msg]");
+  if (z) {
+    const m = msgs[Number(z.dataset.zoomMsg)];
+    const img = m && m.images && m.images[Number(z.dataset.zoomImg)];
+    if (img) openZoom(img);
+    return;
+  }
   const b = e.target.closest("button[data-act]"); if (!b || busy) return;
   const i = Number(b.dataset.i), act = b.dataset.act;
   if (act === "copy") { await navigator.clipboard.writeText(msgs[i].content || ""); b.textContent = "COPIED"; setTimeout(() => (b.textContent = "COPY"), 900); return; }
-  if (act === "del") { msgs.splice(i, 1); save(); render(); return; }
-  if (act === "edit") { $("#input").value = msgs[i].content; msgs.splice(i); save(); render(); $("#input").focus(); return; }
+  if (act === "del") { msgs.splice(i, 1); save(); render(); renderTray(); return; }
+  if (act === "edit") {
+    $("#input").value = msgs[i].content || "";
+    staged = Array.isArray(msgs[i].images) ? msgs[i].images.map((img) => Object.assign({}, img)) : [];
+    msgs.splice(i); setAttachError(""); save(); render(); renderTray(); autosize(); $("#input").focus();
+    return;
+  }
   if (act === "regen") { msgs.splice(i); save(); render(); generate(); }
+});
+
+$("#tray-tiles").addEventListener("click", (e) => {
+  const rm = e.target.closest("[data-rm-staged]");
+  if (rm) {
+    staged.splice(Number(rm.dataset.rmStaged), 1);
+    setAttachError("");
+    renderTray();
+    return;
+  }
+  const z = e.target.closest("[data-zoom-staged]");
+  if (z) {
+    const img = staged[Number(z.dataset.zoomStaged)];
+    if (img) openZoom(img);
+  }
+});
+$("#attach-err-close").addEventListener("click", () => setAttachError(""));
+$("#zoom-close").addEventListener("click", closeZoom);
+$("#zoom-modal").addEventListener("click", (e) => { if (e.target === $("#zoom-modal")) closeZoom(); });
+$("#attach").addEventListener("click", () => { if (!$("#attach").disabled) $("#file-input").click(); });
+$("#file-input").addEventListener("change", (e) => { addImageFiles(e.target.files); e.target.value = ""; });
+
+document.addEventListener("paste", (e) => {
+  if (busy || (e.target && e.target.closest && e.target.closest("aside#settings"))) return;
+  const items = e.clipboardData && e.clipboardData.items;
+  if (!items) return;
+  const files = [];
+  for (const it of items) {
+    if (it.kind === "file" && it.type && it.type.startsWith("image/")) {
+      const f = it.getAsFile();
+      if (f) files.push(f);
+    }
+  }
+  if (files.length) {
+    e.preventDefault();
+    addImageFiles(files);
+  }
+});
+
+let dragDepth = 0;
+const chatEl = $("#chat");
+const hasDraggedFiles = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files");
+chatEl.addEventListener("dragenter", (e) => {
+  if (!hasDraggedFiles(e) || busy) return;
+  e.preventDefault();
+  dragDepth++;
+  chatEl.classList.add("dragover");
+});
+chatEl.addEventListener("dragover", (e) => {
+  if (!hasDraggedFiles(e) || busy) return;
+  e.preventDefault();
+});
+chatEl.addEventListener("dragleave", (e) => {
+  if (!hasDraggedFiles(e)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) chatEl.classList.remove("dragover");
+});
+chatEl.addEventListener("drop", (e) => {
+  if (!hasDraggedFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  chatEl.classList.remove("dragover");
+  if (!busy && e.dataTransfer && e.dataTransfer.files) addImageFiles(e.dataTransfer.files);
 });
 
 // ---------- generation ----------
@@ -365,12 +756,33 @@ let busy = false, ctrl = null, poll = null;
 function setBusy(b) {
   busy = b;
   const s = $("#send"); s.textContent = b ? "STOP" : "SEND"; s.classList.toggle("stop", b);
-  $("#hint-left").textContent = b ? "GENERATING" : "READY";
+  syncComposerState();
 }
-function buildBody() {
+function serializeUserMessage(m) {
+  if (Array.isArray(m.images) && m.images.length) {
+    const blocks = m.images.map((img) => ({ type: "image_url", image_url: { url: img.dataUrl } }));
+    if (m.content) blocks.push({ type: "text", text: m.content });
+    return { role: "user", content: blocks };
+  }
+  return { role: "user", content: m.content || "" };
+}
+function buildMessagesPayload(extraImages) {
   const out = [];
   if (prefs.system.trim()) out.push({ role: "system", content: prefs.system });
-  for (const m of msgs) if (m.content || m.role === "user") out.push({ role: m.role, content: m.content });
+  for (const m of msgs) {
+    if (m.role === "user") {
+      if (m.content || (Array.isArray(m.images) && m.images.length)) out.push(serializeUserMessage(m));
+    } else if (m.content) {
+      out.push({ role: m.role, content: m.content });
+    }
+  }
+  if (Array.isArray(extraImages) && extraImages.length) {
+    out.push(serializeUserMessage({ role: "user", content: $("#input").value || "", images: extraImages }));
+  }
+  return out;
+}
+function buildBody() {
+  const out = buildMessagesPayload();
   const body = {
     model: "macseek", messages: out, stream: true, stream_options: { include_usage: true },
     chat_template_kwargs: { thinking_mode: prefs.mode }, reasoning_effort: prefs.effort,
@@ -434,18 +846,27 @@ async function generate() {
 $("#composer").addEventListener("submit", (e) => {
   e.preventDefault();
   if (busy) { ctrl && ctrl.abort(); return; }
-  const text = $("#input").value; if (!text.trim()) return;
-  msgs.push({ role: "user", content: text }); $("#input").value = ""; autosize(); save(); generate();
+  const text = $("#input").value;
+  if (!text.trim() && !staged.length) return;
+  const blocked = validateStagedForSend();
+  if (blocked) { setAttachError(blocked); syncComposerState(); return; }
+  const msg = { role: "user", content: text };
+  if (staged.length) msg.images = staged.slice();
+  msgs.push(msg);
+  $("#input").value = ""; staged = []; setAttachError(""); autosize(); renderTray(); save(); generate();
 });
 const input = $("#input");
 function autosize() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, innerHeight * 0.4) + "px"; }
 input.addEventListener("input", autosize);
 input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#composer").requestSubmit(); } });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && busy) ctrl && ctrl.abort();
+  if (e.key === "Escape") {
+    if ($("#zoom-modal").classList.contains("show")) { closeZoom(); return; }
+    if (busy) ctrl && ctrl.abort();
+  }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); $("#newchat").click(); }
 });
-$("#newchat").addEventListener("click", () => { if (busy) return; msgs = []; save(); render(); input.focus(); });
+$("#newchat").addEventListener("click", () => { if (busy) return; msgs = []; staged = []; setAttachError(""); save(); render(); renderTray(); input.focus(); });
 
 // ---------- engine status ----------
 async function refreshStats() {
@@ -463,8 +884,20 @@ async function refreshStats() {
     $("#e-decode").textContent = l.predicted_ms > 0 ? `${l.predicted_n} TOK · ${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(2)}/S` : "—";
     $("#e-ctx").textContent = `${s.context_used.toLocaleString()} / ${s.context_max.toLocaleString()}`;
     $("#e-req").textContent = s.requests;
+    const v = s.vision && typeof s.vision === "object" ? s.vision : null;
+    visionEnabled = Boolean(v && v.enabled);
+    const nextLim = Object.assign({}, DEFAULT_VISION_LIMITS);
+    if (v && v.enabled) {
+      for (const k of Object.keys(DEFAULT_VISION_LIMITS)) {
+        if (typeof v[k] === "number" && Number.isFinite(v[k]) && v[k] > 0) nextLim[k] = v[k];
+      }
+    }
+    visionLimits = nextLim;
+    $("#vision-status").textContent = visionEnabled ? "VISION ON" : "VISION OFF";
+    renderTray();
   } catch {
     $("#dot").className = "dot off"; $("#phase").textContent = "OFFLINE";
+    $("#vision-status").textContent = "VISION —";
   }
 }
 setInterval(refreshStats, 1500);
@@ -474,7 +907,7 @@ $("#api-base").textContent = BASE + "/v1";
 $("#api-curl").textContent = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"macseek","messages":[{"role":"user","content":"hi"}]}'`;
 document.querySelectorAll("code.api").forEach((c) => c.addEventListener("click", () => navigator.clipboard.writeText(c.textContent)));
 
-renderFields(); render(); refreshStats(); autosize(); input.focus();
+renderFields(); render(); renderTray(); refreshStats(); autosize(); input.focus();
 </script>
 </body>
 </html>
