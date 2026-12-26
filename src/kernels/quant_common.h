@@ -15,16 +15,6 @@ constant uint q_q1_0_gridh[1024] __attribute__((aligned(16))) = {Q_Q1_0_GRID_HAL
 static inline uint4 q_tbl4(constant uint* t, uint i) { return ((constant uint4*)t)[i]; }
 static inline uint2 q_tbl2(constant uint* t, uint i) { return ((constant uint2*)t)[i]; }
 
-// 7-bit IQ2 sign index + parity -> 8 half sign-bit masks (4 x uint32), computed in registers (beats table lookup)
-static inline uint4 q_iq2_sign_mask4(uint s7) {
-  const uint b = s7 | ((popcount(s7) & 1u) << 7);
-  return uint4(
-      ((b & 0x01u) << 15) | ((b & 0x02u) << 30),
-      ((b & 0x04u) << 13) | ((b & 0x08u) << 28),
-      ((b & 0x10u) << 11) | ((b & 0x20u) << 26),
-      ((b & 0x40u) <<  9) | ((b & 0x80u) << 24));
-}
-
 // ---- unaligned-safe loads: GGUF blocks are only 2-byte aligned (34/50/66/176/210-byte blocks) ----
 static inline uint q_ld32(device const uchar* p) {
   device const ushort* s = (device const ushort*)p;

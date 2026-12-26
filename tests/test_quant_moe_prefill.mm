@@ -62,6 +62,7 @@ int main() {
       {QType::IQ2_XS, QType::IQ1_M, QType::Q5_K, 128, 6, 12, true, kPopular, -1, 0, 40},
       {QType::IQ2_XXS, QType::IQ2_S, QType::Q8_0, 160, 6, 16, true, kZipf, -1, -1, 40},
       {QType::IQ2_S, QType::IQ2_S, QType::Q5_K, 80, 2, 5, true, kPopular, -1, -1, 0},
+      {QType::IQ2_S, QType::IQ2_S, QType::Q5_K, 80, 2, 5, true, kPopular, 1, 0, 0},
       {QType::IQ2_S, QType::IQ2_S, QType::Q5_K, 80, 2, 5, true, kPopular, 0, 1, 0},
       {QType::IQ3_XXS, QType::IQ3_S, QType::Q8_0, 160, 6, 16, true, kZipf, -1, -1, 40},
       {QType::IQ3_S, QType::IQ3_XXS, QType::BF16, 80, 2, 5, true, kPopular, -1, -1, 0},
@@ -82,6 +83,7 @@ int main() {
   // explicit expert sizes (kSizes): expert 0 takes every token (> 512), the rest straddle the tile classes
   const int sizes[] = {1, 1, 2, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 100, 129, 200, 300};
   auto& dev = ms::Device::get();
+  (void)mq::moe_prefill_layout_ok();
   int fails = 0;
   for (const Case& c : cases) {
     std::mt19937 rng(42 + c.n + c.rt);

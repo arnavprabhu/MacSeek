@@ -12,6 +12,8 @@ namespace ms::q {
 struct MvCfg { int nr = 0, rsg = 0, ks = 0; };
 
 bool matvec_supported(QType t);
+bool matvec_exact_supported(QType t);
+bool matmul_supported(QType t);
 bool moe_routed_supported(QType t);
 bool moe_shared_supported(QType t);
 
@@ -134,13 +136,17 @@ struct MoePrefillArgs {
   Buffer X;                           // F32[n_tokens x 5120]
   Buffer Y;                           // F32[n_tokens x 5120], ACCUMULATED
   Buffer scratch;                     // >= moe_prefill_scratch_bytes(total, n_tokens, n_exp)
-  // kernel selection (-1 = env / default): path 1 = per-simdgroup register-dequant kernels (MACSEEK_MOEP_PATH, default),
+  // kernel selection (-1 = env / default): path 1 = per-simdgroup register-dequant kernels (MACSEEK_MOEP_PATH, default;
+  // falls back to path 0 automatically if the GPU's cooperative-tensor layout differs from q_coop_deq),
   // 0 = threadgroup dequant-tile kernels (previous implementation); shared_dense 1 = shared expert through half
   // pre-dequantization + dense GEMMs (MACSEEK_MOEP_SHDENSE, default), 0 = through the grouped kernels
   int path = -1;
   int shared_dense = -1;
 };
 size_t moe_prefill_scratch_bytes(int total_entries, int n_tokens, int n_exp = 384);
+// Runs a one-time GPU probe (outside any caller Enc) to check whether the GPU's cooperative-tensor layout matches
+// q_coop_deq. Returns false when MACSEEK_MOEP_PATH != 1 or the layout differs (encode_moe_prefill falls back to path 0).
+bool moe_prefill_layout_ok();
 void encode_moe_prefill(Enc& e, const MoePrefillArgs& a);
 
 }  // namespace ms::q

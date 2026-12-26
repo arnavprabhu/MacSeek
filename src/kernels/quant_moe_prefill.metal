@@ -353,22 +353,43 @@ kernel void q_moe_rgu(device const half* Xg [[buffer(0)]], device half* H [[buff
     op.run(xs, wu, cU);
   }
   // destination layout: elements 4j..4j+3 are 4 consecutive weight rows of one token (one 8-byte H store)
-  for (uint16_t i = 0; i < cG.get_capacity(); i += 4) {
-    auto idx = cG.get_multidimensional_index(i);  // [0] = weight row within tile, [1] = token within tile
-    const uint r = r0 + idx[0], t = idx[1];
-    if (t >= m || r >= a.inter) continue;
-    const float w = base + t < a.total ? wt[base + t] : 1.f;
-    const float4 g = min(float4(cG[i], cG[i + 1], cG[i + 2], cG[i + 3]), 10.f);
-    const float4 u = clamp(float4(cU[i], cU[i + 1], cU[i + 2], cU[i + 3]), -10.f, 10.f);
-    const half4 h = half4(g / (1.f + exp(-g)) * u * w);
-    auto id3 = cG.get_multidimensional_index(i + 3);
-    if (id3[0] == idx[0] + 3 && id3[1] == idx[1]) {
-      *(device half4*)(H + (ulong)(base + t) * a.inter + r) = h;
-    } else {  // layout guard (never taken on M5): scalar stores
-      for (int c = 0; c < 4; c++) {
-        auto ic = cG.get_multidimensional_index(i + c);
-        H[(ulong)(base + ic[1]) * a.inter + r0 + ic[0]] = h[c];
+  const uint16_t cap = cG.get_capacity();
+  for (uint16_t i = 0; i < cap; i += 4) {
+    if (i + 3 < cap && cG.is_valid_element(i) && cG.is_valid_element(i + 1) &&
+        cG.is_valid_element(i + 2) && cG.is_valid_element(i + 3)) {
+      auto id0 = cG.get_multidimensional_index(i);  // [0] = weight row within tile, [1] = token within tile
+      auto id1 = cG.get_multidimensional_index(i + 1);
+      auto id2 = cG.get_multidimensional_index(i + 2);
+      auto id3 = cG.get_multidimensional_index(i + 3);
+      if (id1[0] == id0[0] + 1 && id1[1] == id0[1] &&
+          id2[0] == id0[0] + 2 && id2[1] == id0[1] &&
+          id3[0] == id0[0] + 3 && id3[1] == id0[1]) {
+        const uint r = r0 + id0[0], t = id0[1];
+        if (t >= m || r >= a.inter) continue;
+        if (r + 3 < a.inter) {
+          const float w = base + t < a.total ? wt[base + t] : 1.f;
+          const float4 g = min(float4(cG[i], cG[i + 1], cG[i + 2], cG[i + 3]), 10.f);
+          const float4 u = clamp(float4(cU[i], cU[i + 1], cU[i + 2], cU[i + 3]), -10.f, 10.f);
+          const half4 h = half4(g / (1.f + exp(-g)) * u * w);
+          if (((r | a.inter) & 3u) == 0) {
+            *(device half4*)(H + (ulong)(base + t) * a.inter + r) = h;
+          } else {
+            device half* dst = H + (ulong)(base + t) * a.inter + r;
+            dst[0] = h[0]; dst[1] = h[1]; dst[2] = h[2]; dst[3] = h[3];
+          }
+          continue;
+        }
       }
+    }
+    for (uint16_t c = 0; c < 4 && i + c < cap; ++c) {
+      if (!cG.is_valid_element(i + c)) continue;
+      auto ic = cG.get_multidimensional_index(i + c);
+      const uint rc = r0 + ic[0], tc = ic[1];
+      if (tc >= m || rc >= a.inter) continue;
+      const float w = base + tc < a.total ? wt[base + tc] : 1.f;
+      const float g = min(cG[i + c], 10.f);
+      const float u = clamp(cU[i + c], -10.f, 10.f);
+      H[(ulong)(base + tc) * a.inter + rc] = half(g / (1.f + exp(-g)) * u * w);
     }
   }
 }
@@ -472,6 +493,78 @@ Q_MOER_GU(QB_Q5K, "q5_k", 32, 32, 32, 4) Q_MOER_DN(QB_Q5K, "q5_k", 32, 64, 32, 4
 Q_MOER_GU(QB_Q6K, "q6_k", 32, 32, 32, 4) Q_MOER_DN(QB_Q6K, "q6_k", 32, 64, 32, 4)
 Q_MOER_GU(QB_Q8_0, "q8_0", 32, 32, 32, 4) Q_MOER_DN(QB_Q8_0, "q8_0", 32, 64, 32, 4)
 Q_MOER_GU(QB_BF16, "bf16", 32, 32, 32, 4) Q_MOER_DN(QB_BF16, "bf16", 32, 64, 32, 4)
+
+// Runtime layout probe for q_coop_deq: checks that the GPU's right-input cooperative-tensor layout for
+// matmul2d<(TM, TN, TK, transpose_right), execution_simdgroup> matches q_coop_deq across all 12 instantiated shapes.
+// Grid 1, 32 threads (1 simdgroup). out[lane] == 0 on all lanes iff every shape matches.
+template <int TM, int TN, int TK>
+static inline int q_moe_check_shape(device half* Xbuf, device float* Zbuf, ushort lane) {
+  constexpr int RB = TN / 8, NG = TK / 16, CAP = 4 * RB * NG;
+  tensor<device half, dextents<int32_t, 2>, tensor_inline> tX(Xbuf, dextents<int32_t, 2>(TK, TM));
+  tensor<device float, dextents<int32_t, 2>, tensor_inline> tZ(Zbuf, dextents<int32_t, 2>(TN, TM));
+  constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroup> op;
+  auto cw = op.template get_right_input_cooperative_tensor<half, half, float>();
+  auto cT = op.template get_destination_cooperative_tensor<decltype(tX), decltype(cw), float>();
+  if (cw.get_capacity() != CAP) return 1000;
+  uint inv = 0;
+  for (uint16_t i = 0; i < CAP; ++i) {
+    if (!cw.is_valid_element(i)) inv++;
+  }
+  if (simd_sum(inv) != 0u) return int(inv) + 1000;
+  const int q = int((lane & 1u) | ((lane >> 2) & 2u));
+  const int rr = int(((lane >> 1) & 3u) | ((lane >> 2) & 4u));
+  int bad = 0;
+  for (int gbase = 0; gbase < NG; gbase++) {
+    const int kbase = 16 * gbase;
+    for (int idx = lane; idx < TM * TK; idx += 32) {
+      const int t = idx / TK, k = idx - t * TK;
+      Xbuf[idx] = (t < 16 && k == kbase + t) ? half(1.f) : half(0.f);
+    }
+    for (int idx = lane; idx < TM * TN; idx += 32) Zbuf[idx] = -1.f;
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.f;
+    for (int rb = 0; rb < RB; rb++) {
+      const int r = rr + 8 * rb;
+      for (int g = 0; g < NG; g++) {
+        const int i = 4 * (RB * g + rb);
+        for (int c = 0; c < 4; c++) {
+          cw[i + c] = (g == gbase) ? half(float(r * 16 + (4 * q + c) + 1)) : half(0.f);
+        }
+      }
+    }
+    auto xs = tX.slice(0, 0);
+    op.run(xs, cw, cT);
+    auto zs = tZ.slice(0, 0);
+    cT.store(zs);
+    threadgroup_barrier(mem_flags::mem_device);
+    for (int idx = lane; idx < TM * TN; idx += 32) {
+      const int t = idx / TN, r = idx - t * TN;
+      const float expect = (t < 16) ? float(r * 16 + t + 1) : 0.f;
+      if (Zbuf[idx] != expect) bad++;
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+  }
+  return bad;
+}
+
+kernel void q_moe_layout_check(device half* Xbuf [[buffer(0)]], device float* Zbuf [[buffer(1)]],
+                               device int* out [[buffer(2)]], ushort lane [[thread_index_in_simdgroup]]) {
+  int bad = 0;
+  bad += q_moe_check_shape<64, 16, 64>(Xbuf, Zbuf, lane);
+  bad += q_moe_check_shape<48, 16, 64>(Xbuf, Zbuf, lane);
+  bad += q_moe_check_shape<32, 32, 64>(Xbuf, Zbuf, lane);
+  bad += q_moe_check_shape<16, 32, 64>(Xbuf, Zbuf, lane);
+  bad += q_moe_check_shape<64, 16, 32>(Xbuf, Zbuf, lane);
+  bad += q_moe_check_shape<48, 16, 32>(Xbuf, Zbuf, lane);
+  bad += q_moe_check_shape<32, 32, 32>(Xbuf, Zbuf, lane);
+  bad += q_moe_check_shape<16, 32, 32>(Xbuf, Zbuf, lane);
+  bad += q_moe_check_shape<64, 32, 32>(Xbuf, Zbuf, lane);
+  bad += q_moe_check_shape<48, 32, 32>(Xbuf, Zbuf, lane);
+  bad += q_moe_check_shape<32, 64, 32>(Xbuf, Zbuf, lane);
+  bad += q_moe_check_shape<16, 64, 32>(Xbuf, Zbuf, lane);
+  out[lane] = bad;
+}
 
 
 kernel void q_moe_reduce(device const float* Z [[buffer(0)]], device float* Y [[buffer(1)]],
