@@ -43,11 +43,98 @@ header .acts button:hover, header .acts button[aria-pressed="true"] { background
 @media (prefers-reduced-motion: reduce) { .dot.busy { animation: none; } }
 
 /* ---------- layout ---------- */
-main { display: grid; grid-template-columns: 1fr 340px; min-height: 0; }
-main.nosettings { grid-template-columns: 1fr 0; }
-main.nosettings aside { display: none; }
-.chat { display: grid; grid-template-rows: 1fr auto; min-height: 0; border-right: var(--rule); }
+main { display: grid; grid-template-columns: 260px 1fr 340px; min-height: 0; position: relative; }
+main.nosessions { grid-template-columns: 1fr 340px; }
+main.nosessions aside#sessions { display: none; }
+main.nosettings { grid-template-columns: 260px 1fr; }
+main.nosettings aside#settings { display: none; }
+main.nosessions.nosettings { grid-template-columns: 1fr; }
+.chat { display: grid; grid-template-rows: 1fr auto; min-height: 0; min-width: 0; border-right: var(--rule); }
 main.nosettings .chat { border-right: none; }
+
+/* ---------- sessions rail ---------- */
+aside#sessions {
+  display: flex; flex-direction: column; min-height: 0; min-width: 0;
+  border-right: var(--rule); background: var(--paper); overflow: hidden;
+}
+.sess-head {
+  flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
+  padding: 6px 12px; border-bottom: var(--hair); font-size: 11px; font-weight: 700;
+  text-transform: uppercase; letter-spacing: .14em;
+}
+.sess-head .sess-count { font-size: 10px; font-weight: 400; color: var(--mute); font-variant-numeric: tabular-nums; }
+.sess-filter-wrap { flex-shrink: 0; padding: 8px; border-bottom: var(--hair); }
+#session-filter {
+  display: block; width: 100%; height: 28px; padding: 0 8px; border: var(--hair);
+  background: var(--paper); color: var(--ink); font-size: 11px; letter-spacing: .08em; outline: none;
+}
+#session-filter::placeholder { color: var(--mute); text-transform: uppercase; letter-spacing: .08em; }
+#session-filter:focus { outline: 2px solid var(--ink); outline-offset: -2px; }
+.sess-err {
+  flex-shrink: 0; border-bottom: var(--rule); padding: 8px 10px; font-size: 10px;
+  text-transform: uppercase; letter-spacing: .06em; background: var(--paper); color: var(--ink);
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; line-height: 1.4;
+}
+.sess-err[hidden] { display: none !important; }
+.sess-err button {
+  flex-shrink: 0; border: var(--hair); background: var(--paper); color: var(--ink);
+  padding: 0 5px; font-size: 10px; line-height: 1.4; cursor: pointer;
+}
+.sess-err button:hover { background: var(--ink); color: var(--paper); }
+#session-list { flex: 1; overflow-y: auto; min-height: 0; }
+.sess-empty {
+  padding: 20px 12px; color: var(--mute); font-size: 11px; text-transform: uppercase;
+  letter-spacing: .08em;
+}
+.sess-row {
+  padding: 10px 12px; border-bottom: var(--hair); cursor: pointer;
+  background: var(--paper); color: var(--ink);
+}
+.sess-row:hover { background: #f2f2f2; }
+.sess-row.active { background: var(--ink); color: var(--paper); }
+.sess-row.active:hover { background: var(--ink); }
+.sess-title {
+  font-size: 11px; font-weight: 500; line-height: 1.35; letter-spacing: .04em;
+  text-transform: uppercase; word-break: break-word;
+}
+.sess-row.active .sess-title { font-weight: 700; }
+.sess-rename {
+  display: block; width: 100%; padding: 2px 4px; border: var(--hair);
+  background: var(--paper); color: var(--ink); font-size: 11px; font-weight: 700;
+  letter-spacing: .04em; text-transform: uppercase; outline: none;
+}
+.sess-row.active .sess-rename { border-color: var(--paper); }
+.sess-meta {
+  margin-top: 6px; display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  font-size: 10px; letter-spacing: .06em; text-transform: uppercase; font-variant-numeric: tabular-nums;
+  color: var(--mute);
+}
+.sess-row.active .sess-meta { color: #ccc; }
+.sess-actions { display: flex; align-items: center; gap: 8px; opacity: 0; }
+.sess-row.active .sess-actions,
+.sess-row:hover .sess-actions,
+.sess-row:focus-within .sess-actions,
+.sess-row.confirming .sess-actions { opacity: 1; }
+.sess-actions button {
+  border: none; background: none; padding: 0; font-size: 10px; letter-spacing: .06em;
+  text-transform: uppercase; cursor: pointer; color: inherit;
+}
+.sess-actions button:hover { text-decoration: underline; text-underline-offset: 2px; color: var(--ink); }
+.sess-row.active .sess-actions button:hover { color: var(--paper); }
+.sess-actions button.confirm { font-weight: 700; text-decoration: underline; text-underline-offset: 2px; color: var(--ink); }
+.sess-row.active .sess-actions button.confirm { color: var(--paper); }
+aside#sessions.is-busy .sess-row:not(.active) { opacity: 0.45; cursor: not-allowed; }
+aside#sessions.is-busy .sess-actions button[data-act="del"],
+aside#sessions.is-busy #import-json { opacity: 0.4; cursor: not-allowed; }
+.sess-footer { flex-shrink: 0; border-top: var(--hair); background: var(--paper); }
+.sess-footer-row { display: grid; grid-template-columns: 1fr 1fr; border-bottom: var(--hair); }
+.sess-footer button {
+  display: block; width: 100%; height: 32px; border: none; background: var(--paper); color: var(--ink);
+  font-size: 10px; font-weight: 500; letter-spacing: .12em; text-transform: uppercase; cursor: pointer;
+}
+.sess-footer-row button + button { border-left: var(--hair); }
+.sess-footer button:hover { background: var(--ink); color: var(--paper); }
+aside#sessions.is-busy #import-json:hover { background: var(--paper); color: var(--ink); }
 
 /* ---------- transcript ---------- */
 #log { overflow-y: auto; min-height: 0; }
@@ -108,11 +195,11 @@ form#composer { display: grid; grid-template-columns: 1fr auto; border-top: var(
   color: var(--mute); padding: 4px 18px; display: flex; justify-content: space-between; }
 
 /* ---------- settings ---------- */
-aside { overflow-y: auto; min-height: 0; }
-aside section { border-bottom: var(--rule); }
-aside h2 { margin: 0; font-size: 11px; text-transform: uppercase; letter-spacing: .14em; display: flex; }
-aside h2 span { background: var(--ink); color: var(--paper); padding: 4px 10px; }
-aside h2 em { font-style: normal; padding: 4px 10px; color: var(--mute); }
+aside#settings { overflow-y: auto; min-height: 0; }
+aside#settings section { border-bottom: var(--rule); }
+aside#settings h2 { margin: 0; font-size: 11px; text-transform: uppercase; letter-spacing: .14em; display: flex; }
+aside#settings h2 span { background: var(--ink); color: var(--paper); padding: 4px 10px; }
+aside#settings h2 em { font-style: normal; padding: 4px 10px; color: var(--mute); }
 .field { display: grid; grid-template-columns: 1fr 88px; border-top: var(--hair); align-items: stretch; }
 .field label { padding: 6px 10px; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; border-right: var(--hair);
   display: flex; flex-direction: column; justify-content: center; }
@@ -136,10 +223,15 @@ code.api { display: block; border-top: var(--hair); padding: 8px 10px; font-size
 code.api:hover { background: var(--ink); color: var(--paper); }
 
 @media (max-width: 860px) {
-  main { grid-template-columns: 1fr; }
-  main aside { display: none; }
+  main, main.nosessions, main.nosettings, main.nosessions.nosettings { grid-template-columns: 1fr; }
+  main aside#settings, main aside#sessions { display: none; }
+  .chat { border-right: none; }
   main.showsettings-mobile .chat { display: none; }
-  main.showsettings-mobile aside { display: block; }
+  main.showsettings-mobile aside#settings { display: block; }
+  main.showsessions-mobile aside#sessions {
+    display: flex; position: absolute; inset: 0; width: 100%; z-index: 20; border-right: none;
+  }
+  .sess-actions { opacity: 1; }
   .msg { grid-template-columns: 1fr; }
   .msg .who { flex-direction: row; align-items: baseline; border-right: none; border-bottom: var(--hair); padding: 6px 12px; }
   header .status > span:nth-child(n+3) { display: none; }
@@ -156,11 +248,34 @@ code.api:hover { background: var(--ink); color: var(--paper); }
     <span>LAST <b id="lastspeed">—</b></span>
   </div>
   <div class="acts">
+    <button id="togglesessions" aria-pressed="true">SESSIONS</button>
     <button id="newchat" title="New chat (Ctrl+K)">NEW</button>
     <button id="togglesettings" aria-pressed="true">SETTINGS</button>
   </div>
 </header>
 <main id="main">
+  <aside id="sessions" aria-label="Sessions">
+    <div class="sess-head">
+      <span>SESSIONS</span>
+      <span class="sess-count" id="session-count">0</span>
+    </div>
+    <div class="sess-filter-wrap">
+      <input id="session-filter" type="text" placeholder="FILTER SESSIONS" aria-label="Filter sessions" autocomplete="off">
+    </div>
+    <div class="sess-err" id="session-err" role="alert" hidden>
+      <span id="session-err-text"></span>
+      <button type="button" id="session-err-close" aria-label="Dismiss error">×</button>
+    </div>
+    <div id="session-list" role="list"></div>
+    <div class="sess-footer">
+      <div class="sess-footer-row">
+        <button type="button" id="export-md">EXPORT MD</button>
+        <button type="button" id="export-json">EXPORT JSON</button>
+      </div>
+      <button type="button" id="import-json">IMPORT JSON</button>
+      <input type="file" id="import-file" accept=".json,application/json" hidden>
+    </div>
+  </aside>
   <div class="chat">
     <div id="log"></div>
     <form id="composer" autocomplete="off">
@@ -223,12 +338,161 @@ const FIELDS = [
   ["seed", "Seed", "blank = random", "", 1],
 ];
 const DEFAULTS = Object.fromEntries(FIELDS.map((f) => [f[0], f[3]]));
+const SESSIONS_KEY = "sessions.v1";
+const SESSION_PREFIX = "session.";
+const LEGACY_CHAT_KEY = "chat";
+const mobileMQ = matchMedia("(max-width: 860px)");
+
+function showSessionError(msg) {
+  const el = $("#session-err"), txt = $("#session-err-text");
+  if (!el || !txt) return;
+  if (!msg) { el.hidden = true; txt.textContent = ""; return; }
+  txt.textContent = msg;
+  el.hidden = false;
+}
+$("#session-err-close").addEventListener("click", () => showSessionError(""));
+
 const store = {
   get(k, d) { try { const v = localStorage.getItem("macseek." + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { localStorage.setItem("macseek." + k, JSON.stringify(v)); },
+  set(k, v) {
+    try { localStorage.setItem("macseek." + k, JSON.stringify(v)); return true; }
+    catch (err) {
+      const isQuota = err && (err.name === "QuotaExceededError" || err.code === 22 || err.code === 1014);
+      showSessionError(isQuota ? "STORAGE QUOTA EXCEEDED — EXPORT OR DELETE OLD SESSIONS" : "FAILED TO SAVE TO LOCAL STORAGE");
+      return false;
+    }
+  },
+  remove(k) { try { localStorage.removeItem("macseek." + k); } catch {} },
 };
+
 let prefs = Object.assign({ mode: "thinking", effort: "high", system: "", stop: "" }, DEFAULTS, store.get("prefs", {}));
-let msgs = store.get("chat", []);   // {role, content, reasoning?, meta?}
+
+// ---------- sessions store & migration ----------
+let sessionsIndex = { version: 1, activeId: null, sessions: [] };
+let msgs = [];   // {role, content, reasoning?, meta?, error?}
+const sessionMsgsCache = new Map();
+let sessionFilter = "";
+let renamingId = null;
+let pendingDeleteId = null;
+
+function newSessionId() {
+  if (typeof crypto !== "undefined" && crypto.randomUUID) return "s_" + crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+  return "s_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+}
+
+function sanitizeMessages(arr) {
+  if (!Array.isArray(arr)) return [];
+  return arr.map(({ progress, progressPct, ...m }) => m);
+}
+
+function deriveTitle(messages) {
+  const firstUser = messages.find((m) => m && m.role === "user" && typeof m.content === "string" && m.content.trim());
+  const source = firstUser ? firstUser.content : (messages.find((m) => m && typeof m.content === "string" && m.content.trim())?.content || "");
+  const clean = source.replace(/\s+/g, " ").trim();
+  if (!clean) return "UNTITLED SESSION";
+  return clean.length > 52 ? clean.slice(0, 52).trimEnd() + "…" : clean;
+}
+
+function formatSessionTime(ts) {
+  if (!ts) return "—";
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return "—";
+  const now = new Date();
+  const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  if (sameDay(d, now)) return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const yest = new Date(now);
+  yest.setDate(now.getDate() - 1);
+  if (sameDay(d, yest)) return "YESTERDAY";
+  const months = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+  const label = `${months[d.getMonth()]} ${d.getDate()}`;
+  return d.getFullYear() === now.getFullYear() ? label : `${label} ${d.getFullYear()}`;
+}
+
+function loadSessionMessages(id) {
+  if (!id) return [];
+  if (sessionMsgsCache.has(id)) return sessionMsgsCache.get(id);
+  const raw = store.get(SESSION_PREFIX + id, []);
+  const arr = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.messages) ? raw.messages : []);
+  sessionMsgsCache.set(id, arr);
+  return arr;
+}
+
+function saveSessionsIndex() {
+  return store.set(SESSIONS_KEY, sessionsIndex);
+}
+
+function saveSessionPayload(id, messages) {
+  const clean = sanitizeMessages(messages);
+  sessionMsgsCache.set(id, clean);
+  return store.set(SESSION_PREFIX + id, clean);
+}
+
+function getSessionById(id) {
+  return sessionsIndex.sessions.find((s) => s.id === id) || null;
+}
+
+function sortSessions() {
+  sessionsIndex.sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+}
+
+function initSessions() {
+  let rawIdx = null;
+  try {
+    const str = localStorage.getItem("macseek." + SESSIONS_KEY);
+    if (str != null) rawIdx = JSON.parse(str);
+  } catch { rawIdx = null; }
+
+  if (rawIdx && rawIdx.version === 1 && Array.isArray(rawIdx.sessions)) {
+    sessionsIndex = {
+      version: 1,
+      activeId: typeof rawIdx.activeId === "string" ? rawIdx.activeId : null,
+      sessions: rawIdx.sessions.filter((s) => s && typeof s.id === "string"),
+    };
+    sortSessions();
+    if (sessionsIndex.activeId && !getSessionById(sessionsIndex.activeId)) {
+      sessionsIndex.activeId = sessionsIndex.sessions[0] ? sessionsIndex.sessions[0].id : null;
+    }
+    msgs = sessionsIndex.activeId ? loadSessionMessages(sessionsIndex.activeId).map((m) => Object.assign({}, m)) : [];
+    return;
+  }
+
+  // Migrate legacy macseek.chat on first load
+  const legacy = store.get(LEGACY_CHAT_KEY, null);
+  if (Array.isArray(legacy) && legacy.length > 0) {
+    const now = Date.now();
+    const id = newSessionId();
+    const clean = sanitizeMessages(legacy);
+    const meta = {
+      id,
+      title: deriveTitle(clean),
+      customTitle: false,
+      createdAt: now,
+      updatedAt: now,
+      messageCount: clean.length,
+    };
+    sessionsIndex = { version: 1, activeId: id, sessions: [meta] };
+    msgs = clean.map((m) => Object.assign({}, m));
+    const okPayload = saveSessionPayload(id, clean);
+    const okIndex = okPayload && saveSessionsIndex();
+    if (okIndex) store.remove(LEGACY_CHAT_KEY);
+  } else {
+    sessionsIndex = { version: 1, activeId: null, sessions: [] };
+    msgs = [];
+    saveSessionsIndex();
+  }
+}
+
+function syncPanelButtons() {
+  const m = $("#main");
+  if (mobileMQ.matches) {
+    $("#togglesessions").setAttribute("aria-pressed", String(m.classList.contains("showsessions-mobile")));
+    $("#togglesettings").setAttribute("aria-pressed", String(m.classList.contains("showsettings-mobile")));
+  } else {
+    $("#togglesessions").setAttribute("aria-pressed", String(!m.classList.contains("nosessions")));
+    $("#togglesettings").setAttribute("aria-pressed", String(!m.classList.contains("nosettings")));
+  }
+}
+mobileMQ.addEventListener("change", syncPanelButtons);
 
 function renderFields() {
   $("#fields").innerHTML = FIELDS.map(([k, label, sub, , step]) =>
@@ -247,11 +511,27 @@ $("#f-stop").addEventListener("input", (e) => { prefs.stop = e.target.value; sav
 $("#system").addEventListener("input", (e) => { prefs.system = e.target.value; savePrefs(); });
 $("#resetdefaults").addEventListener("click", () => { Object.assign(prefs, DEFAULTS); savePrefs(); renderFields(); });
 $("#greedy").addEventListener("click", () => { prefs.temperature = 0; savePrefs(); renderFields(); });
-$("#togglesettings").addEventListener("click", (e) => {
+$("#togglesessions").addEventListener("click", () => {
   const m = $("#main");
-  if (matchMedia("(max-width: 860px)").matches) m.classList.toggle("showsettings-mobile");
-  else m.classList.toggle("nosettings");
-  e.currentTarget.setAttribute("aria-pressed", String(!m.classList.contains("nosettings")));
+  if (mobileMQ.matches) {
+    const show = !m.classList.contains("showsessions-mobile");
+    m.classList.toggle("showsessions-mobile", show);
+    if (show) m.classList.remove("showsettings-mobile");
+  } else {
+    m.classList.toggle("nosessions");
+  }
+  syncPanelButtons();
+});
+$("#togglesettings").addEventListener("click", () => {
+  const m = $("#main");
+  if (mobileMQ.matches) {
+    const show = !m.classList.contains("showsettings-mobile");
+    m.classList.toggle("showsettings-mobile", show);
+    if (show) m.classList.remove("showsessions-mobile");
+  } else {
+    m.classList.toggle("nosettings");
+  }
+  syncPanelButtons();
 });
 
 // ---------- markdown (escape first, then a small safe subset) ----------
@@ -349,7 +629,358 @@ function render() {
 }
 let renderQueued = false;
 function renderSoon() { if (!renderQueued) { renderQueued = true; requestAnimationFrame(() => { renderQueued = false; render(); }); } }
-function save() { store.set("chat", msgs.map(({ progress, progressPct, ...m }) => m)); }
+function save() {
+  const clean = sanitizeMessages(msgs);
+  const now = Date.now();
+  if (!sessionsIndex.activeId) {
+    if (!clean.length) return;
+    const id = newSessionId();
+    const meta = {
+      id,
+      title: deriveTitle(clean),
+      customTitle: false,
+      createdAt: now,
+      updatedAt: now,
+      messageCount: clean.length,
+    };
+    sessionsIndex.activeId = id;
+    sessionsIndex.sessions.unshift(meta);
+    if (saveSessionPayload(id, clean)) saveSessionsIndex();
+    renderSessions();
+    return;
+  }
+  const s = getSessionById(sessionsIndex.activeId);
+  if (s) {
+    s.messageCount = clean.length;
+    s.updatedAt = now;
+    if (!s.customTitle && clean.length) s.title = deriveTitle(clean);
+    sortSessions();
+  }
+  if (saveSessionPayload(sessionsIndex.activeId, clean)) saveSessionsIndex();
+  renderSessions();
+}
+
+function sessionMatchesFilter(s, q) {
+  if (!q) return true;
+  if ((s.title || "").toLowerCase().includes(q)) return true;
+  const list = s.id === sessionsIndex.activeId ? msgs : loadSessionMessages(s.id);
+  for (const m of list) {
+    if (m && typeof m.content === "string" && m.content.toLowerCase().includes(q)) return true;
+    if (m && typeof m.reasoning === "string" && m.reasoning.toLowerCase().includes(q)) return true;
+  }
+  return false;
+}
+
+function renderSessions() {
+  const listEl = $("#session-list");
+  const countEl = $("#session-count");
+  const q = sessionFilter.trim().toLowerCase();
+  const total = sessionsIndex.sessions.length;
+  const visible = sessionsIndex.sessions.filter((s) => sessionMatchesFilter(s, q));
+  countEl.textContent = q ? `${visible.length}/${total}` : String(total);
+
+  if (!total) {
+    listEl.innerHTML = `<div class="sess-empty">NO SAVED SESSIONS</div>`;
+    return;
+  }
+  if (!visible.length) {
+    listEl.innerHTML = `<div class="sess-empty">NO MATCHING SESSIONS</div>`;
+    return;
+  }
+
+  listEl.innerHTML = visible.map((s) => {
+    const isActive = s.id === sessionsIndex.activeId;
+    const isRenaming = s.id === renamingId;
+    const isConfirming = s.id === pendingDeleteId;
+    const msgCount = isActive ? msgs.length : (s.messageCount || 0);
+    const titleHtml = isRenaming
+      ? `<input class="sess-rename" data-rename-id="${esc(s.id)}" type="text" value="${esc(s.title || "")}" aria-label="Rename session">`
+      : `<div class="sess-title">${esc(s.title || "UNTITLED SESSION")}</div>`;
+    const delBtn = isConfirming
+      ? `<button type="button" class="confirm" data-act="del" data-id="${esc(s.id)}">CONFIRM?</button>`
+      : `<button type="button" data-act="del" data-id="${esc(s.id)}">DEL</button>`;
+    return `<div class="sess-row${isActive ? " active" : ""}${isConfirming ? " confirming" : ""}" role="listitem" data-id="${esc(s.id)}">` +
+      titleHtml +
+      `<div class="sess-meta"><span>${msgCount} MSG · ${esc(formatSessionTime(s.updatedAt))}</span>` +
+      `<span class="sess-actions"><button type="button" data-act="rename" data-id="${esc(s.id)}">RENAME</button>${delBtn}</span></div></div>`;
+  }).join("");
+
+  if (renamingId) {
+    const inp = listEl.querySelector(".sess-rename");
+    if (inp) {
+      inp.focus();
+      inp.select();
+    }
+  }
+}
+
+function switchSession(id) {
+  if (busy || !id || id === sessionsIndex.activeId) return;
+  const target = getSessionById(id);
+  if (!target) return;
+  if (sessionsIndex.activeId && msgs.length) save();
+  renamingId = null;
+  pendingDeleteId = null;
+  showSessionError("");
+  sessionsIndex.activeId = id;
+  saveSessionsIndex();
+  msgs = loadSessionMessages(id).map((m) => Object.assign({}, m));
+  $("#log").scrollTop = 0;
+  render();
+  renderSessions();
+  if (mobileMQ.matches) {
+    $("#main").classList.remove("showsessions-mobile");
+    syncPanelButtons();
+  }
+}
+
+function commitRename(id, rawValue) {
+  if (renamingId !== id) return;
+  renamingId = null;
+  const s = getSessionById(id);
+  const next = String(rawValue || "").replace(/\s+/g, " ").trim();
+  if (s && next) {
+    s.title = next;
+    s.customTitle = true;
+    saveSessionsIndex();
+  }
+  renderSessions();
+}
+
+function deleteSession(id) {
+  if (busy) return;
+  const idx = sessionsIndex.sessions.findIndex((s) => s.id === id);
+  if (idx < 0) return;
+  sessionsIndex.sessions.splice(idx, 1);
+  sessionMsgsCache.delete(id);
+  store.remove(SESSION_PREFIX + id);
+  pendingDeleteId = null;
+  if (renamingId === id) renamingId = null;
+  if (sessionsIndex.activeId === id) {
+    const next = sessionsIndex.sessions[idx] || sessionsIndex.sessions[idx - 1] || null;
+    sessionsIndex.activeId = next ? next.id : null;
+    msgs = next ? loadSessionMessages(next.id).map((m) => Object.assign({}, m)) : [];
+    $("#log").scrollTop = 0;
+    render();
+  }
+  saveSessionsIndex();
+  renderSessions();
+}
+
+$("#session-filter").addEventListener("input", (e) => {
+  sessionFilter = e.target.value;
+  renderSessions();
+});
+
+$("#session-list").addEventListener("click", (e) => {
+  if (e.target.closest(".sess-rename")) { e.stopPropagation(); return; }
+  const actBtn = e.target.closest("button[data-act]");
+  if (actBtn) {
+    e.stopPropagation();
+    const id = actBtn.dataset.id, act = actBtn.dataset.act;
+    if (act === "rename") {
+      pendingDeleteId = null;
+      renamingId = id;
+      renderSessions();
+      return;
+    }
+    if (act === "del") {
+      if (busy) return;
+      if (pendingDeleteId === id) deleteSession(id);
+      else { pendingDeleteId = id; renamingId = null; renderSessions(); }
+      return;
+    }
+  }
+  const row = e.target.closest(".sess-row");
+  if (!row) return;
+  const id = row.dataset.id;
+  if (pendingDeleteId && pendingDeleteId !== id) {
+    pendingDeleteId = null;
+    renderSessions();
+  }
+  if (busy) return;
+  switchSession(id);
+});
+
+$("#session-list").addEventListener("keydown", (e) => {
+  const inp = e.target.closest(".sess-rename");
+  if (!inp) return;
+  if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); commitRename(inp.dataset.renameId, inp.value); }
+  else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); renamingId = null; renderSessions(); }
+});
+
+$("#session-list").addEventListener("focusout", (e) => {
+  const inp = e.target.closest(".sess-rename");
+  if (!inp) return;
+  commitRename(inp.dataset.renameId, inp.value);
+});
+
+// ---------- export & import ----------
+function downloadBlob(content, filename, mime) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function exportFilename(title, ext) {
+  const d = new Date();
+  const dateStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const slug = (title || "session").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "session";
+  return `macseek-${dateStr}-${slug}.${ext}`;
+}
+
+function formatTimingLine(m) {
+  if (!m) return "";
+  const parts = [];
+  if (m.ttft != null) parts.push(`TTFT ${(m.ttft / 1000).toFixed(2)}s`);
+  if (m.t) {
+    const t = m.t;
+    parts.push(`Prompt ${t.prompt_n}${t.cache_n ? ` (${t.cache_n} cached)` : ""}`);
+    if (t.prompt_per_second) parts.push(`Prefill ${t.prompt_per_second.toFixed(1)} tok/s`);
+    parts.push(`Out ${t.predicted_n}`);
+    if (t.predicted_per_second) parts.push(`Decode ${t.predicted_per_second.toFixed(2)} tok/s`);
+  }
+  if (m.finish && m.finish !== "stop") parts.push(`Finish ${m.finish.toUpperCase()}`);
+  return parts.join(" · ");
+}
+
+function buildMarkdownExport(sessionMeta, messages) {
+  const title = sessionMeta ? sessionMeta.title : deriveTitle(messages);
+  const lines = [
+    `# ${title}`,
+    "",
+    `- Exported: ${new Date().toISOString()}`,
+    `- Messages: ${messages.length}`,
+    "",
+  ];
+  messages.forEach((m, i) => {
+    const roleLabel = m.role === "user" ? "USER" : "MODEL";
+    lines.push(`## ${pad(i + 1)} ${roleLabel}`, "");
+    if (m.role === "assistant" && m.reasoning) {
+      lines.push("<details>", `<summary>Thinking (${m.reasoning.length} chars)</summary>`, "", m.reasoning, "", "</details>", "");
+    }
+    if (m.content) lines.push(m.content, "");
+    if (m.error) lines.push(`> **Error:** ${m.error}`, "");
+    const timing = formatTimingLine(m.meta);
+    if (timing) lines.push(`_${timing}_`, "");
+  });
+  return lines.join("\n").trimEnd() + "\n";
+}
+
+$("#export-md").addEventListener("click", () => {
+  showSessionError("");
+  const clean = sanitizeMessages(msgs);
+  if (!clean.length) { showSessionError("NO MESSAGES TO EXPORT"); return; }
+  const s = getSessionById(sessionsIndex.activeId);
+  const mdText = buildMarkdownExport(s, clean);
+  downloadBlob(mdText, exportFilename(s ? s.title : deriveTitle(clean), "md"), "text/markdown;charset=utf-8");
+});
+
+$("#export-json").addEventListener("click", () => {
+  showSessionError("");
+  const clean = sanitizeMessages(msgs);
+  if (!clean.length) { showSessionError("NO MESSAGES TO EXPORT"); return; }
+  const s = getSessionById(sessionsIndex.activeId);
+  const now = Date.now();
+  const payload = {
+    schema: "macseek.session.v1",
+    exportedAt: new Date(now).toISOString(),
+    session: {
+      id: s ? s.id : newSessionId(),
+      title: s ? s.title : deriveTitle(clean),
+      createdAt: s ? s.createdAt : now,
+      updatedAt: s ? s.updatedAt : now,
+      messages: clean,
+    },
+  };
+  downloadBlob(JSON.stringify(payload, null, 2) + "\n", exportFilename(payload.session.title, "json"), "application/json;charset=utf-8");
+});
+
+function validateImportedSession(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return { error: "INVALID SESSION JSON — EXPECTED OBJECT PAYLOAD" };
+  }
+  let src = data;
+  if ("schema" in data) {
+    if (data.schema !== "macseek.session.v1") return { error: "UNSUPPORTED SESSION SCHEMA VERSION" };
+    if (!data.session || typeof data.session !== "object") return { error: "INVALID SESSION JSON — MISSING SESSION OBJECT" };
+    src = data.session;
+  } else if (data.session && typeof data.session === "object") {
+    src = data.session;
+  }
+  if (!Array.isArray(src.messages) || !src.messages.length) {
+    return { error: "INVALID SESSION JSON — MESSAGES MUST BE A NON-EMPTY ARRAY" };
+  }
+  const clean = [];
+  for (let i = 0; i < src.messages.length; i++) {
+    const m = src.messages[i];
+    if (!m || typeof m !== "object" || (m.role !== "user" && m.role !== "assistant") || typeof m.content !== "string") {
+      return { error: `INVALID MESSAGE AT INDEX ${i}` };
+    }
+    const item = { role: m.role, content: m.content };
+    if (typeof m.reasoning === "string" && m.reasoning) item.reasoning = m.reasoning;
+    if (typeof m.error === "string" && m.error) item.error = m.error;
+    if (m.meta && typeof m.meta === "object" && !Array.isArray(m.meta)) item.meta = m.meta;
+    clean.push(item);
+  }
+  const title = typeof src.title === "string" && src.title.trim() ? src.title.replace(/\s+/g, " ").trim() : "";
+  const createdAt = typeof src.createdAt === "number" && Number.isFinite(src.createdAt) ? src.createdAt : Date.now();
+  const updatedAt = typeof src.updatedAt === "number" && Number.isFinite(src.updatedAt) ? src.updatedAt : Date.now();
+  return { title, createdAt, updatedAt, messages: clean };
+}
+
+$("#import-json").addEventListener("click", () => {
+  if (busy) return;
+  showSessionError("");
+  $("#import-file").click();
+});
+
+$("#import-file").addEventListener("change", async (e) => {
+  const file = e.target.files && e.target.files[0];
+  e.target.value = "";
+  if (!file || busy) return;
+  let parsed;
+  try {
+    parsed = JSON.parse(await file.text());
+  } catch {
+    showSessionError("MALFORMED JSON FILE — COULD NOT PARSE");
+    return;
+  }
+  const res = validateImportedSession(parsed);
+  if (res.error) { showSessionError(res.error); return; }
+
+  if (sessionsIndex.activeId && msgs.length) save();
+  const now = Date.now();
+  const id = newSessionId();
+  const meta = {
+    id,
+    title: res.title || deriveTitle(res.messages),
+    customTitle: Boolean(res.title),
+    createdAt: res.createdAt || now,
+    updatedAt: now,
+    messageCount: res.messages.length,
+  };
+  if (!saveSessionPayload(id, res.messages)) return;
+  sessionsIndex.sessions.unshift(meta);
+  sessionsIndex.activeId = id;
+  sortSessions();
+  if (!saveSessionsIndex()) return;
+  msgs = res.messages.map((m) => Object.assign({}, m));
+  sessionFilter = "";
+  $("#session-filter").value = "";
+  renamingId = null;
+  pendingDeleteId = null;
+  showSessionError("");
+  $("#log").scrollTop = 0;
+  render();
+  renderSessions();
+});
 
 $("#log").addEventListener("click", async (e) => {
   const b = e.target.closest("button[data-act]"); if (!b || busy) return;
@@ -366,6 +997,7 @@ function setBusy(b) {
   busy = b;
   const s = $("#send"); s.textContent = b ? "STOP" : "SEND"; s.classList.toggle("stop", b);
   $("#hint-left").textContent = b ? "GENERATING" : "READY";
+  $("#sessions").classList.toggle("is-busy", b);
 }
 function buildBody() {
   const out = [];
@@ -442,10 +1074,29 @@ function autosize() { input.style.height = "auto"; input.style.height = Math.min
 input.addEventListener("input", autosize);
 input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("#composer").requestSubmit(); } });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && busy) ctrl && ctrl.abort();
+  if (e.key === "Escape") {
+    if (busy) ctrl && ctrl.abort();
+    else if (pendingDeleteId) { pendingDeleteId = null; renderSessions(); }
+  }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); $("#newchat").click(); }
 });
-$("#newchat").addEventListener("click", () => { if (busy) return; msgs = []; save(); render(); input.focus(); });
+$("#newchat").addEventListener("click", () => {
+  if (busy) return;
+  if (msgs.length) save();
+  sessionsIndex.activeId = null;
+  msgs = [];
+  renamingId = null;
+  pendingDeleteId = null;
+  showSessionError("");
+  saveSessionsIndex();
+  render();
+  renderSessions();
+  if (mobileMQ.matches) {
+    $("#main").classList.remove("showsessions-mobile");
+    syncPanelButtons();
+  }
+  input.focus();
+});
 
 // ---------- engine status ----------
 async function refreshStats() {
@@ -474,7 +1125,7 @@ $("#api-base").textContent = BASE + "/v1";
 $("#api-curl").textContent = `curl ${BASE}/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"macseek","messages":[{"role":"user","content":"hi"}]}'`;
 document.querySelectorAll("code.api").forEach((c) => c.addEventListener("click", () => navigator.clipboard.writeText(c.textContent)));
 
-renderFields(); render(); refreshStats(); autosize(); input.focus();
+initSessions(); syncPanelButtons(); renderFields(); render(); renderSessions(); refreshStats(); autosize(); input.focus();
 </script>
 </body>
 </html>
