@@ -71,7 +71,7 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 
 | Variable | Default | Owning file(s) | Description |
 |---|---|---|---|
-| `MACSEEK_AUTO_ARENA` | `0` | `src/store/memguard.cpp`, `src/model/ds41.mm` | Opt-in portable startup expert arena sizing from host `MemStatus`, Metal `recommendedMaxWorkingSetSize`, and model working set (`0` = legacy `45.5` GiB cap / `60.0` GiB GPU budget; `1` = auto sizing). |
+| `MACSEEK_AUTO_ARENA` | `0` | `src/store/memguard.cpp`, `src/model/ds41.mm` | Opt-in portable startup expert arena sizing from host `MemStatus`, Metal `recommendedMaxWorkingSetSize`, and model working set (`0` = default legacy `45.5` GiB cap / `60.0` GiB GPU budget; `1` = auto sizing; untested end-to-end on 96/128/192 GB Macs). |
 | `MACSEEK_GPU_MARGIN_GB` | `1.0` | `src/store/memguard.cpp`, `src/model/ds41.mm` | Metal runtime buffer margin in GiB subtracted from `recommendedMaxWorkingSetSize` when `MACSEEK_AUTO_ARENA=1`. |
 | `MACSEEK_GPU_BUDGET_GB` | `60.0` (`0.0` when `MACSEEK_AUTO_ARENA=1`) | `src/store/memguard.cpp`, `src/model/ds41.mm` | Unified GPU memory budget ceiling in GiB used by arena sizing (`0.0` derives budget from `recommendedMaxWorkingSetSize` minus `MACSEEK_GPU_MARGIN_GB` when `MACSEEK_AUTO_ARENA=1`). |
 | `MACSEEK_ARENA_CAP_GB` | `45.5` (`0.0` when `MACSEEK_AUTO_ARENA=1`) | `src/store/memguard.cpp`, `src/model/ds41.mm` | Upper cap in GiB on auto-sized expert arena allocation (`0.0` = uncapped beyond model working set when `MACSEEK_AUTO_ARENA=1`). |
