@@ -15,6 +15,7 @@ namespace ms {
 IoPool::IoPool(int threads, size_t scratch_bytes) : scratch_(scratch_bytes) {
   if (threads < 1) threads = 1;
   batch_scope_ = env_bool("MACSEEK_IOPOOL_BATCH_SCOPE", false);
+  bounce_ = env_bool("MACSEEK_IO_BOUNCE", false);
   for (int i = 0; i < threads; i++) workers_.emplace_back([this, i] { run(i); });
 }
 
@@ -180,7 +181,7 @@ void IoPool::run(int id) {
   char* scratch = (char*)mmap(nullptr, sb, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
   if (scratch == MAP_FAILED) { perror("io scratch"); abort(); }
   // MACSEEK_IO_BOUNCE=1 (diagnostic): DMA into a private bounce buffer, then CPU-copy into the destination
-  static const bool bounce = env_bool("MACSEEK_IO_BOUNCE", false);
+  const bool bounce = bounce_;
   char* bb = nullptr; size_t bbn = 0;
   for (;;) {
     IoRequestPtr r; size_t idx; bool wake;
@@ -220,8 +221,16 @@ void IoPool::run(int id) {
       if (bounce && c.dst) {
         if (c.len > bbn) {
           if (bb) munmap(bb, bbn);
-          bbn = ((size_t)c.len + 16383) & ~(size_t)16383;
-          bb = (char*)mmap(nullptr, bbn, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+          bb = nullptr;
+          bbn = 0;
+          const size_t new_bbn = ((size_t)c.len + 16383) & ~(size_t)16383;
+          char* new_bb = (char*)mmap(nullptr, new_bbn, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+          if (new_bb == MAP_FAILED) {
+            perror("io bounce");
+            abort();
+          }
+          bb = new_bb;
+          bbn = new_bbn;
         }
         got = pread_full(c.fd, bb, c.len, c.off);
         if (got > 0) memcpy(dst, bb, (size_t)got);

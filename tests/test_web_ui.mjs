@@ -470,8 +470,12 @@ function createHarness(initialMsgs = [], opts = {}) {
   byId.get("storage-bar").hidden = true;
   byId.get("storage-bar").appendChild(byId.get("export-json"));
   byId.get("storage-warn").hidden = true;
+  byId.get("storage-warn").append(byId.get("storage-warn-text"), byId.get("warn-trim"), byId.get("warn-export"), byId.get("warn-dismiss"));
   byId.get("storage-import-notice").hidden = true;
+  byId.get("storage-import-notice").append(byId.get("storage-import-notice-text"), byId.get("storage-import-notice-close"));
   byId.get("storage-import-confirm").hidden = true;
+  byId.get("storage-import-confirm").append(byId.get("storage-import-confirm-text"), byId.get("storage-import-confirm-ok"), byId.get("storage-import-confirm-cancel"));
+  byId.get("tab-engine").append(byId.get("sidebar-import-json"), byId.get("storage-import-notice"), byId.get("storage-import-confirm"));
   byId.get("api-key-err").hidden = true;
   for (const id of ["api-base", "api-curl"]) {
     byId.get(id).appendChild(new MockElement("code"));
@@ -529,6 +533,9 @@ function createHarness(initialMsgs = [], opts = {}) {
       }
       if (sel === "#seg-format button") {
         return segFormatBtns;
+      }
+      if (sel === "button.api") {
+        return [byId.get("api-base"), byId.get("api-curl")];
       }
       return [];
     },
@@ -650,7 +657,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;const __initPropsInFlight = propsInFlight; globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeMeta, sanitizeNodeData, buildCleanTreeData, serializeTree, invalidateNodeBytes, stripAttachmentTextFromTreeData, deleteSubtree, markPathToRoot, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getServerProps: () => serverProps, getServerReachability: () => serverReachability, currentModel, isVisionLoaded, clearInitProps: () => { if (propsInFlight === __initPropsInFlight) { propsInFlight = null; propsSeq++; } }, applyVisionProps, getBudgetState: () => budgetState, computeDraftKey, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, renderFields, getBusy: () => busy, setBusy, findNextUserTurnIndex, trimOldestTurn, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback, exportTranscript, exportMarkdown, formatTranscriptMarkdown, parseAndValidateImportedTree, importTranscriptFile };`;
+  const instrumented = `${script}\n;const __initPropsInFlight = propsInFlight; globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeMeta, sanitizeNodeData, buildCleanTreeData, serializeTree, invalidateNodeBytes, stripAttachmentTextFromTreeData, deleteSubtree, markPathToRoot, buildBody, updateCurl, scheduleCurlUpdate, isCurlVisible, getCurlDirty: () => curlDirty, getCurlTimer: () => curlTimer, setSettingsOpen, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getServerProps: () => serverProps, getServerReachability: () => serverReachability, currentModel, isVisionLoaded, clearInitProps: () => { if (propsInFlight === __initPropsInFlight) { propsInFlight = null; propsSeq++; } }, applyVisionProps, getBudgetState: () => budgetState, computeDraftKey, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, renderFields, getBusy: () => busy, setBusy, findNextUserTurnIndex, trimOldestTurn, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback, exportTranscript, exportMarkdown, formatTranscriptMarkdown, parseAndValidateImportedTree, importTranscriptFile };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -1122,66 +1129,104 @@ test("API key input sends Bearer auth header across /props, /v1/stats, /v1/model
   }
 });
 
-test("memory pressure banner ignores pre-existing OS swap and triggers only on pressure or swap growth", async () => {
+test("memory pressure banner trusts backend pressure flag and formats pressure_reasons with adaptive binary units", async () => {
   const h = createHarness();
+  const MIB = 1048576;
   const GIB = 1073741824;
   const alertEl = h.byId.get("e-pressure");
 
+  const setStats = (memory) => {
+    h.setFetch(async () => ({
+      ok: true,
+      json: async () => ({
+        phase: "decode",
+        decode_tok_s: 12.5,
+        model: "deepseek-v4.1-flash",
+        context_used: 512,
+        context_max: 200000,
+        requests: 2,
+        last: {},
+        memory: {
+          total: 64 * GIB,
+          available: 14 * GIB,
+          wired: 40 * GIB,
+          compressed: 2 * GIB,
+          swap_used: 2 * GIB,
+          swap_total: 4 * GIB,
+          self_footprint: 44 * GIB,
+          ...memory,
+        },
+      }),
+    }));
+  };
+
   // Pre-existing OS swap (swap_used > 0, swap_delta == 0, pressure == false) must NOT trigger banner.
-  h.setFetch(async () => ({
-    ok: true,
-    json: async () => ({
-      phase: "idle",
-      model: "deepseek-v4.1-flash",
-      context_used: 0,
-      context_max: 200000,
-      requests: 1,
-      last: {},
-      memory: {
-        total: 64 * GIB,
-        available: 14 * GIB,
-        wired: 40 * GIB,
-        compressed: 2 * GIB,
-        swap_used: 2 * GIB,
-        swap_total: 4 * GIB,
-        self_footprint: 44 * GIB,
-        pressure: false,
-        swap_delta: 0,
-        compressed_delta: 0,
-      },
-    }),
-  }));
+  setStats({ pressure: false, pressure_reasons: [], swap_delta: 0, compressed_delta: 0 });
   await h.api.refreshStats();
   assert.equal(alertEl.hidden, true, "Pre-existing OS swap with swap_delta=0 must not trigger MEMORY PRESSURE");
 
-  // Swap growth (swap_delta > 0) MUST trigger banner.
-  h.setFetch(async () => ({
-    ok: true,
-    json: async () => ({
-      phase: "decode",
-      decode_tok_s: 12.5,
-      model: "deepseek-v4.1-flash",
-      context_used: 512,
-      context_max: 200000,
-      requests: 2,
-      last: {},
-      memory: {
-        total: 64 * GIB,
-        available: 8 * GIB,
-        wired: 44 * GIB,
-        compressed: 3 * GIB,
-        swap_used: 2.25 * GIB,
-        swap_total: 4 * GIB,
-        self_footprint: 45 * GIB,
-        pressure: true,
-        swap_delta: 0.25 * GIB,
-        compressed_delta: 0,
-      },
-    }),
-  }));
+  // Sub-threshold swap growth (4 MiB, pressure == false) must NOT trigger banner.
+  setStats({ pressure: false, pressure_reasons: [], swap_delta: 4 * MIB, compressed_delta: 0 });
   await h.api.refreshStats();
-  assert.equal(alertEl.hidden, false, "Swap growth must display MEMORY PRESSURE banner");
-  assert.ok(alertEl.textContent.includes("SWAP +0.25 GIB"));
+  assert.equal(alertEl.hidden, true, "Sub-threshold swap growth with pressure=false must hide #e-pressure");
+
+  // Swap-only pressure formats swap delta with adaptive binary units.
+  setStats({
+    swap_used: 2.25 * GIB,
+    pressure: true,
+    pressure_reasons: ["swap"],
+    swap_delta: 256 * MIB,
+    compressed_delta: 0,
+  });
+  await h.api.refreshStats();
+  assert.equal(alertEl.hidden, false, "Swap pressure must display MEMORY PRESSURE banner");
+  assert.equal(alertEl.textContent, "MEMORY PRESSURE · SWAP +256.0 MIB");
+
+  // Compressed-only pressure with 2 MiB swap noise displays compressed growth and never blames swap or shows +0.00 GIB.
+  setStats({
+    compressed: 3.5 * GIB,
+    pressure: true,
+    pressure_reasons: ["compressed"],
+    swap_delta: 2 * MIB,
+    compressed_delta: 1.5 * GIB,
+  });
+  await h.api.refreshStats();
+  assert.equal(alertEl.hidden, false, "Compressed pressure must display MEMORY PRESSURE banner");
+  assert.equal(alertEl.textContent, "MEMORY PRESSURE · COMP +1.50 GIB");
+  assert.ok(!alertEl.textContent.includes("SWAP"), "Sub-threshold swap noise must not be blamed");
+  assert.ok(!alertEl.textContent.includes("+0.00 GIB"), "Banner must never display +0.00 GIB");
+
+  // Combined swap + compressed pressure formats both in deterministic order (swap, compressed) joined by middle dot.
+  setStats({
+    pressure: true,
+    pressure_reasons: ["compressed", "swap"],
+    swap_delta: 256 * MIB,
+    compressed_delta: 1.5 * GIB,
+  });
+  await h.api.refreshStats();
+  assert.equal(alertEl.hidden, false, "Combined pressure must display MEMORY PRESSURE banner");
+  assert.equal(alertEl.textContent, "MEMORY PRESSURE · SWAP +256.0 MIB · COMP +1.50 GIB");
+
+  // Model-only pressure displays plain MEMORY PRESSURE without fabricated or zero-rounded delta values.
+  setStats({
+    pressure: true,
+    pressure_reasons: ["model"],
+    swap_delta: 2 * MIB,
+    compressed_delta: 64 * MIB,
+  });
+  await h.api.refreshStats();
+  assert.equal(alertEl.hidden, false, "Model-only pressure must display MEMORY PRESSURE banner");
+  assert.equal(alertEl.textContent, "MEMORY PRESSURE");
+
+  // Legacy server payload omitting pressure_reasons while pressure=true falls back safely to MEMORY PRESSURE.
+  setStats({
+    pressure: true,
+    swap_delta: 2 * MIB,
+    compressed_delta: 0,
+  });
+  await h.api.refreshStats();
+  assert.equal(alertEl.hidden, false, "Legacy payload with pressure=true must display MEMORY PRESSURE banner");
+  assert.equal(alertEl.textContent, "MEMORY PRESSURE");
 });
 
 test("loadProps renders both BackendCapabilities and Engram/quant telemetry", async () => {
@@ -3772,7 +3817,7 @@ test("streaming freezes completed markdown blocks with stable DOM identity and f
   const headingNode = contentSlot.children[0];
   const paraNode = contentSlot.children[1];
   const tailNode = contentSlot.querySelector(".slot-content-tail");
-  assert.equal(headingNode.tagName, "H1");
+  assert.equal(headingNode.tagName, "H3");
   assert.equal(paraNode.tagName, "P");
   assert.ok(tailNode, "Expected .slot-content-tail during live streaming");
 
@@ -3820,7 +3865,7 @@ test("incremental streaming resets cleanly on prefix rewrite or content clear", 
 
   a.content = "# Original\nBody\n\nTail";
   h.api.patchActiveMessage();
-  assert.equal(contentSlot.children[0].tagName, "H1");
+  assert.equal(contentSlot.children[0].tagName, "H3");
 
   // Non-monotonic prefix replacement must reset committed blocks and re-render accurately.
   a.content = "## Replaced\nNew body";
@@ -4632,11 +4677,38 @@ test("@media (forced-colors: active) styles overflow budget bar, invalid banners
     /\.tools-bar\.invalid\s+button\s*\{[^}]*forced-color-adjust:\s*none;[^}]*background:\s*Highlight;[^}]*color:\s*HighlightText;[^}]*border-color:\s*HighlightText;/,
   );
 
+  // Active header buttons (expanded, pressed, confirm) must keep system colors on hover and focus.
+  assert.match(
+    fcBlock,
+    /header\s+\.acts\s+button\[data-confirm="true"\][\s\S]*?header\s+\.acts\s+button\[aria-expanded="true"\]:not\(:disabled\):hover[\s\S]*?header\s+\.acts\s+button\[aria-pressed="true"\]:not\(:disabled\):hover[\s\S]*?header\s+\.acts\s+button\[data-confirm="true"\]:not\(:disabled\):hover[\s\S]*?forced-color-adjust:\s*none;[^}]*background:\s*Highlight;[^}]*color:\s*HighlightText;/,
+  );
+  assert.match(
+    fcBlock,
+    /header\s+\.acts\s+button\[data-confirm="true"\]:focus-visible[\s\S]*?header\s+\.acts\s+button\[aria-expanded="true"\]:not\(:disabled\):hover:focus-visible[\s\S]*?header\s+\.acts\s+button\[aria-pressed="true"\]:not\(:disabled\):hover:focus-visible[\s\S]*?header\s+\.acts\s+button\[data-confirm="true"\]:not\(:disabled\):hover:focus-visible[\s\S]*?outline:\s*2px solid HighlightText;/,
+  );
+
+  // Composer error/notice banners and their dismiss buttons must use system colors.
+  assert.match(
+    fcBlock,
+    /#attach-err\s*,[\s\S]*?#text-attach-notice\s*,[\s\S]*?\.composer-err\s*,[\s\S]*?forced-color-adjust:\s*none;[^}]*background:\s*Highlight;[^}]*color:\s*HighlightText;[^}]*border-left:\s*4px solid Highlight;/,
+  );
+  assert.match(
+    fcBlock,
+    /#attach-err\s+button\s*,[\s\S]*?\.tools-bar\.invalid\s+button\s*\{[^}]*forced-color-adjust:\s*none;[^}]*background:\s*Highlight;[^}]*color:\s*HighlightText;[^}]*border-color:\s*HighlightText;/,
+  );
+  assert.match(
+    fcBlock,
+    /#attach-err\s+button:hover\s*,[\s\S]*?\.tools-bar\.invalid\s+button:hover\s*\{[^}]*forced-color-adjust:\s*none;[^}]*background:\s*Canvas;[^}]*color:\s*CanvasText;[^}]*border-color:\s*CanvasText;/,
+  );
+
   // Missing focus and focus-visible selectors must be present in forced-colors mode.
   assert.match(fcBlock, /\.tc-input:focus\s*\{[^}]*outline:\s*2px solid Highlight;/);
   assert.match(fcBlock, /\.tools-bar\s+button:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /\.tools-bar\.invalid\s+button:hover:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /#attach-err\s+button:hover:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
   assert.match(fcBlock, /\.tc-btn:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
   assert.match(fcBlock, /\.tc-input:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /#attach-err\s+button:focus-visible\s*,[\s\S]*?#text-attach-notice\s+button:focus-visible\s*,[\s\S]*?\.tools-bar\.invalid\s+button:focus-visible\s*\{[^}]*outline:\s*2px solid HighlightText;/);
   assert.match(fcBlock, /\.tools-bar\.invalid\s+button:focus-visible\s*\{[^}]*outline:\s*2px solid HighlightText;/);
 });
 
@@ -4857,7 +4929,7 @@ test("sidebar CSS uses fluid reflow and rem-bounded tracks for 200% text scaling
 
   // Requirement 1: desktop .tabs button expands vertically instead of fixed 36px height
   const tabsBtn = rule(".tabs button");
-  assert.match(tabsBtn, /min-height:\s*36px/);
+  assert.match(tabsBtn, /min-height:\s*max\(36px,\s*var\(--target-min\)\)/);
   assert.doesNotMatch(tabsBtn, /(^|[;\s])height:\s*36px/);
   assert.match(tabsBtn, /padding:\s*[^;]*[1-9]/);
 
@@ -5436,6 +5508,11 @@ test("web/index.html enforces global --target-min CSS tokens for buttons across 
   assert.ok(tileRmMatch[0].includes("min-width: var(--target-min)") && tileRmMatch[0].includes("min-height: var(--target-min)"));
   assert.doesNotMatch(tileRmMatch[0], /\b(?:width|height):\s*20px\b/, ".tile-rm must not hardcode 20px dimensions");
 
+  // .tabs button respects --target-min floor while keeping 36px desktop minimum
+  const tabsBtnMatch = css.match(/\.tabs\s+button\s*\{[^}]*\}/);
+  assert.ok(tabsBtnMatch, "Expected .tabs button CSS rule");
+  assert.match(tabsBtnMatch[0], /min-height:\s*max\(36px,\s*var\(--target-min\)\)/, ".tabs button should use var(--target-min) floor");
+
   // Coarse-pointer / narrow viewport media query overrides --target-min to 44px and keeps only non-button controls in allowlist
   const coarseMatch = css.match(/@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{([\s\S]*?)\n\}/);
   assert.ok(coarseMatch, "Expected @media (pointer: coarse), (max-width: 860px) block");
@@ -5512,11 +5589,16 @@ test("mobile dock caps #input autosize, condenses #budget-bar, and preserves des
   assert.ok(Number(trackEl.getAttribute("aria-valuenow")) > 0, "#budget-track aria-valuenow must remain updated on mobile");
   assert.ok(trackEl.getAttribute("aria-valuetext").includes("REMAINING"), "#budget-track aria-valuetext must preserve full accessible text on mobile");
 
-  // Verify mobile dock CSS structure & fallback rules in web/index.html.
+  // Verify universal & mobile dock CSS structure & fallback rules in web/index.html.
   const html = fs.readFileSync(HTML_PATH, "utf8");
   assert.ok(html.includes('<div class="dock-aux">'), "Auxiliary dock panels must be wrapped in .dock-aux");
+  assert.ok(html.includes("max-height: 48vh; max-height: 48dvh;"), "Base .dock must cap vertical height with dvh and vh fallback");
+  assert.ok(html.includes("overflow-y: auto; overscroll-behavior: contain;"), "Base .dock and .dock-aux must scroll internally with overscroll containment");
+  assert.ok(html.includes("max-height: 22vh; max-height: 22dvh;"), "Base .dock-aux must bound its scrollable height");
+  assert.ok(html.includes("max-height: min(24vh, 12rem); max-height: min(24dvh, 12rem);"), "Base #input must bound max-height with dvh and rem");
   assert.ok(html.includes("max-height: 42dvh"), "Mobile .dock must cap vertical height");
-  assert.ok(html.includes("grid-template-rows: auto minmax(200px, 1fr) auto;"), "Mobile .chat must reserve minmax(200px, 1fr) for #log");
+  assert.ok(html.includes("grid-template-rows: auto minmax(min(200px, 32dvh), 1fr) auto;"), "Mobile .chat must use viewport-proportional transcript floor");
+  assert.ok(html.includes("max-height: min(22vh, 6rem); max-height: min(22dvh, 6rem);"), "Mobile #input must bound max-height with dvh and rem");
   assert.ok(html.includes(".tile-box { width: 100%; height: 56px; }"), "Mobile .tile-box must shrink to 56px height alongside .tile-rm");
   assert.ok(html.includes(".tile-thumb { width: 56px; height: 100%; }"), "Mobile .tile-thumb must stay 56px wide without .tile-rm overlap");
   assert.ok(html.includes("@media (max-width: 640px)"), "Narrow mobile breakpoint must hide .text-att-drop-hint");
@@ -5611,6 +5693,680 @@ test("mobile Escape closes the settings drawer and focuses #togglesettings while
   await genPromise;
   assert.equal(aborted, true, "Escape with no dialog/drawer open should abort generation");
 });
+
+test("inline storage import controls use accessible region/live roles and restore focus across dismissal and #warn-trim", async () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+
+  // Requirement 1: #storage-import-confirm uses role="region" + aria-labelledby and prompt text has polite live status;
+  // zero interactive buttons sit inside role="alert" in the Engine tab storage section.
+  assert.match(
+    html,
+    /<div class="storage-confirm" id="storage-import-confirm" role="region" aria-labelledby="storage-import-confirm-text" hidden>/,
+    "#storage-import-confirm must use role=region with aria-labelledby"
+  );
+  assert.match(
+    html,
+    /<span id="storage-import-confirm-text"[^>]*role="status"[^>]*aria-live="polite"[^>]*>/,
+    "#storage-import-confirm-text must announce via role=status / aria-live=polite"
+  );
+  assert.doesNotMatch(
+    html,
+    /<div[^>]*id="storage-import-confirm"[^>]*role="alert"/,
+    "#storage-import-confirm must not use role=alert"
+  );
+  assert.doesNotMatch(
+    html,
+    /<div[^>]*id="storage-import-notice"[^>]*role="alert"/,
+    "#storage-import-notice container must not wrap its close button in role=alert"
+  );
+  assert.match(
+    html,
+    /<span id="storage-import-notice-text" role="alert"><\/span>/,
+    "#storage-import-notice-text should carry role=alert for error announcements"
+  );
+
+  // Desktop test with Engine tab active so #sidebar-import-json is visible and focusable.
+  const idb = makeMockIndexedDB();
+  const h = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Turn 2" },
+    { role: "assistant", content: "Reply 2" },
+  ], { indexedDB: idb.indexedDB });
+  h.byId.get("tab-btn-engine").click();
+  assert.equal(h.byId.get("tab-engine").hidden, false);
+
+  const importBtn = h.byId.get("sidebar-import-json");
+  const noticeClose = h.byId.get("storage-import-notice-close");
+  const confirmOk = h.byId.get("storage-import-confirm-ok");
+  const confirmCancel = h.byId.get("storage-import-confirm-cancel");
+
+  // Dismissing #storage-import-notice via close button returns focus to #sidebar-import-json.
+  await h.api.importTranscriptFile({ size: 8, text: async () => "{invalid" });
+  assert.equal(h.byId.get("storage-import-notice").hidden, false);
+  noticeClose.focus();
+  noticeClose.click();
+  assert.equal(h.byId.get("storage-import-notice").hidden, true);
+  assert.equal(h.document.activeElement, importBtn);
+
+  // Requirement 2: showImportConfirm() moves focus to non-destructive #storage-import-confirm-cancel.
+  const incoming = JSON.stringify([
+    { role: "user", content: "Imported turn" },
+    { role: "assistant", content: "Imported reply" },
+  ]);
+  await h.api.importTranscriptFile({ size: incoming.length, text: async () => incoming });
+  assert.equal(h.byId.get("storage-import-confirm").hidden, false);
+  assert.equal(h.document.activeElement, confirmCancel);
+
+  // Clicking CANCEL hides banner and returns focus to #sidebar-import-json.
+  confirmCancel.click();
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.document.activeElement, importBtn);
+
+  // Clicking REPLACE applies transcript and returns focus to #sidebar-import-json.
+  await h.api.importTranscriptFile({ size: incoming.length, text: async () => incoming });
+  assert.equal(h.document.activeElement, confirmCancel);
+  confirmOk.focus();
+  confirmOk.click();
+  await h.api.getPersistQueue();
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.api.getMsgs()[0].content, "Imported turn");
+  assert.equal(h.document.activeElement, importBtn);
+
+  // Fallback when Engine tab is hidden: restoreFocus skips hidden #sidebar-import-json and focuses #togglesettings.
+  h.byId.get("tab-btn-settings").click();
+  assert.equal(h.byId.get("tab-engine").hidden, true);
+  await h.api.importTranscriptFile({ size: 8, text: async () => "{invalid" });
+  noticeClose.click();
+  assert.equal(h.document.activeElement, h.byId.get("togglesettings"));
+
+  // Requirement 4: #warn-trim keeps focus while turns remain, moves focus to #warn-export when 0 turns remain in fallback.
+  idb.setPutError(new Error("QuotaExceededError"));
+  h.api.addNode(null, { role: "user", content: "Second turn" });
+  h.api.enterStorageFallback(new Error("QuotaExceededError"));
+  const warnTrim = h.byId.get("warn-trim");
+  const warnExport = h.byId.get("warn-export");
+  assert.equal(h.byId.get("storage-warn").hidden, false);
+  assert.equal(warnTrim.disabled, false);
+
+  // First trim (2 turns -> 1 turn): #warn-trim remains enabled and keeps focus.
+  warnTrim.focus();
+  warnTrim.click();
+  await h.api.getPersistQueue();
+  assert.equal(h.api.getMsgs().length > 0, true);
+  assert.equal(warnTrim.disabled, false);
+  assert.equal(h.document.activeElement, warnTrim);
+
+  // Final trim (1 turn -> 0 turns): #warn-trim becomes disabled and focus moves to #warn-export.
+  warnTrim.click();
+  assert.equal(warnTrim.disabled, true);
+  assert.equal(h.document.activeElement, warnExport);
+  await h.api.getPersistQueue();
+  assert.equal(h.document.activeElement, warnExport);
+
+  // Async IDB recovery during #warn-trim hides #storage-warn and restores focus to #input instead of document.body.
+  idb.setPutError(null);
+  h.api.addNode(null, { role: "user", content: "Recoverable turn" });
+  h.api.enterStorageFallback(new Error("QuotaExceededError"));
+  warnTrim.focus();
+  warnTrim.click();
+  await h.api.getPersistQueue();
+  assert.equal(h.byId.get("storage-warn").hidden, true);
+  assert.equal(h.document.activeElement, h.byId.get("input"));
+});
+
+test("mobile Escape prioritizes #storage-import-confirm and focused #storage-import-notice before closing Settings drawer", async () => {
+  const h = createHarness([{ role: "user", content: "Active chat" }], { mobile: true });
+  const main = h.byId.get("main");
+  const toggle = h.byId.get("togglesettings");
+  const importBtn = h.byId.get("sidebar-import-json");
+  const confirmEl = h.byId.get("storage-import-confirm");
+  const confirmCancel = h.byId.get("storage-import-confirm-cancel");
+  const noticeEl = h.byId.get("storage-import-notice");
+  const noticeClose = h.byId.get("storage-import-notice-close");
+  const zoomModal = h.byId.get("zoom-modal");
+
+  // Open mobile Settings drawer and switch to Engine tab.
+  toggle.click();
+  h.byId.get("tab-btn-engine").click();
+  assert.equal(main.classList.contains("showsettings-mobile"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+
+  // Show import confirmation -> focus lands on CANCEL.
+  const incoming = JSON.stringify([{ role: "user", content: "New chat" }]);
+  await h.api.importTranscriptFile({ size: incoming.length, text: async () => incoming });
+  assert.equal(confirmEl.hidden, false);
+  assert.equal(h.document.activeElement, confirmCancel);
+
+  // #zoom-modal still has higher priority than #storage-import-confirm.
+  zoomModal.showModal();
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  assert.equal(zoomModal.open, false);
+  assert.equal(confirmEl.hidden, false, "#zoom-modal Escape must not dismiss #storage-import-confirm");
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+
+  // First Escape cancels #storage-import-confirm, keeps drawer open, and focuses #sidebar-import-json.
+  let prevented1 = false;
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() { prevented1 = true; } });
+  assert.equal(prevented1, true);
+  assert.equal(confirmEl.hidden, true);
+  assert.equal(main.classList.contains("showsettings-mobile"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(h.document.activeElement, importBtn);
+
+  // Second Escape closes the mobile Settings drawer and focuses #togglesettings.
+  let prevented2 = false;
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() { prevented2 = true; } });
+  assert.equal(prevented2, true);
+  assert.equal(main.classList.contains("showsettings-mobile"), false);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(h.document.activeElement, toggle);
+
+  // Re-open drawer and trigger #storage-import-notice; Escape while focused inside notice dismisses notice first.
+  toggle.click();
+  await h.api.importTranscriptFile({ size: 5, text: async () => "{bad!" });
+  assert.equal(noticeEl.hidden, false);
+  noticeClose.focus();
+  let prevented3 = false;
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() { prevented3 = true; } });
+  assert.equal(prevented3, true);
+  assert.equal(noticeEl.hidden, true);
+  assert.equal(main.classList.contains("showsettings-mobile"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(h.document.activeElement, importBtn);
+
+  // If focus is NOT inside #storage-import-notice, Escape closes the mobile drawer directly.
+  await h.api.importTranscriptFile({ size: 5, text: async () => "{bad!" });
+  assert.equal(noticeEl.hidden, false);
+  importBtn.focus();
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  assert.equal(main.classList.contains("showsettings-mobile"), false);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(h.document.activeElement, toggle);
+});
+
+test("zoom modal constrains #zoom-img inside flex .zoom-body with safe centering", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const frameRule = html.match(/\.zoom-frame\s*\{([^}]*)\}/);
+  const barRule = html.match(/\.zoom-bar\s*\{([^}]*)\}/);
+  const bodyRule = html.match(/\.zoom-body\s*\{([^}]*)\}/);
+  const imgRule = html.match(/\.zoom-body\s+img\s*\{([^}]*)\}/);
+
+  assert.ok(frameRule, ".zoom-frame rule must exist");
+  assert.match(frameRule[1], /max-width:\s*min\(92vw,\s*100%\)/);
+  assert.match(frameRule[1], /max-height:\s*min\(92vh,\s*100%\)/);
+  assert.match(frameRule[1], /max-height:\s*min\(92dvh,\s*100%\)/);
+  assert.match(frameRule[1], /min-width:\s*0/);
+  assert.match(frameRule[1], /min-height:\s*0/);
+  assert.match(frameRule[1], /overflow:\s*hidden/);
+
+  assert.ok(barRule, ".zoom-bar rule must exist");
+  assert.match(barRule[1], /flex-shrink:\s*0/);
+
+  assert.ok(bodyRule, ".zoom-body rule must exist");
+  assert.match(bodyRule[1], /flex:\s*1\s+1\s+auto/);
+  assert.match(bodyRule[1], /min-height:\s*0/);
+  assert.match(bodyRule[1], /min-width:\s*0/);
+  assert.match(bodyRule[1], /flex-direction:\s*column/);
+  assert.match(bodyRule[1], /align-items:\s*safe\s+center/);
+  assert.match(bodyRule[1], /justify-content:\s*safe\s+center/);
+  assert.match(bodyRule[1], /overflow:\s*auto/);
+
+  assert.ok(imgRule, ".zoom-body img rule must exist");
+  assert.match(imgRule[1], /max-width:\s*100%/);
+  assert.match(imgRule[1], /max-height:\s*100%/);
+  assert.match(imgRule[1], /min-width:\s*0/);
+  assert.match(imgRule[1], /min-height:\s*0/);
+  assert.match(imgRule[1], /width:\s*auto/);
+  assert.match(imgRule[1], /height:\s*auto/);
+  assert.match(imgRule[1], /flex:\s*0\s+1\s+auto/);
+  assert.match(imgRule[1], /object-fit:\s*contain/);
+  assert.doesNotMatch(imgRule[1], /max-height:\s*80vh/);
+  assert.doesNotMatch(imgRule[1], /max-width:\s*86vw/);
+});
+
+test("desktop .msg role column scales with rem units and guards .msg .who against overflow across desktop and mobile", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(styleMatch, "Expected <style> block");
+  const css = styleMatch[1];
+
+  // Desktop .msg uses clamp(112px, 7rem, 192px) for the role column so it stays 112px at 100% and scales cleanly up to 192px.
+  const msgRule = css.match(/\.msg\s*\{[^}]*\}/);
+  assert.ok(msgRule, "Expected desktop .msg rule");
+  assert.match(
+    msgRule[0],
+    /grid-template-columns:\s*clamp\(112px,\s*7rem,\s*192px\)\s+minmax\(0,\s*1fr\);/,
+    "Desktop .msg must use clamp(112px, 7rem, 192px) minmax(0, 1fr)"
+  );
+
+  // Desktop .msg .who includes min-width: 0 and overflow-wrap: anywhere to prevent divider crossing / body overlap.
+  const whoRule = css.match(/\.msg\s+\.who\s*\{[^}]*\}/);
+  assert.ok(whoRule, "Expected desktop .msg .who rule");
+  assert.match(whoRule[0], /\bmin-width:\s*0;/, ".msg .who must set min-width: 0");
+  assert.match(whoRule[0], /\boverflow-wrap:\s*anywhere;/, ".msg .who must set overflow-wrap: anywhere");
+
+  // Preserve role contrast/shading and forced-colors rules.
+  assert.match(css, /\.msg\.user\s+\.who\s*\{\s*background:\s*var\(--ink\);\s*color:\s*var\(--paper\);\s*\}/);
+  assert.match(css, /\.msg\.tool\s+\.who\s*\{\s*background:\s*var\(--code-bg\);\s*color:\s*var\(--ink\);\s*\}/);
+  const forcedMatch = css.match(/@media\s*\(forced-colors:\s*active\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(forcedMatch && forcedMatch[1].includes(".msg.user .who"), "Expected forced-colors .msg.user .who rule to remain intact");
+
+  // Mobile @media (max-width: 860px) preserves single-column stacking and adds flex-wrap: wrap on .msg .who.
+  const mobileMatch = css.match(/@media\s*\(max-width:\s*860px\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(mobileMatch, "Expected @media (max-width: 860px) block");
+  const mobileBlock = mobileMatch[1];
+  assert.match(mobileBlock, /\.msg\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\);\s*\}/);
+  const mobileWho = mobileBlock.match(/\.msg\s+\.who\s*\{[^}]*\}/);
+  assert.ok(mobileWho, "Expected mobile .msg .who rule");
+  assert.match(mobileWho[0], /\bflex-direction:\s*row;/, "Mobile .msg .who must keep row header layout");
+  assert.match(mobileWho[0], /\bflex-wrap:\s*wrap;/, "Mobile .msg .who must set flex-wrap: wrap");
+});
+
+test("hidden #api-curl defers serialization and timers across collapsed sidebar, Engine tab, and hidden document, then flushes on reveal", () => {
+  const h = createHarness([{ role: "user", content: "Initial message" }]);
+  const curlEl = h.byId.get("api-curl");
+  const codeEl = curlEl.querySelector("code");
+  const input = h.byId.get("input");
+
+  assert.equal(h.api.isCurlVisible(), true);
+  assert.equal(h.api.getCurlDirty(), false);
+  assert.ok(codeEl.textContent.includes("Initial message"));
+
+  let bodyStringifyCalls = 0;
+  const origStringify = h.vmJSON.stringify;
+  h.vmJSON.stringify = (val, ...rest) => {
+    if (val && typeof val === "object" && Array.isArray(val.messages)) bodyStringifyCalls++;
+    return origStringify(val, ...rest);
+  };
+
+  try {
+    // 1. Collapsed sidebar skips both scheduleCurlUpdate timers and direct updateCurl serialization.
+    h.byId.get("togglesettings").click();
+    assert.equal(h.api.isCurlVisible(), false);
+    bodyStringifyCalls = 0;
+    input.value = "Hidden sidebar draft";
+    h.api.scheduleCurlUpdate(200);
+    assert.equal(h.api.getCurlTimer(), null, "scheduleCurlUpdate must not schedule a timer when sidebar is collapsed");
+    assert.equal(h.api.getCurlDirty(), true);
+    h.api.updateCurl();
+    assert.equal(bodyStringifyCalls, 0, "updateCurl must skip JSON.stringify while sidebar is collapsed");
+    assert.ok(!codeEl.textContent.includes("Hidden sidebar draft"));
+
+    // Expanding sidebar flushes dirty curl immediately.
+    h.byId.get("togglesettings").click();
+    assert.equal(h.api.isCurlVisible(), true);
+    assert.equal(h.api.getCurlDirty(), false);
+    assert.equal(bodyStringifyCalls, 1, "Revealing sidebar must serialize once");
+    assert.ok(codeEl.textContent.includes("Hidden sidebar draft"));
+
+    // 2. Switching to Engine tab cancels any pending curl timer and defers subsequent updates.
+    bodyStringifyCalls = 0;
+    input.value = "Pending before engine tab";
+    h.api.scheduleCurlUpdate(200);
+    assert.notEqual(h.api.getCurlTimer(), null);
+    h.byId.get("tab-btn-engine").click();
+    assert.equal(h.api.isCurlVisible(), false);
+    assert.equal(h.api.getCurlTimer(), null, "Switching to Engine tab must cancel pending curl timer");
+    assert.equal(h.api.getCurlDirty(), true);
+
+    input.value = "Engine tab draft";
+    h.api.scheduleCurlUpdate(200);
+    h.api.updateCurl();
+    assert.equal(h.api.getCurlTimer(), null);
+    assert.equal(bodyStringifyCalls, 0, "Updates on Engine tab must not call JSON.stringify");
+    assert.ok(!codeEl.textContent.includes("Engine tab draft"));
+
+    // Switching back to Settings tab flushes immediately.
+    h.byId.get("tab-btn-settings").click();
+    assert.equal(h.api.isCurlVisible(), true);
+    assert.equal(h.api.getCurlDirty(), false);
+    assert.equal(bodyStringifyCalls, 1, "Returning to Settings tab must serialize once");
+    assert.ok(codeEl.textContent.includes("Engine tab draft"));
+
+    // 3. Hidden document defers updates and flushes on visibilitychange when Settings is visible.
+    bodyStringifyCalls = 0;
+    h.setHidden(true);
+    assert.equal(h.api.isCurlVisible(), false);
+    input.value = "Background tab draft";
+    h.api.scheduleCurlUpdate(200);
+    h.api.updateCurl();
+    assert.equal(h.api.getCurlTimer(), null);
+    assert.equal(h.api.getCurlDirty(), true);
+    assert.equal(bodyStringifyCalls, 0, "Updates while document.hidden is true must not call JSON.stringify");
+    assert.ok(!codeEl.textContent.includes("Background tab draft"));
+
+    h.setHidden(false);
+    assert.equal(h.api.isCurlVisible(), true);
+    assert.equal(h.api.getCurlDirty(), false);
+    assert.equal(bodyStringifyCalls, 1, "Returning document to visible must flush dirty curl once");
+    assert.ok(codeEl.textContent.includes("Background tab draft"));
+
+    // 4. Returning document to visible while Engine tab is active keeps curl deferred.
+    bodyStringifyCalls = 0;
+    h.byId.get("tab-btn-engine").click();
+    h.setHidden(true);
+    input.value = "Still hidden on engine";
+    h.api.updateCurl();
+    h.setHidden(false);
+    assert.equal(h.api.getCurlDirty(), true);
+    assert.equal(bodyStringifyCalls, 0, "Visibility reveal while Engine tab is active must not serialize");
+  } finally {
+    h.vmJSON.stringify = origStringify;
+  }
+});
+
+test("clicking #api-curl forces fresh serialization when dirty even if hidden (mobile/collapsed)", async () => {
+  const h = createHarness([{ role: "user", content: "Mobile start" }], { mobile: true });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  const curlEl = h.byId.get("api-curl");
+  const codeEl = curlEl.querySelector("code");
+  const input = h.byId.get("input");
+
+  // On mobile startup, sidebar drawer is closed so #api-curl stays unrendered and dirty.
+  assert.equal(h.api.isCurlVisible(), false);
+  assert.equal(h.api.getCurlDirty(), true);
+  assert.equal(codeEl.textContent, "");
+
+  input.value = "Programmatic copy payload";
+  h.api.updateCurl();
+  assert.equal(codeEl.textContent, "", "Hidden updateCurl must remain deferred before click");
+
+  // Programmatic click on #api-curl while hidden forces updateCurl(true) and copies fresh output.
+  curlEl.click();
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(h.api.getCurlDirty(), false);
+  assert.ok(curlEl.dataset.copy.includes("Programmatic copy payload"));
+  assert.equal(codeEl.textContent, curlEl.dataset.copy);
+  assert.equal(h.copied.length, 1);
+  assert.equal(h.copied[0], curlEl.dataset.copy);
+  assert.ok(h.copied[0].includes("Mobile start"));
+});
+test("@media (prefers-reduced-motion: reduce) uses var(--mute) for .progress.indet i and forced-colors matches specificity", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+
+  const rmMatch = styleBlock.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(rmMatch, "Expected @media (prefers-reduced-motion: reduce) block in web/index.html");
+  const rmBlock = rmMatch[1];
+
+  const indetRule = rmBlock.match(/\.progress\.indet\s+i\s*\{([^}]*background:[^}]*)\}/);
+  assert.ok(indetRule, "Expected .progress.indet i background rule inside @media (prefers-reduced-motion: reduce)");
+  assert.match(indetRule[1], /left:\s*0;/);
+  assert.match(indetRule[1], /width:\s*100%;/);
+  assert.match(indetRule[1], /background:\s*var\(--mute\);/);
+  assert.doesNotMatch(rmBlock, /\.progress\.indet\s+i\s*\{[^}]*opacity:/, "Must not dim .progress.indet i via opacity");
+
+  const fcStart = styleBlock.indexOf("@media (forced-colors: active)");
+  assert.notEqual(fcStart, -1, "Expected @media (forced-colors: active) block in web/index.html");
+  const fcBlock = styleBlock.slice(fcStart);
+  assert.match(
+    fcBlock,
+    /\.progress\s+i\s*,\s*\.progress\.indet\s+i\s*,[\s\S]*?\{\s*forced-color-adjust:\s*none;\s*background:\s*Highlight;\s*\}/,
+    "Expected .progress.indet i in forced-colors Highlight rule to match (0,2,1) specificity",
+  );
+});
+
+test("regen, continue, retry, and trim-retry block when vision_loaded is false without mutating tree", async () => {
+  const img = {
+    id: 1,
+    name: "chart.png",
+    type: "image/png",
+    bytes: 64,
+    width: 128,
+    height: 128,
+    dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+  };
+  const h = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Describe image", images: [img] },
+    { role: "assistant", content: "Partial reply", error: "context overflow", errorOverflow: true },
+  ]);
+  let chatCalls = 0;
+
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 4096, vision_loaded: false, modalities: { vision: false } }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\n`, `data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getVisionEnabled(), false);
+
+  const beforeTree = JSON.stringify(h.api.getTree());
+  const aNode = h.api.getMsgs()[3];
+
+  for (const act of ["regen", "continue", "retry", "trim-retry"]) {
+    h.api.setAttachError("", { dismissed: true });
+    const btn = { dataset: { act, i: "3", id: aNode.id }, disabled: false, closest: () => btn };
+    h.log.dispatchEvent({ type: "click", target: btn });
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(chatCalls, 0, `${act} must not call /v1/chat/completions when vision is disabled`);
+    assert.equal(JSON.stringify(h.api.getTree()), beforeTree, `${act} must not mutate tree when blocked by vision guard`);
+    assert.equal(h.byId.get("attach-err").classList.contains("show"), true, `${act} must show #attach-err when blocked by vision guard`);
+    assert.ok(h.byId.get("attach-err-msg").textContent.includes("VISION DISABLED"), `${act} must display VISION DISABLED message`);
+  }
+});
+
+test("regen, continue, retry, and overflowing trim-retry block on context overflow without mutating tree", async () => {
+  const h = createHarness([
+    { role: "user", content: "a".repeat(60) },
+    { role: "assistant", content: "b".repeat(20) },
+    { role: "user", content: "c".repeat(120) },
+    { role: "assistant", content: "partial", error: "prompt exceeds context limit", errorOverflow: true },
+  ]);
+  let chatCalls = 0;
+  let tokenizePayloads = [];
+
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 100, tokenize: true }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      const body = JSON.parse(opts.body);
+      tokenizePayloads.push(body);
+      const count = (body.messages || []).reduce((s, m) => s + String(m.content || "").length, 0);
+      return { ok: true, json: async () => ({ count, context_max: 100, remaining: Math.max(0, 100 - count) }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\n`, `data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 100, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const beforeTree = JSON.stringify(h.api.getTree());
+  const aNode = h.api.getMsgs()[3];
+
+  for (const act of ["regen", "continue", "retry", "trim-retry"]) {
+    tokenizePayloads = [];
+    const btn = { dataset: { act, i: "3", id: aNode.id }, disabled: false, closest: () => btn };
+    h.log.dispatchEvent({ type: "click", target: btn });
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(chatCalls, 0, `${act} must not call /v1/chat/completions on context overflow`);
+    assert.equal(JSON.stringify(h.api.getTree()), beforeTree, `${act} must leave tree unchanged on context overflow`);
+    assert.equal(h.api.isOverflow(), true, `${act} must leave overflow state active`);
+    assert.equal(h.byId.get("budget-bar").classList.contains("overflow"), true, `${act} must keep #budget-bar in overflow state`);
+    assert.ok(tokenizePayloads.length >= 1, `${act} must evaluate candidate path via /v1/tokenize`);
+    if (act === "continue") {
+      assert.equal(tokenizePayloads[0].messages.at(-1).wo_eos, true, "continue must tokenize with wo_eos: true");
+    } else if (act === "trim-retry") {
+      assert.equal(tokenizePayloads[0].messages.length, 1, "trim-retry must tokenize only the trimmed candidate path");
+      assert.equal(tokenizePayloads[0].messages[0].content, "c".repeat(120));
+    } else {
+      assert.equal(tokenizePayloads[0].messages.length, 3, `${act} must exclude target node from candidate path`);
+    }
+  }
+});
+
+test("earlier-turn regen and valid trim-retry evaluate exact candidate paths and succeed", async () => {
+  const h = createHarness([
+    { role: "user", content: "short q1" },
+    { role: "assistant", content: "short a1" },
+    { role: "user", content: "x".repeat(120) },
+    { role: "assistant", content: "late reply" },
+  ]);
+  const chatBodies = [];
+
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 100, tokenize: true }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      const body = JSON.parse(opts.body);
+      const count = (body.messages || []).reduce((s, m) => s + String(m.content || "").length, 0);
+      return { ok: true, json: async () => ({ count, context_max: 100, remaining: Math.max(0, 100 - count) }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatBodies.push(JSON.parse(opts.body));
+      return makeSseResponse([`data: ${JSON.stringify({ choices: [{ delta: { content: "fresh reply" }, finish_reason: "stop" }] })}\n\n`, `data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 100, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.isOverflow(), true, "Full active path should initially overflow n_ctx");
+
+  // Earlier-turn regen on index 1 evaluates only [short q1] (8 chars < 100) and succeeds.
+  const earlierAssistant = h.api.getMsgs()[1];
+  const regenBtn = { dataset: { act: "regen", i: "1", id: earlierAssistant.id }, disabled: false, closest: () => regenBtn };
+  h.log.dispatchEvent({ type: "click", target: regenBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(chatBodies.length, 1, "Earlier-turn regen must not be falsely blocked by later overflowing turns");
+  assert.deepEqual(chatBodies[0].messages.map((m) => [m.role, m.content]), [["user", "short q1"]]);
+  assert.deepEqual(Array.from(h.api.getMsgs(), (m) => [m.role, m.content]), [
+    ["user", "short q1"],
+    ["assistant", "fresh reply"],
+  ]);
+
+  // Valid trim-retry: Turn 1 overflows (90 + 20), Turn 2 fits (20 < 100).
+  h.api.setMsgs([
+    { role: "user", content: "y".repeat(90) },
+    { role: "assistant", content: "z".repeat(20) },
+    { role: "user", content: "short follow-up" },
+    { role: "assistant", content: "", error: "prompt exceeds context limit", errorOverflow: true },
+  ]);
+  h.api.render();
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.isOverflow(), true, "Untrimmed path should overflow n_ctx");
+
+  const failedNode = h.api.getMsgs()[3];
+  const trimBtn = { dataset: { act: "trim-retry", i: "3", id: failedNode.id }, disabled: false, closest: () => trimBtn };
+  h.log.dispatchEvent({ type: "click", target: trimBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(chatBodies.length, 2, "Valid trim-retry must trim oldest turn and dispatch /v1/chat/completions");
+  assert.deepEqual(chatBodies[1].messages.map((m) => [m.role, m.content]), [["user", "short follow-up"]]);
+  assert.deepEqual(Array.from(h.api.getMsgs(), (m) => [m.role, m.content]), [
+    ["user", "short follow-up"],
+    ["assistant", "fresh reply"],
+  ]);
+});
+
+test("regen, continue, retry, and trim-retry ignore duplicate clicks while submitChecking is active", async () => {
+  const h = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Turn 2" },
+    { role: "assistant", content: "Reply 2", error: "overflow", errorOverflow: true },
+  ]);
+  let chatCalls = 0;
+  let tokenizeAborts = 0;
+  let releaseTokenize = null;
+
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 200, tokenize: true }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      if (releaseTokenize) {
+        await new Promise((resolve, reject) => {
+          if (opts && opts.signal) {
+            opts.signal.addEventListener("abort", () => {
+              tokenizeAborts++;
+              const err = new Error("Aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          }
+          const fn = releaseTokenize;
+          releaseTokenize = () => { fn(); resolve(); };
+        });
+      }
+      const body = JSON.parse(opts.body);
+      const count = (body.messages || []).reduce((s, m) => s + String(m.content || "").length, 0);
+      return { ok: true, json: async () => ({ count, context_max: 200, remaining: Math.max(0, 200 - count) }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\n`, `data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 200, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+
+  for (const [idx, act] of ["regen", "continue", "retry", "trim-retry"].entries()) {
+    h.api.setMsgs([
+      { role: "user", content: "Turn 1" },
+      { role: "assistant", content: "Reply 1" },
+      { role: "user", content: "Turn 2" },
+      { role: "assistant", content: "Reply 2", error: "overflow", errorOverflow: true },
+    ]);
+    h.api.render();
+    const beforeTree = JSON.stringify(h.api.getTree());
+    const aNode = h.api.getMsgs()[3];
+
+    let released = false;
+    releaseTokenize = () => { released = true; };
+    const btn = { dataset: { act, i: "3", id: aNode.id }, disabled: false, closest: () => btn };
+    h.log.dispatchEvent({ type: "click", target: btn });
+    // Second rapid click while /v1/tokenize is still pending must be ignored by submitChecking.
+    h.log.dispatchEvent({ type: "click", target: btn });
+
+    assert.equal(JSON.stringify(h.api.getTree()), beforeTree, `${act} must not mutate tree while submitChecking is pending`);
+    assert.equal(tokenizeAborts, 0, `${act} duplicate click must not abort in-flight /v1/tokenize`);
+
+    const doneFn = releaseTokenize;
+    releaseTokenize = null;
+    doneFn();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(released, true, `${act} in-flight tokenize should resolve`);
+    assert.equal(chatCalls, idx + 1, `${act} should dispatch exactly one /v1/chat/completions after tokenize resolves`);
+  }
+});
+
 
 test("all eight transcript generation handlers hand focus to #send during streaming and settle to #input on completion or abort", async () => {
   const flush = async (n = 4) => {
