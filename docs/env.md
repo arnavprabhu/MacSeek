@@ -3,7 +3,7 @@
 MacSeek reads `MACSEEK_*` environment variables through the helpers in `src/core/env.hpp` (`env_int`, `env_bool`, `env_f`, `env_str`) and a small number of direct `getenv()` lookups.
 
 - **Boolean flags**: parsed as integers (`0` = off, non-zero integer = on; unset or empty string uses the default). `MACSEEK_VERBOSE` uses `env_bool()` consistently across `src/model/ds41.mm` (default `true`), `src/app/main.cpp` (default `false`), and `src/store/experts.mm` (default `false`), so `MACSEEK_VERBOSE=0` disables verbose logs everywhere and `MACSEEK_VERBOSE=1` enables them everywhere.
-- **Scope**: this document covers all **242** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
+- **Scope**: this document covers all **244** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
   1. [Tier 1: User-facing runtime variables](#tier-1-user-facing-runtime-variables)
   2. [Tier 2: Advanced tuning variables](#tier-2-advanced-tuning-variables)
   3. [Tier 3: Internal debug, profiling, and test variables](#tier-3-internal-debug-profiling-and-test-variables)
@@ -227,6 +227,8 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_SPEC_RAW_CAL` | `1` | `src/model/spec_drafter.hpp` | Accumulate raw pre-calibration probabilities (`raw_p`) in per-tier speculative acceptance calibration (`0` = calibrated probabilities). |
 | `MACSEEK_SPEC_WARMUP_STEPS` | `4` | `src/model/spec_drafter.hpp` | Minimum `K=1` decode steps before locking per-`K` (`K=2..8`) verify cost EMA entries and enabling >25% `K=1` drift rescaling (`0` = legacy immediate lock). |
 | `MACSEEK_SPEC_RESET_TIER_ON_SYNC` | `1` | `src/model/spec_drafter.hpp` | Reset per-tier speculative acceptance calibration priors on `SpecDrafter::sync_prompt` (`0` = retain prior-turn calibration). |
+| `MACSEEK_SPEC_T1_SPLIT_CAL` | `0` | `src/model/spec_drafter.hpp` | Opt-in split of Tier 1 (`S4+`) calibration into `L == 4` and `L >= 5` buckets with independent entry (`j == 1`) and conditional tail (`j >= 2`) estimators (`1` = split calibration; `0` = legacy single-scalar Tier 1 calibration, default). |
+| `MACSEEK_SPEC_TRUE_OBS_GATES` | `0` | `src/model/spec_drafter.hpp` | Opt-in: gate Tier 3 trigrams, Tier 4 bigrams, Tier 7b identifier completions, and Tier 7 Rare-IDF bigrams on raw observation counts `Top4Entry::obs` instead of recency-weighted counts (`0` = legacy weighted-count gates; `1` = true observation counts; awaiting live model benchmarks). |
 | `MACSEEK_PARALLEL_WARMUP` | `1` | `src/model/ds41.mm` | Parallelize Metal pipeline compilation in `Model::warmup_verify` across worker threads (`0` = sequential). |
 | `MACSEEK_VERIFY_PF_MAX_ISSUE` | `2` | `src/model/ds41.mm` | Maximum speculative verify prefetches issued per layer. |
 | `MACSEEK_VERIFY_PF_REACH` | `0.50` | `src/model/ds41.mm` | Minimum token reachability probability required to prefetch predicted verify experts. |
@@ -312,15 +314,15 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_MOEP_PATH` | `1` | `src/kernels/quant.mm` | Prefill MoE kernel family: `1` = register dequant (`q_moe_r*`), `0` = threadgroup dequant (`q_moe_mm_*`). |
 | `MACSEEK_MOEP_LAYOUT_CHECK` | `1` | `src/kernels/quant.mm` | Run a one-time startup GPU cooperative-tensor layout probe before using prefill MoE register path (`1` = probe and fall back to path `0` on mismatch; `0` = skip probe). |
 | `MACSEEK_MOEP_SHDENSE` | `1` | `src/kernels/quant.mm` | Run prefill shared expert via pre-dequantized F16 dense GEMMs (`0` = grouped kernels). |
-| `MACSEEK_MOEP_DEQQ_OPT` | `0` | `src/kernels/quant.mm` | Opt-in optimized prefill register-path `QDeqq` (2 KB TG-staged `IQ2_S`, vectorized loads, `MXFP4`/`Q4_K`/`Q3_K`/`Q2_K` specializations) and `TK=64` down-projection for `IQ1_S`/`IQ1_M`/`Q1_0` (`0` = baseline kernels and `TK=32` down shapes, `1` = optimized). |
-| `MACSEEK_MOEP_RGU64` | `64x16k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 64-token tile shape (`TMxTNkTKsNSG` or `0` to disable). |
-| `MACSEEK_MOEP_RGU48` | `48x16k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 48-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RGU` | `32x32k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 32-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RGU16` | `16x32k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 16-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RD64` | `64x32k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed down 64-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RD48` | `48x32k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed down 48-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RD` | `32x64k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed down 32-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RD16` | `16x64k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed down 16-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_DEQQ_OPT` | `0` | `src/kernels/quant.mm`, `src/kernels/quant_support.cpp` | Opt-in optimized prefill register-path `QDeqq` (2 KB TG-staged `IQ2_S`, vectorized loads, `MXFP4`/`Q4_K`/`Q3_K`/`Q2_K` specializations), `TK=64` gate/up+down for `MXFP4`, and `TK=64` down-projection for `IQ1_S`/`IQ1_M`/`Q1_0` (`0` = baseline default kernels and `TK=32` shapes, `1` = optimized). |
+| `MACSEEK_MOEP_RGU64` | `64x16k{64\|32}s4` | `src/kernels/quant_support.cpp`, `src/kernels/quant.mm` | Prefill register-path routed gate+up 64-token tile shape (`TMxTNkTKsNSG` or `0` to disable). |
+| `MACSEEK_MOEP_RGU48` | `48x16k{64\|32}s4` | `src/kernels/quant_support.cpp`, `src/kernels/quant.mm` | Prefill register-path routed gate+up 48-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RGU` | `32x32k{64\|32}s4` | `src/kernels/quant_support.cpp`, `src/kernels/quant.mm` | Prefill register-path routed gate+up 32-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RGU16` | `16x32k{64\|32}s4` | `src/kernels/quant_support.cpp`, `src/kernels/quant.mm` | Prefill register-path routed gate+up 16-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RD64` | `64x32k{64\|32}s4` | `src/kernels/quant_support.cpp`, `src/kernels/quant.mm` | Prefill register-path routed down 64-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RD48` | `48x32k{64\|32}s4` | `src/kernels/quant_support.cpp`, `src/kernels/quant.mm` | Prefill register-path routed down 48-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RD` | `32x64k{64\|32}s4` | `src/kernels/quant_support.cpp`, `src/kernels/quant.mm` | Prefill register-path routed down 32-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RD16` | `16x64k{64\|32}s4` | `src/kernels/quant_support.cpp`, `src/kernels/quant.mm` | Prefill register-path routed down 16-token tile shape (`TMxTNkTKsNSG` or `0`). |
 
 ---
 
