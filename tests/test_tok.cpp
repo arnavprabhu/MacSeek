@@ -994,7 +994,7 @@ static void test_chat_move_and_alloc() {
     CHECK(p_unk1 < p_unk2 && p_unk2 < p_mid && p_mid < p_dup);
   }
 
-  // 4. drop_thinking turns: erases prior reasoning_content/thinking and compacts unknown roles before last_user
+  // 4. drop_thinking turns: erases prior reasoning_content/thinking before last_user without dropping messages
   {
     const std::string js =
         R"({"thinking_mode":"thinking","drop_thinking":true,"messages":[)"
@@ -1013,6 +1013,88 @@ static void test_chat_move_and_alloc() {
     CHECK(o2.find("r1") == std::string::npos);
     CHECK(o2.find("t2") == std::string::npos);
     CHECK(o2.find("r3") != std::string::npos);
+  }
+
+  // 4b. Unknown, missing, or non-string roles before last_user are rejected in all modes and clear images_out
+  {
+    struct RoleCase {
+      const char* msg_json;
+      const char* want_err;
+    };
+    const RoleCase cases[] = {
+        {R"({"role":"function","content":"legacy"})", "Unknown role: function"},
+        {R"({"role":"wizard","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]})",
+         "Unknown role: wizard"},
+        {R"({"content":"missing role"})", "Unknown role: "},
+        {R"({"role":123,"content":"non-string role"})", "Unknown role: "},
+    };
+    for (const char* mode : {"thinking", "chat"}) {
+      for (const RoleCase& c : cases) {
+        const std::string js = std::string(R"({"thinking_mode":")") + mode + R"(","messages":[)" +
+                               c.msg_json + R"(,{"role":"user","content":"after"}]})";
+        json::Value r1, r2;
+        CHECK(json::parse(js, r1));
+        CHECK(json::parse(js, r2));
+        std::string o1, o2, e1, e2;
+        std::vector<json::Value> i1{json::Value("stale")}, i2{json::Value("stale")};
+        CHECK(!chat::format_request(r1, o1, &e1, nullptr, &i1));
+        CHECK(!chat::format_request(std::move(r2), o2, &e2, nullptr, &i2));
+        CHECK_EQ(e1, std::string(c.want_err));
+        CHECK_EQ(e2, std::string(c.want_err));
+        CHECK(i1.empty());
+        CHECK(i2.empty());
+      }
+    }
+  }
+
+  // 4c. Empty user content arrays render as empty text (not "[]"), preserve last_user detection, and merge cleanly
+  {
+    // Single empty-array user turn after an assistant turn with reasoning
+    const std::string js1 =
+        R"({"thinking_mode":"thinking","drop_thinking":true,"messages":[)"
+        R"({"role":"user","content":"u1"},)"
+        R"({"role":"assistant","content":"a1","reasoning_content":"drop_me"},)"
+        R"({"role":"user","content":[]}]})";
+    json::Value r1, r2;
+    CHECK(json::parse(js1, r1));
+    CHECK(json::parse(js1, r2));
+    std::string o1, o2, e1, e2;
+    CHECK(chat::format_request(r1, o1, &e1));
+    CHECK(chat::format_request(std::move(r2), o2, &e2));
+    CHECK(o1 == o2);
+    CHECK(o1.find("[]") == std::string::npos);
+    CHECK(o1.find("drop_me") == std::string::npos);
+    CHECK(o1.find("<｜User｜><｜Assistant｜><think>") != std::string::npos);
+
+    // Consecutive user messages with empty content arrays merge without injecting "[]"
+    const char* merge_cases[] = {
+        R"({"thinking_mode":"chat","messages":[{"role":"user","content":[]},{"role":"user","content":"hello"}]})",
+        R"({"thinking_mode":"chat","messages":[{"role":"user","content":"hello"},{"role":"user","content":[]}]})",
+    };
+    for (const char* mjs : merge_cases) {
+      json::Value m1, m2;
+      CHECK(json::parse(mjs, m1));
+      CHECK(json::parse(mjs, m2));
+      std::string mo1, mo2, me1, me2;
+      CHECK(chat::format_request(m1, mo1, &me1));
+      CHECK(chat::format_request(std::move(m2), mo2, &me2));
+      CHECK(mo1 == mo2);
+      CHECK(mo1.find("[]") == std::string::npos);
+      CHECK(mo1.find("<｜User｜>hello<｜Assistant｜></think>") != std::string::npos);
+    }
+
+    // Two consecutive empty-array user turns
+    json::Value ee1, ee2;
+    const std::string ee_js =
+        R"({"thinking_mode":"chat","messages":[{"role":"user","content":[]},{"role":"user","content":[]}]})";
+    CHECK(json::parse(ee_js, ee1));
+    CHECK(json::parse(ee_js, ee2));
+    std::string eo1, eo2, er1, er2;
+    CHECK(chat::format_request(ee1, eo1, &er1));
+    CHECK(chat::format_request(std::move(ee2), eo2, &er2));
+    CHECK(eo1 == eo2);
+    CHECK(eo1.find("[]") == std::string::npos);
+    CHECK(eo1.find("<｜User｜><｜Assistant｜></think>") != std::string::npos);
   }
 
   // 5. <｜deepseek_image｜> injection vectors (including object-key injection and double-encoded \uff5c) on both overloads

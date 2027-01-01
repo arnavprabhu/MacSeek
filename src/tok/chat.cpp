@@ -192,6 +192,8 @@ std::vector<Value> merge_tool_messages(Value&& messages) {
       throw Err("content_blocks must be an array");
     Value msg = std::move(m0);
     const std::string role = role_of(msg);
+    if (role != "system" && role != "user" && role != "assistant" && role != "tool" && role != "latest_reminder")
+      throw Err("Unknown role: " + role);
     if (role == "tool") {
       Value* cb_ptr = msg.find("content_blocks");
       Value* content_ptr = msg.find("content");
@@ -231,7 +233,7 @@ std::vector<Value> merge_tool_messages(Value&& messages) {
         Value* content_ptr = msg.find("content");
         if (content_ptr && content_ptr->is_array()) {
           blocks = std::move(*content_ptr);
-          if (!blocks.arr().empty()) msg.erase("content");
+          msg.erase("content");
         } else {
           blocks = Value::array();
           blocks.push_back(text_block(content_ptr ? str_of(*content_ptr) : ""));
@@ -535,21 +537,12 @@ std::string render_message(size_t index, const std::vector<Value>& msgs, int las
 
 void drop_thinking_messages(std::vector<Value>& msgs) {
   const int last_user = find_last_user_index(msgs);
-  size_t w = 0;
-  for (size_t i = 0; i < msgs.size(); i++) {
-    const std::string& role = role_of(msgs[i]);
-    if (role == "user" || role == "system" || role == "tool" || role == "latest_reminder" ||
-        role == "direct_search_results" || (int)i >= last_user) {
-      if (w != i) msgs[w] = std::move(msgs[i]);
-      w++;
-    } else if (role == "assistant") {
+  for (size_t i = 0; i < msgs.size() && (int)i < last_user; i++) {
+    if (role_of(msgs[i]) == "assistant") {
       msgs[i].erase("reasoning_content");
       msgs[i].erase("thinking");
-      if (w != i) msgs[w] = std::move(msgs[i]);
-      w++;
     }
   }
-  msgs.resize(w);
 }
 
 Options resolve_request_options(const Value& body) {
@@ -638,6 +631,7 @@ bool format(Value&& messages, Value&& tools, Value&& response_format, const Opti
       out += render_message(i, msgs, last_user, thinking, drop, budget, opt.add_generation_prompt);
     return true;
   } catch (const std::exception& e) {
+    if (images_out) images_out->clear();
     if (err) *err = e.what();
     return false;
   }

@@ -2147,6 +2147,19 @@ void test_chat_streaming_and_protocol(const tok::Tokenizer& tk) {
     CHECK_EQ(http_req(eport, "POST", "/v1/chat/completions", "{bad").status, 400);
     CHECK_EQ(http_req(eport, "POST", "/v1/chat/completions",
                       R"({"messages":[{"role":"wizard","content":"x"}]})").status, 400);
+    for (const char* path : {"/v1/chat/completions", "/v1/tokenize"}) {
+      Resp r_text = http_req(
+          eport, "POST", path,
+          R"({"messages":[{"role":"function","content":"x"},{"role":"user","content":"hi"}]})");
+      CHECK_EQ(r_text.status, 400);
+      CHECK(r_text.body.find("Unknown role") != std::string::npos);
+
+      Resp r_img = http_req(
+          eport, "POST", path,
+          R"({"messages":[{"role":"wizard","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]},{"role":"user","content":"hi"}]})");
+      CHECK_EQ(r_img.status, 400);
+      CHECK(r_img.body.find("Unknown role") != std::string::npos);
+    }
 
     esrv.stop();
   }
