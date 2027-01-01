@@ -1061,12 +1061,12 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
           <button type="button" id="sidebar-import-json">IMPORT JSON</button>
         </div>
         <input id="import-json-input" type="file" accept=".json,application/json" hidden>
-        <div class="storage-notice" id="storage-import-notice" role="alert" hidden>
-          <span id="storage-import-notice-text"></span>
+        <div class="storage-notice" id="storage-import-notice" hidden>
+          <span id="storage-import-notice-text" role="alert"></span>
           <button type="button" id="storage-import-notice-close" aria-label="Dismiss import notice">×</button>
         </div>
-        <div class="storage-confirm" id="storage-import-confirm" role="alert" hidden>
-          <span id="storage-import-confirm-text">REPLACE ACTIVE TRANSCRIPT?</span>
+        <div class="storage-confirm" id="storage-import-confirm" role="region" aria-labelledby="storage-import-confirm-text" hidden>
+          <span id="storage-import-confirm-text" role="status" aria-live="polite">REPLACE ACTIVE TRANSCRIPT?</span>
           <div class="storage-confirm-acts">
             <button type="button" class="primary" id="storage-import-confirm-ok">REPLACE</button>
             <button type="button" id="storage-import-confirm-cancel">CANCEL</button>
@@ -1793,6 +1793,7 @@ function showImportConfirm(importedTree, nodeCount) {
   const txt = $("#storage-import-confirm-text");
   if (txt) txt.textContent = `REPLACE ACTIVE CHAT WITH ${nodeCount} MSG${nodeCount === 1 ? "" : "S"}?`;
   if (el) el.hidden = false;
+  restoreFocus(["#storage-import-confirm-cancel", "#storage-import-confirm-ok"]);
 }
 function clearImportConfirm() {
   pendingImportTree = null;
@@ -1907,14 +1908,21 @@ if (sidebarImportBtn && importJsonInput) {
   });
 }
 const importNoticeCloseBtn = $("#storage-import-notice-close");
-if (importNoticeCloseBtn) importNoticeCloseBtn.addEventListener("click", clearImportNotice);
+if (importNoticeCloseBtn) importNoticeCloseBtn.addEventListener("click", () => {
+  clearImportNotice();
+  restoreFocus(["#sidebar-import-json", "#togglesettings", "#input"]);
+});
 const importConfirmOkBtn = $("#storage-import-confirm-ok");
 if (importConfirmOkBtn) importConfirmOkBtn.addEventListener("click", () => {
   if (busy || !pendingImportTree) return;
   applyImportedTree(pendingImportTree);
+  restoreFocus(["#sidebar-import-json", "#togglesettings", "#input"]);
 });
 const importConfirmCancelBtn = $("#storage-import-confirm-cancel");
-if (importConfirmCancelBtn) importConfirmCancelBtn.addEventListener("click", clearImportConfirm);
+if (importConfirmCancelBtn) importConfirmCancelBtn.addEventListener("click", () => {
+  clearImportConfirm();
+  restoreFocus(["#sidebar-import-json", "#togglesettings", "#input"]);
+});
 const warnDismissBtn = $("#warn-dismiss");
 if (warnDismissBtn) warnDismissBtn.addEventListener("click", () => {
   storageState.warningDismissed = true;
@@ -1925,7 +1933,20 @@ const warnTrimBtn = $("#warn-trim");
 if (warnTrimBtn) warnTrimBtn.addEventListener("click", () => {
   if (busy || !getActivePath().length) return;
   trimOldestTurn(false);
-  save(); render(); renderTray(); updateCurl(); scheduleBudget(true);
+  const savePromise = save();
+  render(); renderTray(); updateCurl(); scheduleBudget(true);
+  if (!isFocusableControl(warnTrimBtn)) {
+    restoreFocus(["#warn-export", "#warn-dismiss", "#export-json", "#input"]);
+  }
+  if (savePromise && typeof savePromise.then === "function") {
+    savePromise.then(() => {
+      const active = document.activeElement;
+      const warnEl = $("#storage-warn");
+      if (warnEl && warnEl.hidden && (!active || active === document.body || warnEl.contains(active))) {
+        restoreFocus(["#warn-export", "#warn-dismiss", "#export-json", "#input"]);
+      }
+    });
+  }
 });
 
 // ---------- vision & attachments ----------
@@ -5109,6 +5130,20 @@ document.addEventListener("keydown", (e) => {
     if (zModal && (zModal.open || zModal.classList.contains("show"))) {
       if (zModal.open) closeZoom();
       else zModal.classList.remove("show");
+      return;
+    }
+    const importConfirm = $("#storage-import-confirm");
+    if (importConfirm && !importConfirm.hidden) {
+      e.preventDefault();
+      clearImportConfirm();
+      restoreFocus(["#sidebar-import-json", "#togglesettings", "#input"]);
+      return;
+    }
+    const importNotice = $("#storage-import-notice");
+    if (importNotice && !importNotice.hidden && document.activeElement && importNotice.contains(document.activeElement)) {
+      e.preventDefault();
+      clearImportNotice();
+      restoreFocus(["#sidebar-import-json", "#togglesettings", "#input"]);
       return;
     }
     if (mobileMQ.matches && settingsOpen) {
