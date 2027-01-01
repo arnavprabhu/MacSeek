@@ -107,7 +107,7 @@ header .acts button:disabled { color: var(--mute); border-color: var(--mute); cu
 main { display: grid; grid-template-columns: minmax(0, 1fr) 340px; min-height: 0; }
 main.nosettings { grid-template-columns: minmax(0, 1fr) 0; }
 main.nosettings aside { display: none; }
-.chat { display: grid; grid-template-rows: auto 1fr auto; min-height: 0; min-width: 0; border-right: var(--rule); position: relative; }
+.chat { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr auto; min-height: 0; min-width: 0; border-right: var(--rule); position: relative; }
 main.nosettings .chat { border-right: none; }
 .drop-overlay {
   display: none; position: absolute; inset: 0; z-index: 40;
@@ -118,15 +118,15 @@ main.nosettings .chat { border-right: none; }
 .chat.dragover .drop-overlay { display: flex; }
 
 /* ---------- storage bar ---------- */
-.sbar-wrap { min-height: 0; }
+.sbar-wrap { min-height: 0; min-width: 0; }
 .sbar {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px;
   border-bottom: var(--hair); padding: 6px 16px; background: var(--paper); color: var(--ink);
   font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .08em; font-variant-numeric: tabular-nums;
 }
 .sbar.warn { border-bottom: var(--rule); }
-.sbar .sbar-msg { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sbar.warn .sbar-msg { font-weight: 700; white-space: normal; }
+.sbar .sbar-msg { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sbar.warn .sbar-msg { font-weight: 700; white-space: normal; overflow-wrap: anywhere; }
 .sbar .sbar-acts { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; flex-shrink: 0; max-width: 100%; }
 .sbar button {
   border: var(--hair); background: var(--paper); color: var(--ink); padding: 2px 10px;
