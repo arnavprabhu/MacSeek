@@ -288,6 +288,54 @@ struct PieceCache {
   }
 };
 
+// ------------------------------------------------------------------------------------------------------------
+// Token table: open addressing token text -> token id (indices into VocabData::tokens)
+// ------------------------------------------------------------------------------------------------------------
+struct TokenTable {
+  std::vector<int32_t> slots;
+  size_t mask = 0;
+  StrHash hasher;
+  static constexpr int32_t kEmpty = -1;
+
+  void clear() {
+    slots.clear();
+    mask = 0;
+  }
+
+  void build(const std::vector<std::string>& tokens) {
+    const size_t n = tokens.size();
+    if (n == 0) {
+      clear();
+      return;
+    }
+    size_t cap = 1;
+    while (cap < n * 2) cap <<= 1;
+    slots.assign(cap, kEmpty);
+    mask = cap - 1;
+    hasher = StrHash(next_hash_seed());
+    for (size_t i = 0; i < n; i++) {
+      const std::string_view key = tokens[i];
+      for (size_t h = hasher(key) & mask;; h = (h + 1) & mask) {
+        const int32_t cur = slots[h];
+        if (cur == kEmpty) {
+          slots[h] = (int32_t)i;
+          break;
+        }
+        if (tokens[(size_t)cur] == key) break;  // first wins
+      }
+    }
+  }
+
+  inline int32_t find(const std::vector<std::string>& tokens, std::string_view key) const {
+    if (slots.empty()) return -1;
+    for (size_t h = hasher(key) & mask;; h = (h + 1) & mask) {
+      const int32_t cur = slots[h];
+      if (cur == kEmpty) return -1;
+      if (tokens[(size_t)cur] == key) return cur;
+    }
+  }
+};
+
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------------------
@@ -295,7 +343,7 @@ struct PieceCache {
 struct Tokenizer::Impl {
   VocabData v;
   std::vector<std::string> pieces;  // decoded bytes per token
-  std::unordered_map<std::string_view, int32_t, StrHash> text_to_id;  // views into v.tokens
+  TokenTable text_to_id;            // indices into v.tokens
   int32_t byte_tok[256];
   MergeTable merges;
   // special-token partition (llama.cpp order: text length descending, std::sort on ids ascending)
@@ -768,6 +816,7 @@ bool Tokenizer::init(VocabData data, std::string* err) {
     return false;
   };
   Impl& d = *d_;
+  d.text_to_id.clear();
   d.v = std::move(data);
   if (d.v.model != "gpt2") return fail("unsupported tokenizer model '" + d.v.model + "' (need gpt2)");
   if (d.v.pre != "joyai-llm" && d.v.pre != "deepseek-v3" && d.v.pre != "hunyuan-dense")
@@ -784,9 +833,7 @@ bool Tokenizer::init(VocabData data, std::string* err) {
     return false;
   }
   if (d.v.types.size() != n) d.v.types.assign(n, kTokNormal);
-  d.text_to_id.clear();
-  d.text_to_id.reserve(n * 2);
-  for (size_t i = 0; i < n; i++) d.text_to_id.emplace(d.v.tokens[i], (int32_t)i);  // first wins
+  d.text_to_id.build(d.v.tokens);
 
   // decoded pieces
   const ByteMap& bm = byte_map();
@@ -813,24 +860,30 @@ bool Tokenizer::init(VocabData data, std::string* err) {
   for (int b = 0; b < 256; b++) {
     std::string s;
     utf8_put(s, bm.byte_to_cp[b]);
-    auto it = d.text_to_id.find(s);
-    if (it == d.text_to_id.end()) return fail("vocab lacks byte token for byte " + std::to_string(b));
-    d.byte_tok[b] = it->second;
+    int32_t id = d.text_to_id.find(d.v.tokens, s);
+    if (id < 0) return fail("vocab lacks byte token for byte " + std::to_string(b));
+    d.byte_tok[b] = id;
   }
 
   // merges -> id table
   d.merges.init(d.v.merges.size());
   size_t bad = 0;
+  std::string ab;
+  ab.reserve(64);
   for (size_t r = 0; r < d.v.merges.size(); r++) {
     const std::string& m = d.v.merges[r];
     size_t sp = m.find(' ', 1);
     if (sp == std::string::npos) { bad++; continue; }
     std::string_view a(m.data(), sp), bstr(m.data() + sp + 1, m.size() - sp - 1);
-    auto ia = d.text_to_id.find(a), ib = d.text_to_id.find(bstr);
-    std::string ab = std::string(a) + std::string(bstr);
-    auto iab = d.text_to_id.find(ab);
-    if (ia == d.text_to_id.end() || ib == d.text_to_id.end() || iab == d.text_to_id.end()) { bad++; continue; }
-    d.merges.insert(ia->second, ib->second, (int32_t)r, iab->second);
+    int32_t ia = d.text_to_id.find(d.v.tokens, a);
+    if (ia < 0) { bad++; continue; }
+    int32_t ib = d.text_to_id.find(d.v.tokens, bstr);
+    if (ib < 0) { bad++; continue; }
+    ab.assign(a);
+    ab.append(bstr);
+    int32_t iab = d.text_to_id.find(d.v.tokens, ab);
+    if (iab < 0) { bad++; continue; }
+    d.merges.insert(ia, ib, (int32_t)r, iab);
   }
   if (bad) return fail(std::to_string(bad) + " merges reference tokens missing from the vocab (id-BPE not exact)");
 
@@ -938,8 +991,7 @@ std::string Tokenizer::decode(const int32_t* ids, size_t n, bool special) const 
 }
 
 int32_t Tokenizer::find_token(std::string_view text) const {
-  auto it = d_->text_to_id.find(text);
-  return it == d_->text_to_id.end() ? -1 : it->second;
+  return d_->text_to_id.find(d_->v.tokens, text);
 }
 TokenType Tokenizer::type(int32_t id) const {
   if (id < 0 || (size_t)id >= d_->v.types.size()) return kTokUndefined;
