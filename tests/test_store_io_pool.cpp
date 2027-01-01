@@ -398,11 +398,13 @@ bool test_promote_and_queued_prefetch(const TempFile& tf) {
   pool.submit(batch);
   ok &= pool.queued_prefetch_requests() == 2;
 
-  // Promote pf2 from q_[1] to q_[0]; calling promote again should be a no-op.
-  pool.promote(pf2.get());
+  // Promote pf2 from q_[1] to q_[0]; calling promote_and_submit again should be a no-op.
+  std::vector<IoRequestPtr> to_promote = {pf2}, to_submit;
+  pool.promote_and_submit(to_promote, to_submit);
   ok &= pool.queued_prefetch_requests() == 1;
   ok &= pf2->priority == 0;
-  pool.promote(pf2.get());
+  to_promote = {pf2};
+  pool.promote_and_submit(to_promote, to_submit);
   ok &= pool.queued_prefetch_requests() == 1;
 
   gate.release();
@@ -649,7 +651,7 @@ bool test_single_decode_batch_gu_parity(const TempFile& tf) {
   return ok;
 }
 
-// Two ungrouped promote() calls (default batch_id=0) on requests from one q_[1] batch receive distinct batch_ids.
+// Two ungrouped promote_and_submit() calls (default batch_id=0) on requests from one q_[1] batch receive distinct batch_ids.
 bool test_promoted_prefetch_distinct_batch_ids(const TempFile& tf) {
   bool ok = true;
   ScopedEnv env("MACSEEK_IOPOOL_BATCH_SCOPE", "1");
@@ -675,8 +677,10 @@ bool test_promoted_prefetch_distinct_batch_ids(const TempFile& tf) {
   const uint64_t pf_bid1 = r1->batch_id;
   ok &= pf_bid0 != 0 && pf_bid0 == pf_bid1;
 
-  pool.promote(r0.get());
-  pool.promote(r1.get());
+  std::vector<IoRequestPtr> to_promote = {r0}, to_submit;
+  pool.promote_and_submit(to_promote, to_submit);
+  to_promote = {r1};
+  pool.promote_and_submit(to_promote, to_submit);
   ok &= r0->batch_id != pf_bid0 && r1->batch_id != pf_bid1;
   ok &= r0->batch_id != r1->batch_id;
 
@@ -773,7 +777,7 @@ bool test_mixed_promote_and_submit_shared_batch(const TempFile& tf) {
     ok &= last_g1_tag0 == 19 && first_g1_tag1 == 20;
   }
 
-  // 2. Explicit shared batch_id via next_batch_id() + promote(r, bid) + submit(rs, bid)
+  // 2. Explicit shared batch_id via next_batch_id() + promote_and_submit({pf}, {}, bid) + submit(rs, bid)
   {
     IoPool pool(1);
     Gate gate;
@@ -790,7 +794,8 @@ bool test_mixed_promote_and_submit_shared_batch(const TempFile& tf) {
     pool.submit(pf);
 
     const uint64_t bid = pool.next_batch_id();
-    pool.promote(pf.get(), bid);
+    std::vector<IoRequestPtr> to_promote = {pf}, to_submit;
+    pool.promote_and_submit(to_promote, to_submit, bid);
     auto miss = make_tagged_request(tf.fd, 0, 1, 2, 2, 0, bufs[1], log_mu, log, gu_done, latch);
     std::vector<IoRequestPtr> misses = {miss};
     pool.submit(misses, bid);
@@ -1120,11 +1125,16 @@ bool test_inflight_prefetch_tracking(const TempFile& tf) {
     ok &= pool.queued_prefetch_requests() == 0;
     ok &= pool.inflight_prefetch_requests() == 2;
 
+    auto promote_one = [&](const IoRequestPtr& r) {
+      std::vector<IoRequestPtr> to_promote = {r}, to_submit;
+      pool.promote_and_submit(to_promote, to_submit);
+    };
+
     // Promote active pf0 (no longer in q_[1]) -> decrements inflight_pf_ once; repeat promote is a no-op.
-    pool.promote(pf0.get());
+    promote_one(pf0);
     ok &= pf0->priority == 0;
     ok &= pool.inflight_prefetch_requests() == 1;
-    pool.promote(pf0.get());
+    promote_one(pf0);
     ok &= pool.inflight_prefetch_requests() == 1;
 
     // Cancel active pf1 while its chunks are still running -> stays 1 until workers finish, then 0 (no underflow).
@@ -1135,14 +1145,14 @@ bool test_inflight_prefetch_tracking(const TempFile& tf) {
     ok &= pool.inflight_prefetch_requests() == 1;
 
     // Promoting a cancelled prefetch must be a no-op.
-    pool.promote(pf1.get());
+    promote_one(pf1);
     ok &= pool.inflight_prefetch_requests() == 1;
 
     release_gate.release();
     ok &= done_latch.wait_for_ms(5000);
     ok &= pool.inflight_prefetch_requests() == 0;
     // Post-completion promote/cancel must never underflow.
-    pool.promote(pf0.get());
+    promote_one(pf0);
     pool.cancel(pf1.get());
     ok &= pool.inflight_prefetch_requests() == 0;
   }
