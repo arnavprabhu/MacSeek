@@ -247,6 +247,7 @@ const MemStatus& Model::mem_base() const { return p_->mem_base; }
 bool Model::mem_pressure() const { return false; }
 bool Model::save_state(const std::string&) const { return false; }
 bool Model::load_state(const std::string&) { return false; }
+uint64_t Model::weights_fingerprint() const { return 0x123456789abcdef0ull; }
 
 }  // namespace ds41
 }  // namespace ms
