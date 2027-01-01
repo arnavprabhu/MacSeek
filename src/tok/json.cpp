@@ -1,5 +1,8 @@
 #include "tok/json.hpp"
 
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -176,28 +179,123 @@ std::string py_float_repr(double v) {
   return out;
 }
 
-void dump_string(std::string& out, std::string_view s) {
-  out += '"';
-  for (unsigned char c : s) {
-    switch (c) {
-      case '"': out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      case '\b': out += "\\b"; break;
-      case '\f': out += "\\f"; break;
-      default:
-        if (c < 0x20) {
-          char b[8];
-          snprintf(b, sizeof b, "\\u%04x", c);
-          out += b;
-        } else {
-          out += (char)c;
-        }
+namespace {
+
+constexpr std::array<uint8_t, 256> make_special_char_table() {
+  std::array<uint8_t, 256> t{};
+  for (int i = 0; i < 0x20; ++i) t[static_cast<size_t>(i)] = 1;
+  t[static_cast<unsigned char>('"')] = 1;
+  t[static_cast<unsigned char>('\\')] = 1;
+  return t;
+}
+
+alignas(64) constexpr auto kJsonSpecialChar = make_special_char_table();
+
+inline const char* scan_plain_run(const char* p, const char* e) noexcept {
+  if constexpr (std::endian::native == std::endian::little) {
+    constexpr uint64_t kLo = 0x0101010101010101ULL;
+    constexpr uint64_t kHi = 0x8080808080808080ULL;
+    constexpr uint64_t kCtrl = 0x2020202020202020ULL;
+    constexpr uint64_t kQuote = 0x2222222222222222ULL;
+    constexpr uint64_t kSlash = 0x5C5C5C5C5C5C5C5CULL;
+    while (static_cast<size_t>(e - p) >= 8) {
+      uint64_t w;
+      std::memcpy(&w, p, 8);
+      const uint64_t xq = w ^ kQuote;
+      const uint64_t xs = w ^ kSlash;
+      const uint64_t mask = (((w - kCtrl) & ~w) | ((xq - kLo) & ~xq) | ((xs - kLo) & ~xs)) & kHi;
+      if (mask != 0) {
+        return p + (static_cast<size_t>(std::countr_zero(mask)) >> 3);
+      }
+      p += 8;
     }
   }
-  out += '"';
+  while (p < e && !kJsonSpecialChar[static_cast<unsigned char>(*p)]) {
+    ++p;
+  }
+  return p;
+}
+
+inline size_t sat_add(size_t a, size_t b) noexcept {
+  return (std::numeric_limits<size_t>::max() - a < b) ? std::numeric_limits<size_t>::max() : (a + b);
+}
+
+size_t estimate_dump_size(const Value& v, int depth = 0) noexcept {
+  if (depth > 256) return 0;
+  switch (v.type()) {
+    case Type::Null: return 4;
+    case Type::Bool: return v.as_bool() ? 4 : 5;
+    case Type::Number: return 8;
+    case Type::String: return sat_add(v.str().size(), 2);
+    case Type::Array: {
+      const auto& a = v.arr();
+      if (a.empty()) return 2;
+      size_t total = 2;
+      if (a.size() > 1) {
+        const size_t seps = a.size() - 1;
+        total = sat_add(total, (seps > std::numeric_limits<size_t>::max() / 2)
+                                   ? std::numeric_limits<size_t>::max()
+                                   : seps * 2);
+      }
+      for (const auto& elem : a) {
+        total = sat_add(total, estimate_dump_size(elem, depth + 1));
+      }
+      return total;
+    }
+    case Type::Object: {
+      const auto& o = v.obj();
+      if (o.empty()) return 2;
+      size_t total = 2;
+      if (o.size() > 1) {
+        const size_t seps = o.size() - 1;
+        total = sat_add(total, (seps > std::numeric_limits<size_t>::max() / 2)
+                                   ? std::numeric_limits<size_t>::max()
+                                   : seps * 2);
+      }
+      for (const auto& kv : o) {
+        total = sat_add(total, sat_add(kv.first.size(), 4));
+        total = sat_add(total, estimate_dump_size(kv.second, depth + 1));
+      }
+      return total;
+    }
+  }
+  return 0;
+}
+
+}  // namespace
+
+void dump_string(std::string& out, std::string_view s) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  if (out.empty() && s.size() <= out.max_size() - 2) {
+    out.reserve(s.size() + 2);
+  }
+  out.push_back('"');
+  const char* p = s.data();
+  const char* const e = p + s.size();
+  while (p < e) {
+    const char* q = scan_plain_run(p, e);
+    if (q > p) {
+      out.append(p, static_cast<size_t>(q - p));
+      p = q;
+    }
+    if (p >= e) break;
+    const unsigned char c = static_cast<unsigned char>(*p++);
+    switch (c) {
+      case '"': out.append("\\\"", 2); break;
+      case '\\': out.append("\\\\", 2); break;
+      case '\n': out.append("\\n", 2); break;
+      case '\r': out.append("\\r", 2); break;
+      case '\t': out.append("\\t", 2); break;
+      case '\b': out.append("\\b", 2); break;
+      case '\f': out.append("\\f", 2); break;
+      default: {
+        char b[6] = {'\\', 'u', '0', '0', kHex[(c >> 4) & 0xF], kHex[c & 0xF]};
+        out.append(b, 6);
+        break;
+      }
+    }
+  }
+  out.push_back('"');
 }
 
 void Value::dump_to(std::string& out) const {
@@ -241,6 +339,10 @@ void Value::dump_to(std::string& out) const {
 
 std::string Value::dump() const {
   std::string s;
+  const size_t est = estimate_dump_size(*this);
+  if (est > 0 && est <= s.max_size()) {
+    s.reserve(est);
+  }
   dump_to(s);
   return s;
 }
@@ -315,14 +417,27 @@ struct Parser {
   }
   bool string(std::string& s) {
     p++;  // opening quote
-    while (true) {
-      const char* q = p;
-      while (q < e && *q != '"' && *q != '\\' && static_cast<unsigned char>(*q) >= 0x20) q++;
-      s.append(p, q);
+    const char* q = scan_plain_run(p, e);
+    if (q < e && *q == '"') {
+      s.append(p, static_cast<size_t>(q - p));
+      p = q + 1;
+      return true;
+    }
+    if (q >= e) {
       p = q;
-      if (p >= e) return fail("unterminated string");
-      if (static_cast<unsigned char>(*p) < 0x20) return fail("unescaped control character");
-      if (*p == '"') { p++; return true; }
+      return fail("unterminated string");
+    }
+    if (static_cast<unsigned char>(*q) < 0x20) {
+      p = q;
+      return fail("unescaped control character");
+    }
+    const size_t first_span = static_cast<size_t>(q - p);
+    const size_t remaining = static_cast<size_t>(e - q);
+    const size_t extra = std::min<size_t>(remaining, std::min<size_t>(std::max<size_t>(first_span, 64), 4096));
+    s.reserve(first_span + extra);
+    s.append(p, first_span);
+    p = q;
+    while (true) {
       p++;  // backslash
       if (p >= e) return fail("bad escape");
       char c = *p++;
@@ -353,6 +468,14 @@ struct Parser {
         }
         default: return fail("bad escape");
       }
+      q = scan_plain_run(p, e);
+      if (q > p) {
+        s.append(p, static_cast<size_t>(q - p));
+        p = q;
+      }
+      if (p >= e) return fail("unterminated string");
+      if (static_cast<unsigned char>(*p) < 0x20) return fail("unescaped control character");
+      if (*p == '"') { p++; return true; }
     }
   }
   bool number(Value& out) {
