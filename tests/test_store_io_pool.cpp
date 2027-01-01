@@ -1,7 +1,8 @@
 // Pure-CPU unit tests for ms::IoPool: single/batch submit (empty & non-empty), cancellation, promotion,
-// queued_prefetch_requests, global & batch-scoped tag==0 priority scheduling, mixed promote+submit shared
-// batch_id two-phase wait_gu() ordering, on_chunk / scratch path, error accounting, multi-threaded integrity,
-// and parallel multi-chunk single-request worker wake-up.
+// queued_prefetch_requests, global & batch-scoped tag==0 priority scheduling, interleaved mixed-batch
+// scan cutoff, mixed promote+submit shared batch_id two-phase wait_gu() ordering, on_chunk / scratch path,
+// error accounting, multi-threaded integrity, and parallel multi-chunk single-request worker wake-up.
+#include "store/experts.hpp"
 #include "store/io_pool.hpp"
 #include "store/prefetch_policy.hpp"
 
@@ -13,6 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -608,7 +611,67 @@ bool test_batch_scoped_two_groups(const TempFile& tf) {
   ok &= last_g0_tag1 < first_g1_tag0;
   ok &= last_g1_tag0 < first_g1_tag1;
 
-  printf("batch_scoped_two_groups: %s\n", ok ? "ok" : "FAIL");
+  printf("batch_scoped_two_groups(1): %s\n", ok ? "ok" : "FAIL");
+  return ok;
+}
+
+// Interleaved queues A0(batch A), B0(batch B), A1(batch A): under MACSEEK_IOPOOL_BATCH_SCOPE=1, scanning for a
+// tag==0 chunk must stop at the first foreign batch_id (B0) rather than skipping past it to A1 in batch A;
+// under the default 0, legacy global lookahead pulls both B0 and A1 tag==0 chunks ahead of A0 tag==1 chunks.
+bool test_interleaved_mixed_batch_scan(const TempFile& tf, bool scoped) {
+  bool ok = true;
+  ScopedEnv env("MACSEEK_IOPOOL_BATCH_SCOPE", scoped ? "1" : nullptr);
+  IoPool pool(1);
+
+  Gate gate;
+  pool.submit(gate.make_blocker(tf.fd));
+  gate.wait_arrived();
+
+  std::mutex log_mu;
+  std::vector<DispatchEvent> log;
+  std::atomic<int> gu_done{0};
+  Latch latch(3);
+  std::vector<char> bufs[3];
+
+  auto a0 = make_tagged_request(tf.fd, 0, 0, 1, 1, 0, bufs[0], log_mu, log, gu_done, latch);
+  auto b0 = make_tagged_request(tf.fd, 1, 0, 1, 1, 0, bufs[1], log_mu, log, gu_done, latch);
+  auto a1 = make_tagged_request(tf.fd, 2, 0, 1, 1, 0, bufs[2], log_mu, log, gu_done, latch);
+
+  const uint64_t bid_a = pool.next_batch_id();
+  const uint64_t bid_b = pool.next_batch_id();
+  std::vector<IoRequestPtr> only_a0 = {a0};
+  std::vector<IoRequestPtr> only_b0 = {b0};
+  std::vector<IoRequestPtr> only_a1 = {a1};
+  pool.submit(only_a0, bid_a);
+  pool.submit(only_b0, bid_b);
+  pool.submit(only_a1, bid_a);
+  ok &= a0->batch_id == bid_a && a1->batch_id == bid_a;
+  ok &= b0->batch_id == bid_b && bid_a != bid_b;
+
+  gate.release();
+  latch.wait();
+
+  ok &= log.size() == 6;
+  ok &= gu_done.load() == 3;
+  ok &= memcmp(bufs[0].data(), tf.data.data(), 2 * 256) == 0;
+  ok &= memcmp(bufs[1].data(), tf.data.data() + (uint64_t)(1 * 32 + 0 * 4) * 256, 2 * 256) == 0;
+  ok &= memcmp(bufs[2].data(), tf.data.data() + (uint64_t)(2 * 32 + 0 * 4) * 256, 2 * 256) == 0;
+
+  std::vector<DispatchEvent> expected;
+  if (scoped) {
+    expected = {{0, 0, 0}, {0, 0, 1}, {1, 0, 0}, {1, 0, 1}, {2, 0, 0}, {2, 0, 1}};
+  } else {
+    expected = {{0, 0, 0}, {1, 0, 0}, {2, 0, 0}, {0, 0, 1}, {1, 0, 1}, {2, 0, 1}};
+  }
+  bool order_ok = log.size() == expected.size();
+  for (size_t i = 0; order_ok && i < expected.size(); i++) {
+    order_ok &= log[i].group == expected[i].group;
+    order_ok &= log[i].req == expected[i].req;
+    order_ok &= log[i].tag == expected[i].tag;
+  }
+  ok &= order_ok;
+
+  printf("interleaved_mixed_batch_scan(%s): %s\n", scoped ? "1" : "default", ok ? "ok" : "FAIL");
   return ok;
 }
 
@@ -826,7 +889,7 @@ bool test_mixed_promote_and_submit_shared_batch(const TempFile& tf) {
   return ok;
 }
 
-// MACSEEK_IOPOOL_BATCH_SCOPE=0 (and unset) preserves legacy global tag==0 lookahead.
+// MACSEEK_IOPOOL_BATCH_SCOPE=0 (and unset default) preserves legacy cross-batch global tag==0 lookahead.
 bool test_legacy_global_scan(const TempFile& tf, bool unset_env) {
   bool ok = true;
   ScopedEnv env("MACSEEK_IOPOOL_BATCH_SCOPE", unset_env ? nullptr : "0");
@@ -1233,6 +1296,92 @@ bool test_inflight_prefetch_tracking(const TempFile& tf) {
   return ok;
 }
 
+bool test_bounce_and_short_reads(const TempFile& tf) {
+  bool ok = true;
+  ScopedEnv bounce_env("MACSEEK_IO_BOUNCE", "1");
+  IoPool pool(2);
+
+  // 1. Valid reads through MACSEEK_IO_BOUNCE=1 (including growing the bounce buffer across chunk sizes)
+  {
+    Latch latch(1);
+    std::vector<char> buf1(1024, 0), buf2(24576, 0);
+    auto req = std::make_shared<IoRequest>();
+    req->priority = 0;
+    req->chunks.push_back({tf.fd, 512, (uint32_t)buf1.size(), buf1.data(), 0});
+    req->chunks.push_back({tf.fd, 4096, (uint32_t)buf2.size(), buf2.data(), 1});
+    req->on_done = [&](IoRequest&) { latch.count_down(); };
+    pool.submit(req);
+    latch.wait();
+
+    ok &= req->errors.load() == 0;
+    ok &= req->bytes.load() == buf1.size() + buf2.size();
+    ok &= memcmp(buf1.data(), tf.data.data() + 512, buf1.size()) == 0;
+    ok &= memcmp(buf2.data(), tf.data.data() + 4096, buf2.size()) == 0;
+  }
+
+  // 2. Short read (straddling EOF), zero-byte EOF read, and bad fd error accounting under bounce mode
+  {
+    Latch latch(1);
+    std::vector<char> short_buf(256, 0), eof_buf(128, 0), err_buf(64, 0);
+    const uint64_t near_eof = tf.data.size() - 64;
+    auto req = std::make_shared<IoRequest>();
+    req->priority = 0;
+    req->chunks.push_back({tf.fd, near_eof, 256, short_buf.data(), 0});
+    req->chunks.push_back({tf.fd, (uint64_t)tf.data.size(), 128, eof_buf.data(), 0});
+    req->chunks.push_back({-1, 0, 64, err_buf.data(), 1});
+    req->on_done = [&](IoRequest&) { latch.count_down(); };
+    pool.submit(req);
+    latch.wait();
+
+    ok &= req->errors.load() == 3;
+    ok &= req->bytes.load() == 64;
+    ok &= memcmp(short_buf.data(), tf.data.data() + near_eof, 64) == 0;
+  }
+
+  printf("bounce_and_short_reads: %s\n", ok ? "ok" : "FAIL");
+  return ok;
+}
+
+bool test_parse_routing_stats() {
+  bool ok = true;
+  const std::string path = "/tmp/macseek_test_rstats_" + std::to_string((long)getpid()) + ".txt";
+  auto write_file = [&](const std::string& content) {
+    std::ofstream out(path, std::ios::trunc);
+    out << content;
+    return out.good();
+  };
+
+  std::vector<double> out;
+  // Valid file with comments and blank lines
+  ok &= write_file("# routing stats\n\n10 20 30\n# second layer\n0 5.5 100\n");
+  ok &= parse_routing_stats(path, 2, 3, out);
+  ok &= out.size() == 6 && out[0] == 10.0 && out[2] == 30.0 && out[4] == 5.5 && out[5] == 100.0;
+
+  // Invalid dimensions: nl <= 0, ne <= 0, nl * ne > INT_MAX
+  ok &= !parse_routing_stats(path, 0, 3, out);
+  ok &= !parse_routing_stats(path, -1, 3, out);
+  ok &= !parse_routing_stats(path, 2, 0, out);
+  ok &= !parse_routing_stats(path, 2, -4, out);
+  ok &= !parse_routing_stats(path, 100000, 100000, out);
+
+  // Non-finite and negative values must be rejected
+  for (const char* bad : {"10 NaN 30\n0 1 2\n", "10 inf 30\n0 1 2\n", "10 -inf 30\n0 1 2\n", "10 -1 30\n0 1 2\n"}) {
+    ok &= write_file(bad);
+    ok &= !parse_routing_stats(path, 2, 3, out);
+  }
+
+  // Truncated line / missing rows / nonexistent path
+  ok &= write_file("10 20\n0 1 2\n");
+  ok &= !parse_routing_stats(path, 2, 3, out);
+  ok &= write_file("10 20 30\n");
+  ok &= !parse_routing_stats(path, 2, 3, out);
+  unlink(path.c_str());
+  ok &= !parse_routing_stats(path, 2, 3, out);
+
+  printf("parse_routing_stats: %s\n", ok ? "ok" : "FAIL");
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1244,6 +1393,8 @@ int main() {
   ok &= test_global_tag0_priority(tf);
   ok &= test_scratch_on_chunk_and_errors(tf);
   ok &= test_batch_scoped_two_groups(tf);
+  ok &= test_interleaved_mixed_batch_scan(tf, true);
+  ok &= test_interleaved_mixed_batch_scan(tf, false);
   ok &= test_single_decode_batch_gu_parity(tf);
   ok &= test_promoted_prefetch_distinct_batch_ids(tf);
   ok &= test_mixed_promote_and_submit_shared_batch(tf);
@@ -1252,6 +1403,8 @@ int main() {
   ok &= test_multithreaded_batch_scoped_integrity(tf);
   ok &= test_multi_chunk_single_request_wakeup(tf);
   ok &= test_inflight_prefetch_tracking(tf);
+  ok &= test_bounce_and_short_reads(tf);
+  ok &= test_parse_routing_stats();
   printf(ok ? "test_store_io_pool: ALL OK\n" : "test_store_io_pool: FAILED\n");
   return ok ? 0 : 1;
 }

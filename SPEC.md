@@ -31,7 +31,7 @@ This file is the contract between modules. If you change an interface, update th
 Files (read-only, never copy), discovered via `$MACSEEK_MODEL`, `$MACSEEK_MODEL_DIR`, the HF hub cache, or `~/.omlx/models` (`src/core/model_path.hpp`), covering 1214 builds (`unsloth/DeepSeek-V4.1-Flash-1214-GGUF`, `AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF`) and the pinned 1017 baseline (`unsloth/DeepSeek-V4.1-Flash-1017-GGUF` at revision `8a6ec9cf118e785a362ea94ee123c61c70553be6`):
 - `UD-IQ1_S/DeepSeek-V4.1-Flash-{1214,1017}-UD-IQ1_S-0000{1..5}-of-00005.gguf` (or AtomicChat 1214 7-split GGUFs; arch `deepseek41`), plus optional standalone external Engram GGUF (`--engram` / `MACSEEK_ENGRAM` / `MACSEEK_ENGRAM_GGUF` / `find_engram_path`)
 - `dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf` (arch `dflash`, native 3-layer block drafter) — superseded by the built-in zero-weight `SpecDrafter v6.2` (`src/model/spec_drafter.hpp`)
-- `mmproj-F16.gguf` (vision) — supported by the native Metal 4 SigLIP2 ViT and 3×3 pixel-unshuffle Aligner (`src/model/vision.hpp`, `src/model/vision.mm`, `src/kernels/vision.metal`)
+- `mmproj-F16.gguf` / `mmproj-Q8_0.gguf` (vision; supports `F32`, `F16`, and `Q8_0` projector tensors) — supported by the native Metal 4 SigLIP2 ViT and 3×3 pixel-unshuffle Aligner (`src/model/vision.hpp`, `src/model/vision.mm`, `src/model/vision_pipeline.{hpp,cpp}`, `src/kernels/vision.metal`)
 
 `docs/tensors.txt` columns: name, type, dims (ggml order: dims[0] is the contiguous/input dim), nbytes, file, absolute
 byte offset of the tensor data in that file.
@@ -111,9 +111,9 @@ engram_kv -> key [4][5120] + value [5120]; gate_j = sigmoid(signed_sqrt(clamp|do
 ## 4. Code layout and interfaces
 
 Language: C++20 + Objective-C++ (Metal host code in `.mm`), Metal Shading Language 4 kernels.
-Build targets are split by `MACSEEK_BUILD_METAL` (defaults to `ON` on Apple, `OFF` on non-Apple):
-- `macseek_core` (portable C++20 static library, zero Metal/ObjC++ dependencies) + `cpu`-labeled ctests build everywhere,
-  including Linux CI (`.github/workflows/cpu-tests.yml` via `cmake -S . -B build-cpu -DMACSEEK_BUILD_METAL=OFF -DCMAKE_BUILD_TYPE=Release && cmake --build build-cpu --parallel && ctest --test-dir build-cpu -L cpu --output-on-failure`).
+Build targets are split by `MACSEEK_BUILD_METAL` (defaults to `ON` on Apple, `OFF` on non-Apple); `MACSEEK_REQUIRE_NODE_TESTS` (defaults to `OFF`) fails configure if `node` is unavailable in `PATH`, and `MACSEEK_REQUIRE_PLAYWRIGHT_TESTS` (defaults to `OFF`) fails configure if Python 3 with `playwright.sync_api` is unavailable:
+- `macseek_core` (portable C++20 static library, zero Metal/ObjC++ dependencies) + `cpu`-labeled ctests (C++ unit tests plus Node web UI/docs-parity tests and the Playwright responsive header test when their runtimes are available) build everywhere,
+  including Linux CI (`.github/workflows/cpu-tests.yml` via `cmake -S . -B build-cpu -DMACSEEK_BUILD_METAL=OFF -DMACSEEK_REQUIRE_NODE_TESTS=ON -DMACSEEK_REQUIRE_PLAYWRIGHT_TESTS=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build-cpu --parallel && ctest --test-dir build-cpu -L cpu --output-on-failure`).
 - `macseek_lib` (links `macseek_core`), `macseek` CLI, `metal_gpu`-labeled ctests, and `bench_*` require `MACSEEK_BUILD_METAL=ON`
   on 64GB+ Macs (untested on Linux runners until local macOS verification).
 
@@ -124,13 +124,17 @@ with `newLibraryWithSource`, Metal 4.0, fast math). When `xcrun metal` and `xcru
 (`MACSEEK_METAL_SOURCE`) as fallback; when offline Metal CLI tools are absent, CMake falls back cleanly to
 `build/macseek.metal` compiled at startup by `ms::Device`. Errors show at build time.
 Kernel function names must be globally unique across `.metal` files (prefix with your module, e.g. `mv_`, `attn_`).
-macOS build: `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build` (use ccache). Run builds
-under `taskpolicy -b` while a model job runs.
+macOS build: `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build` (use ccache; `MACSEEK_APPLE_MCPU`
+defaults to `native` and can be set to `apple-m1` for portable releases). Run `tools/preflight.sh` to validate macOS
+requirements, build toolchain, disk space, and GGUF splits; use `tools/package_release.sh` (default
+`MACSEEK_APPLE_MCPU=apple-m1`) to package relocatable macOS arm64 release tarballs, automated alongside source release
+archives in `.github/workflows/release.yml`. Run builds under `taskpolicy -b` while a model job runs.
 
 ```
 src/core/      metal.hpp/.mm   Device/queue/library/pipeline cache, Buffer (MTLBuffer + offset + size), Encoder helper
                cli.hpp/.cpp    shared declarative CLI command/flag table, parser, help formatter, env forwarding
                startup.hpp/.cpp  metallib path/fallback resolution, parallel router transforms, warmup_verify selection
+               base64.hpp/.cpp  strict bounded Base64 decoder shared by HTTP and vision
                timer.hpp, env.hpp (MACSEEK_* env flags), model_path.hpp (GGUF + external Engram discovery)
 src/gguf/      gguf.hpp/.cpp   mmap-free parser of all splits: metadata map, tensor table {name,type,dims,file,offset,nbytes}
 src/store/     weights.*       loads resident (dense) tensors into arena buffers, optional repack per kernel layout;
@@ -144,7 +148,9 @@ src/store/     weights.*       loads resident (dense) tensors into arena buffers
                prefetch_policy.hpp  slot-aware decode/verify prefetch policy (MACSEEK_PF_SLOT_AUTO)
                                (full API + bench numbers: docs/modules/store.md)
 src/kernels/   quant_types.hpp, quant.hpp/.mm   quantized matvec/matvec_n/matvec_exact_n/matmul/MoE host encoders
+               quant_support.cpp  portable CPU-side quant capability predicates and shared kernel-name lookup helpers
                arch.hpp/.mm    hyper-connections, router, engram, embedding, sampling/logits, RMSNorm host encoders
+               arch_support.cpp   portable CPU-side arch capability predicates for engram and embedding row types
                attn.hpp/.mm    sparse attention, indexer, compressor, KV state + host encoders
                *.metal, *.h    Metal 4 kernels and shared headers (quant_*, arch_*, attn_*, model, vision, sync, smoke, debug)
 src/model/     config.hpp      model hyperparameters and layer role helpers
@@ -152,9 +158,12 @@ src/model/     config.hpp      model hyperparameters and layer role helpers
                                history), decode(token), prefill(tokens chunk), verify_step(tokens, n) (0-ULP bit-exact
                                multi-token verification), warmup_verify(max_k), save/load state snapshot
                dec_layer.hpp/.mm  decode layer module helper;  engram_hash.hpp/.cpp  streaming CPU n-gram hasher
+               prefill_fuse.hpp   runtime MACSEEK_PF_FUSE* switches for chunked-prefill kernel fusions
                spec_drafter.hpp   zero-weight multi-tier SpecDrafter v6.2 (S4+/S3/Resync/Byte/Tri/Bi/IDF-PPM/Ident/Indent)
                telemetry.hpp/.cpp read-only telemetry structures and JSON serializers for /props and /v1/stats
+               validate.cpp       portable GGUF tensor quantization validation
                vision.hpp/.mm     optional mmproj vision encoder
+               vision_pipeline.hpp/.cpp  portable CPU-side vision hashing, pixel budget, LRU span cache, and two-stage pipeline
 src/tok/       tokenizer.*     GPT-2 byte-level BPE from GGUF vocab+merges, pre-tokenizer `joyai-llm`, special tokens
                chat.*          DeepSeek V4.1 chat formatting (hard-coded, matches the GGUF jinja template)
                json.*          ordered JSON value/parser/serializer (Python json.dumps-exact), shared with server
@@ -166,7 +175,8 @@ src/app/       main.cpp        `macseek` CLI entrypoint: tokenize, detok, chat-f
                model_cmds.mm   model-backed CLI commands: gen, bench, logits, snapshot, profile
                model_backend.hpp/.mm  server ModelBackend wrapping ds41::Model (prefix reuse, GPU sampling, speculative decode)
 tests/         unit tests per module (ctest: `cpu` and `metal_gpu` labels), CPU references in tests/ref/*.cpp
-tools/         gguf_dump.py, oracle/ (llama.cpp logits dumper), quality.py, bench scripts, modellock.sh
+tools/         gguf_dump.py, oracle/ (llama.cpp logits dumper), quality.py, bench scripts, modellock.sh,
+               preflight.sh, package_release.sh, metal_gate.sh
 bench/         microbenchmarks (membw, matvec, matmul, attention)
 ```
 
@@ -222,8 +232,9 @@ slot arena = remainder, auto-capped at `45.5 GiB` (`MACSEEK_ARENA_CAP_GB=45.5`, 
 residency on 1214 `UD-IQ1_S`) via `compute_arena_budget()` (`MACSEEK_PLANNED_GB=2.0`, `MACSEEK_HEADROOM_GB=3.0`). Opt-in
 `MACSEEK_AUTO_ARENA=1` (default `0`, `src/store/memguard.cpp` / `src/model/ds41.mm`) sizes the arena dynamically from Metal's
 `recommended_working_set()` minus `MACSEEK_GPU_MARGIN_GB` (default `1.0` GiB) and caps at the model's coalesced working
-set; when host RAM is clamped at startup (e.g. right after a prior process exits), `MACSEEK_SETTLE_ADAPTIVE=1` (default
-`1`, `src/model/ds41.mm`) enables adaptive memory-settle polling in `settle_memory()`. Engram row cache <= 0.5 GB.
+set; auto mode remains opt-in until hardware-verified end-to-end across tiers (96/128/192 GB Macs are untested). When
+host RAM is clamped at startup (e.g. right after a prior process exits), `MACSEEK_SETTLE_ADAPTIVE=1` (default `1`,
+`src/model/ds41.mm`) enables adaptive memory-settle polling in `settle_memory()`. Engram row cache <= 0.5 GB.
 
 ## 6. Correctness gates
 - (A) kernels & portable CPU unit tests: every kernel has a CPU reference (`tests/ref`) and a `ctest` (`metal_gpu` label on

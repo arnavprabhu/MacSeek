@@ -38,6 +38,43 @@ ModelBackend::ModelBackend(const tok::Tokenizer& t, std::string id) : tok_(t), i
     std::lock_guard<std::mutex> g(smu_);
     pf_done_ = std::clamp(pf_base_offset_ + done, 0, pf_total_);
   });
+  prefix_init();
+}
+
+void ModelBackend::prefix_init() {
+  server::PrefixCacheOptions o;
+  o.enabled = env_int("MACSEEK_PREFIX_CACHE", 1) != 0;
+  o.dir = env_str("MACSEEK_PREFIX_CACHE_DIR", "");
+  o.max_bytes = (uint64_t)std::max<long>(1, env_int("MACSEEK_PREFIX_CACHE_MAX_MB", 1024)) * 1024ull * 1024ull;
+  o.max_entries = (size_t)std::max<long>(1, env_int("MACSEEK_PREFIX_CACHE_MAX_ENTRIES", 6));
+  // Hard .ids cap derived from the model context limit, checked with fstat() before any .ids bytes are read.
+  o.max_ids_bytes = server::kPrefixIdsHeaderBytes + (uint64_t)std::max(1, max_ctx_) * sizeof(int32_t);
+  const uint64_t weights_fp = m_ ? m_->weights_fingerprint() : 0;
+  o.identity = server::prefix_snapshot_identity(weights_fp, tok_.fingerprint());
+  prefix_.init(o);
+}
+
+bool ModelBackend::prefix_restore(int idx) {
+  return prefix_.restore(idx, [&](const std::string& state_path, const std::vector<int32_t>& tokens) -> bool {
+    if (!m_->load_state(state_path)) return false;
+    if (m_->pos() != (int)tokens.size()) {
+      reset_kv_state();
+      return false;
+    }
+    hist_ = tokens;
+    context_used_.store(hist_.size(), std::memory_order_relaxed);
+    hist_imgs_.clear();
+    ckpt_.reset();
+    ckpt_toks_.clear();
+    ckpt_imgs_.clear();
+    return true;
+  });
+}
+
+void ModelBackend::prefix_save(const std::vector<int32_t>& tokens, bool has_images) {
+  if (!prefix_.enabled() || has_images || tokens.empty()) return;
+  if (m_->pos() != (int)tokens.size()) return;
+  prefix_.save(tokens, has_images, [&](const std::string& tmp_state_path) { return m_->save_state(tmp_state_path); });
 }
 
 server::GenStats ModelBackend::last_stats() const {
@@ -394,9 +431,20 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
                prefix_imgs_match(ckpt_toks_.size(), ckpt_imgs_))
                   ? ckpt_toks_.size()
                   : 0;
+  // A disk snapshot (text-only) can survive restarts and conversation switches. Use it only when its token prefix
+  // is strictly longer than the in-memory live state / rollback checkpoint.
+  size_t disk = 0;
+  int disk_idx = -1;
+  if (prefix_.enabled() && p.images.empty()) disk_idx = prefix_.best(prompt, disk);
   size_t cached = 0;
-  if (live > 0 && live >= ck) {
+  if (live > 0 && live >= ck && live >= disk) {
     cached = live;
+  } else if (disk > 0 && disk > ck && disk_idx >= 0) {
+    if (prefix_restore(disk_idx)) {
+      cached = disk;
+    } else {
+      reset_kv_state();
+    }
   } else if (ck > 0 && m_->rollback(*ckpt_)) {
     hist_ = ckpt_toks_;
     context_used_.store(hist_.size(), std::memory_order_relaxed);
@@ -475,6 +523,8 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     ckpt_ = m_->checkpoint();
     ckpt_toks_.assign(prompt.begin(), prompt.begin() + cut);
     ckpt_imgs_ = to_img_meta(cut);
+    // Persist the shared chat-template cut point so a restart or conversation switch can skip most of the prefill.
+    prefix_save(ckpt_toks_, !p.images.empty());
     {
       std::lock_guard<std::mutex> g(smu_);
       pf_base_offset_ += (int)(cut - cached);
@@ -497,6 +547,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   hist_ = prompt;
   context_used_.store(hist_.size(), std::memory_order_relaxed);
   hist_imgs_ = to_img_meta(prompt.size());
+  if (cut == 0) prefix_save(prompt, !hist_imgs_.empty());
   if (need_cpu_logits) sampler_.begin_request(hist_, p);
   {
     std::lock_guard<std::mutex> g(smu_);

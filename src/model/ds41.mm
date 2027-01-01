@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <sys/stat.h>
 #include <thread>
 #include <type_traits>
 
@@ -191,13 +192,26 @@ struct Model::Impl {
 static W wt(const Weights& w, const std::string& name) {
   const WTensor* t = w.find(name);
   if (!t) return W{};
+  if (t->n_dims < 1 || t->n_dims > 4 || t->ne[0] <= 0 || t->ne[0] > std::numeric_limits<int>::max()) {
+    fprintf(stderr, "macseek: invalid tensor '%s' dims (n_dims=%d, ne[0]=%lld)\n",
+            name.c_str(), t->n_dims, (long long)t->ne[0]);
+    abort();
+  }
   W r; r.b = t->buf; r.t = (QType)(int)t->type;
   r.cols = (int)t->ne[0];
   // GGUF stores tensors contiguously with ne[0] fastest. Block-diagonal weights (attn_output_a) are 3D
   // [cols][rows_per_group][groups] and are consumed as one flat [groups*rows_per_group][cols] matrix with the
   // group count passed by the caller; the logical row count is therefore the product of the outer dimensions.
   int64_t rows = 1;
-  for (int i = 1; i < t->n_dims; i++) rows *= (int64_t)t->ne[i];
+  for (int i = 1; i < t->n_dims; i++) {
+    const int64_t d = (int64_t)t->ne[i];
+    if (d <= 0 || rows > std::numeric_limits<int>::max() / d) {
+      fprintf(stderr, "macseek: invalid tensor '%s' outer dim %d (%lld, rows=%lld)\n",
+              name.c_str(), i, (long long)d, (long long)rows);
+      abort();
+    }
+    rows *= d;
+  }
   r.rows = (int)rows;
   return r;
 }
@@ -308,8 +322,15 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
   P.head = wt(*w_, "output.weight");
   {  // attn_kv.metal reads indexer.attn_k as raw BF16 [128][512]; dequantize Q8_0 / F16 / F32 GGUF tensors once at load
     int need = 0;
-    for (int l = 0; l < cfg_.n_layers; l++)
-      if (P.L[l].idx_k && P.L[l].idx_k.t != QType::BF16) need++;
+    for (int l = 0; l < cfg_.n_layers; l++) {
+      const W& ik = P.L[l].idx_k;
+      if (!ik) continue;
+      if (ik.rows != 128 || ik.cols != 512) {
+        fprintf(stderr, "macseek: unexpected indexer.attn_k shape [%d, %d]\n", ik.rows, ik.cols);
+        abort();
+      }
+      if (ik.t != QType::BF16) need++;
+    }
     if (need > 0) {
       const size_t n_el = 128ull * 512ull;
       Buffer all = d.alloc(n_el * 2 * (size_t)need, "idx_k_bf16");
@@ -317,10 +338,6 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
       for (int l = 0; l < cfg_.n_layers; l++) {
         W& ik = P.L[l].idx_k;
         if (!ik || ik.t == QType::BF16) continue;
-        if (ik.rows != 128 || ik.cols != 512) {
-          fprintf(stderr, "macseek: unexpected indexer.attn_k shape [%d, %d]\n", ik.rows, ik.cols);
-          abort();
-        }
         uint16_t* dst = (uint16_t*)all.cpu() + (size_t)slot * n_el;
         normalize_idx_k_bf16(ik.t, ik.b.cpu(), dst);
         ik.b = all.sub((size_t)slot * n_el * 2, n_el * 2);
@@ -435,7 +452,7 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
 
   // engram hashing
   const TensorInfo& pe = (engram_g_ ? *engram_g_ : *g_).at("per_layer_token_embd.weight");
-  if (pe.n_dims != 2 || pe.ne[1] <= 0) {
+  if (pe.n_dims != 2 || pe.ne[0] != 256 || pe.ne[1] <= 0) {
     fprintf(stderr, "macseek: invalid per_layer_token_embd.weight shape (%dD [%lld, %lld])\n",
             pe.n_dims, (long long)pe.ne[0], (long long)pe.ne[1]);
     abort();
@@ -546,6 +563,11 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
 
   // expert cache last: size dynamically from host MemStatus, Metal recommendedMaxWorkingSetSize, and model working set
   ExpertLayout layout = ExpertLayout::from_gguf(*g_);
+  if (layout.n_layers != cfg_.n_layers || layout.n_experts != cfg_.n_experts) {
+    fprintf(stderr, "macseek: expert layout mismatch (%d layers x %d experts, expected %d x %d)\n",
+            layout.n_layers, layout.n_experts, cfg_.n_layers, cfg_.n_experts);
+    abort();
+  }
   ExpertCacheOptions co = ExpertCacheOptions::from_env();
   const uint64_t rec_ws = (uint64_t)d.recommended_working_set();
   const uint64_t model_ws = layout.coalesced_working_set_bytes(co.class_slack_pct);
@@ -578,8 +600,8 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
   if (o.verbose || arena == 0) {
     fprintf(stderr,
             "macseek: budget (%s): metal_ws %.2f GiB | gpu_budget %.2f GiB | model_ws %.2f GiB | arena %.2f GiB\n",
-            breq.auto_arena ? "auto" : "legacy", rec_ws / 1073741824.0, budget.gpu_budget / 1073741824.0,
-            model_ws / 1073741824.0, arena / 1073741824.0);
+            breq.auto_arena ? "auto, MACSEEK_AUTO_ARENA=1" : "legacy, default", rec_ws / 1073741824.0,
+            budget.gpu_budget / 1073741824.0, model_ws / 1073741824.0, arena / 1073741824.0);
   }
   co.arena_bytes = arena;
   cache_ = std::make_unique<ExpertCache>(layout, co);
@@ -3029,6 +3051,37 @@ bool restore_state(const MemState& st, attn::State& ast, EngramHasher::State& hs
 
 bool Model::save_state(const std::string& path) const {
   return save_state_file(path, cfg_, p_->ast, hasher_->state(), pos_);
+}
+
+uint64_t Model::weights_fingerprint() const {
+  Fnv1a64 h;
+  const uint64_t cfg_fp = state_config_fingerprint(cfg_);
+  h.update_val<uint64_t>(cfg_fp);
+  static constexpr char kDomain[] = "macseek-model-files-v1";
+  h.update(kDomain, sizeof(kDomain) - 1);
+  auto add_file = [&](const std::string& p) {
+    h.update_val<uint64_t>((uint64_t)p.size());
+    h.update(p.data(), p.size());
+    struct stat st{};
+    uint64_t sz = 0;
+    int64_t sec = 0, nsec = 0;
+    if (stat(p.c_str(), &st) == 0) {
+      sz = (uint64_t)st.st_size;
+      sec = (int64_t)st.st_mtime;
+#ifdef __APPLE__
+      nsec = (int64_t)st.st_mtimespec.tv_nsec;
+#else
+      nsec = (int64_t)st.st_mtim.tv_nsec;
+#endif
+    }
+    h.update_val<uint64_t>(sz);
+    h.update_val<int64_t>(sec);
+    h.update_val<int64_t>(nsec);
+  };
+  if (g_)
+    for (int i = 0; i < g_->n_splits(); i++) add_file(g_->path(i));
+  if (engram_g_) add_file(engram_g_->path(0));
+  return h.digest();
 }
 
 bool Model::load_state(const std::string& path) {
