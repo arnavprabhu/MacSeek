@@ -1,6 +1,7 @@
 // CPU reference for the attention module (mirrors reference/inference/model.py + kernel.py semantics).
 // Everything in fp32 (fp64 accumulation where cheap) — this is the math spec the GPU kernels are tested against.
 #pragma once
+#include <bit>
 #include <cstdint>
 #include <vector>
 
@@ -20,7 +21,7 @@ float round_e2m1(float x);   // |x| <= 6
 void fp8_sim(float* x, int n);       // act_quant(block 32, ue8m0 scale), in place
 void fp4_sim_e8m0(float* x, int n);  // fp4_act_quant(block 32, ue8m0), in place
 void fp4_sim_e4m3(float* x, int n);  // fp4_act_quant(block 16, e4m3 scale), in place
-inline float bf16_to_f32(uint16_t b) { uint32_t u = uint32_t(b) << 16; float f; __builtin_memcpy(&f, &u, 4); return f; }
+inline float bf16_to_f32(uint16_t b) { return std::bit_cast<float>(uint32_t(b) << 16); }
 uint16_t f32_to_f16(float f);
 float f16_to_f32(uint16_t h);
 

@@ -13,7 +13,7 @@ Branch `mod/attn`. Files:
 | `src/kernels/attn_sparse_pf2.metal` | prefill sparse attention, folded-softmax two-pass (per-tile max/sum in the score pass, no f32 score matrix / softmax dispatch), software-pipelined over 64-query blocks (default prefill path) |
 | `src/kernels/attn_probe.metal` | probes (matmul throughput, streaming bandwidth, fragment layout) — not used by the engine |
 | `tests/ref/attn_ref.{hpp,cpp}` | CPU reference of every piece (the math spec) |
-| `tests/test_attn_units.mm`, `tests/test_attn_stack.mm`, `tests/test_attn_200k.mm`, `tests/test_attn_pf_paths.mm`, `tests/test_idx_k_quant.mm`, `tests/test_state_io.mm`, `tests/test_rollback_checkpoint.mm`, `tests/attn_test_util.hpp` | ctests |
+| `tests/test_attn_units.mm`, `tests/test_attn_stack.mm`, `tests/test_attn_200k.mm`, `tests/test_attn_pf_paths.mm`, `tests/test_idx_k_quant.mm`, `tests/test_state_io.mm`, `tests/test_rollback_checkpoint.mm`, `tests/test_attn_pf2_packed.cpp`, `tests/test_attn_pf_idx_opt.cpp`, `tests/attn_test_util.hpp` | ctests |
 | `bench/attn200k.mm` (`BENCH_AB=1`: interleaved base/new prefill table), `attn_pfsplit` (per-kernel prefill split, A/B of single switches, query-block sweep, candidate-drift model), `attn_coop_probe` (cooperative-tensor layouts), `attn_cache_probe` (read BW vs working set) (+ `attn_prof`, `attn_pfprof`, `attn_mmprobe`, `attn_layout_probe`, `attn_dispatch_probe`) | benchmarks |
 
 ## API
@@ -73,6 +73,7 @@ Options / env switches (every optimization can be turned off; the slow path is t
 | `pf_mpp` | `MACSEEK_ATTN_PF_MPP` | 1 | prefill sparse attention two-pass on tensor units (0: flash simdgroup kernel) |
 | `pf_fold_softmax` | `MACSEEK_ATTN_PF_FOLD` | 1 | two-pass with the softmax folded into both passes (`attn_sparse_pf2.metal`); 0: 3-kernel two-pass (scores f32 → softmax → P·V) |
 | `pf2_qblock` | `MACSEEK_ATTN_PF2_QBLOCK` | 64 | folded path: queries per pipelined block (2 scratch sets of ≈ 150 KB/query: 19 MB at 64) |
+| `pf2_packed` | `MACSEEK_ATTN_PF2_PACKED` | 0 | folded path: `<= 16 KiB` threadgroup SRAM variants (`attn_pf2_scores_packed` / `attn_pf2_pv_packed`), hoisting `topk` row lookups once per row pair with 0-ULP operation order |
 | `pf_qblock` | `MACSEEK_ATTN_PF_QBLOCK` | 512 | 3-kernel path: queries per two-pass block (scratch ≈ 0.3 MB/query) |
 | `pf_score_reg` | `MACSEEK_ATTN_PF_SCORE_REG` | 1 | prefill indexer scorers (dense + candidate union) sum the heads in registers (0: threadgroup-memory epilogue) |
 | `pf_merge_filter` | `MACSEEK_ATTN_PF_MFILTER` | 1 | running top-k merge compacts only chunk elements above the running minimum (exact) |
@@ -134,6 +135,8 @@ Packed fp8/fp4 storage would be equally exact and 2-4x smaller (see next ideas).
 | `test_idx_k_quant` | `ds41::normalize_idx_k_bf16` parity for `BF16`/`F32`/`F16`/`Q8_0` `indexer.attn_k.weight` tensors and Layer 20 (`N = 1536 > 512`) top-512 needle retrieval parity vs reference BF16 |
 | `test_state_io` | `attn::persistent_state` bounds, versioned state file I/O, and `MemState` snapshot/restore round-trip invariants |
 | `test_rollback_checkpoint` | zero-copy rollback checkpoints, targeted KV tail-row zeroing byte-count invariants, `kv_epoch_` branch-aliasing invalidation, and multi-turn attention-stack bit-exactness vs full snapshot/restore |
+| `test_attn_pf2_packed` | portable CPU (`cpu` label, `tests/test_attn_pf2_packed.cpp`): packed `<= 16 KiB` prefill sparse attention (`attn_pf2_scores_packed` / `attn_pf2_pv_packed`) TG union size/alignment, row-validity bitmasking, folded softmax tile scaling, cooperative-tensor lane mapping, and `MACSEEK_ATTN_PF2_PACKED` / `MACSEEK_ATTN_PF2_QBLOCK` env parsing |
+| `test_attn_pf_idx_opt` | portable CPU (`cpu` label, `tests/test_attn_pf_idx_opt.cpp`): `attn_idx_score_pf2` causal tile skip 0-ULP parity, `attn_topk_merge_f` threshold-filtered merge (`k=512`/`k=2048`) tie-breaking parity, and `MACSEEK_ATTN_PF_IDX_OPT` / `MACSEEK_ATTN_PF_DENSE_QBLOCK` / `MACSEEK_ATTN_PF_MFILTER_2048` env/dispatch helpers |
 
 Fallback paths (`MACSEEK_ATTN_PF_MPP=0`, `MACSEEK_ATTN_DEC_FAST=0`, `MACSEEK_ATTN_PF_UNION=0`) pass the same tests. The register
 epilogues assume a cooperative-tensor layout of `matmul2d` (probed with `bench_attn_coop_probe`); `init` verifies it with

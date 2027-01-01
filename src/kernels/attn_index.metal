@@ -1005,14 +1005,11 @@ inline bool attn_pf_list_visible(int v, int nvirt, int len, device const int* ul
   return pos < len && ((mask_row[blk >> 5] >> (blk & 31)) & 1u);
 }
 
-// grid (kc/64, ceil(n/2)), 128 threads. Virtual key v of tile y -> position ulist[y][v/8]*8 + v%8.
-kernel void attn_idx_score_pf_list(device half* Qi [[buffer(0)]], device const float* wq [[buffer(1)]],
-                                   device const half* ikey [[buffer(2)]], device float* S [[buffer(3)]],
-                                   device const uint* mask [[buffer(4)]], device const int* ulist [[buffer(5)]],
-                                   device const int* ucount [[buffer(6)]], constant AttnIdxPfListArgs& a [[buffer(7)]],
-                                   uint2 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]]) {
-  threadgroup half Kg[64 * ATTN_ID];
-  threadgroup float T[64 * 64];
+// Shared prefill candidate-list setup + matmul2d(64, 64, ATTN_ID) runner; epilogue functor consumes cT.
+template <bool FIXED_CT32, typename Epilogue>
+inline void attn_idx_score_pf_list_run(device half* Qi, device const half* ikey, device const int* ulist,
+                                       device const int* ucount, constant AttnIdxPfListArgs& a, uint2 tg, ushort t,
+                                       threadgroup half* Kg, thread const Epilogue& epilogue) {
   const int nvirt = ucount[tg.y] * 8;
   const int v0 = a.kc0 + int(tg.x) * 64;
   if (v0 >= nvirt) return;
@@ -1024,27 +1021,115 @@ kernel void attn_idx_score_pf_list(device half* Qi [[buffer(0)]], device const f
   matmul2d<desc, execution_simdgroups<4>> op;
   auto mA = tA.template slice<ATTN_ID, 64>(0, int(tg.y) * 64);
   auto cT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(tB), float>();
-  for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;
-  op.run(mA, tB, cT);
-  for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-    if (cT.is_valid_element(i)) {
-      auto id = cT.get_multidimensional_index(i);
-      int col = id[0], row = id[1];
-      int q = int(tg.y) * 2 + row / 32;
-      float w = q < a.n ? wq[q * ATTN_IH + (row & 31)] : 0.0f;
-      T[row * 64 + col] = max(cT[i], 0.0f) * w;
-    }
+  if constexpr (FIXED_CT32) {
+    #pragma unroll
+    for (uint16_t i = 0; i < 32; ++i) cT[i] = 0;
+  } else {
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const int ql = t >> 6, key = t & 63;
-  const int q = int(tg.y) * 2 + ql;
-  float s = 0;
-  for (int h = 0; h < 32; h++) s += T[(ql * 32 + h) * 64 + key];
-  const int v = v0 + key, tl = v - a.kc0;
-  if (q >= a.n || tl >= a.kc) return;
-  const int len = (a.start + q + 1) / a.ratio;
-  bool vis = attn_pf_list_visible(v, nvirt, len, ul, mask + (size_t)q * a.mask_words);
-  S[(size_t)q * a.ld_s + tl] = vis ? s : -INFINITY;
+  op.run(mA, tB, cT);
+  epilogue(cT, v0, nvirt, ul, a);
+}
+
+struct AttnPfListTgEpilogue {
+  device const float* wq;
+  device float* S;
+  device const uint* mask;
+  threadgroup float* T;
+  uint2 tg;
+  ushort t;
+  template <typename CT>
+  inline void operator()(thread CT& cT, int v0, int nvirt, device const int* ul,
+                         constant AttnIdxPfListArgs& a) const {
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+      if (cT.is_valid_element(i)) {
+        auto id = cT.get_multidimensional_index(i);
+        int col = id[0], row = id[1];
+        int q = int(tg.y) * 2 + row / 32;
+        float w = q < a.n ? wq[q * ATTN_IH + (row & 31)] : 0.0f;
+        T[row * 64 + col] = max(cT[i], 0.0f) * w;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int ql = t >> 6, key = t & 63;
+    const int q = int(tg.y) * 2 + ql;
+    float s = 0;
+    for (int h = 0; h < 32; h++) s += T[(ql * 32 + h) * 64 + key];
+    const int v = v0 + key, tl = v - a.kc0;
+    if (q >= a.n || tl >= a.kc) return;
+    const int len = (a.start + q + 1) / a.ratio;
+    bool vis = attn_pf_list_visible(v, nvirt, len, ul, mask + (size_t)q * a.mask_words);
+    S[(size_t)q * a.ld_s + tl] = vis ? s : -INFINITY;
+  }
+};
+
+struct AttnPfListRegEpilogue {
+  device const float* wq;
+  device float* S;
+  device const uint* mask;
+  threadgroup float2* red;
+  uint2 tg;
+  ushort sg;
+  ushort l;
+  template <typename CT>
+  inline void operator()(thread CT& cT, int v0, int nvirt, device const int* ul,
+                         constant AttnIdxPfListArgs& a) const {
+    const int r0 = attn_pf2_row(sg, l), q0 = int(tg.y) * 2;
+    float w[2][2];
+    for (int qq = 0; qq < 2; qq++)
+      for (int hb = 0; hb < 2; hb++) w[qq][hb] = q0 + qq < a.n ? wq[(q0 + qq) * ATTN_IH + r0 + 8 * hb] : 0.0f;
+    float v[16];  // [q][j][c]
+    #pragma unroll
+    for (int qq = 0; qq < 2; qq++)
+      #pragma unroll
+      for (int j = 0; j < 2; j++)
+        #pragma unroll
+        for (int c = 0; c < 4; c++) {
+          const int i0 = c + 8 * j + 16 * qq;
+          v[qq * 8 + j * 4 + c] = max(cT[i0], 0.0f) * w[qq][0] + max(cT[i0 + 4], 0.0f) * w[qq][1];
+        }
+    const bool b1 = (l >> 1) & 1, b2 = (l >> 2) & 1, b4 = (l >> 4) & 1;
+    float u[8];
+    #pragma unroll
+    for (int x = 0; x < 8; x++) { float sd = b1 ? v[x] : v[8 + x]; float kp = b1 ? v[8 + x] : v[x]; u[x] = kp + simd_shuffle_xor(sd, 2); }
+    float t4[4];
+    #pragma unroll
+    for (int x = 0; x < 4; x++) { float sd = b2 ? u[x] : u[4 + x]; float kp = b2 ? u[4 + x] : u[x]; t4[x] = kp + simd_shuffle_xor(sd, 4); }
+    float2 f;
+    #pragma unroll
+    for (int x = 0; x < 2; x++) { float sd = b4 ? t4[x] : t4[2 + x]; float kp = b4 ? t4[2 + x] : t4[x]; f[x] = kp + simd_shuffle_xor(sd, 16); }
+    threadgroup_barrier(mem_flags::mem_threadgroup);  // ensure all simdgroups finish reading Kg in op.run before aliasing red
+    if (sg >= 2) red[(sg & 1) * 32 + l] = f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg >= 2) return;
+    f += red[(sg & 1) * 32 + l];
+    const int q = q0 + int(b1);
+    const int key0 = attn_pf2_col(sg, l) + 32 * int(b2) + 2 * int(b4);
+    if (q >= a.n) return;
+    const int len = (a.start + q + 1) / a.ratio;
+    device const uint* mask_q = mask + (size_t)q * a.mask_words;
+    float2 sc;
+    for (int c = 0; c < 2; c++) {
+      bool vis = attn_pf_list_visible(v0 + key0 + c, nvirt, len, ul, mask_q);
+      sc[c] = vis ? f[c] : -INFINITY;
+    }
+    const int tl = v0 + key0 - a.kc0;
+    device float* dst = S + (size_t)q * a.ld_s + tl;
+    if (tl + 2 <= a.kc) *(device float2*)dst = sc;
+    else if (tl < a.kc) dst[0] = sc[0];
+  }
+};
+
+// grid (kc/64, ceil(n/2)), 128 threads. Virtual key v of tile y -> position ulist[y][v/8]*8 + v%8.
+kernel void attn_idx_score_pf_list(device half* Qi [[buffer(0)]], device const float* wq [[buffer(1)]],
+                                   device const half* ikey [[buffer(2)]], device float* S [[buffer(3)]],
+                                   device const uint* mask [[buffer(4)]], device const int* ulist [[buffer(5)]],
+                                   device const int* ucount [[buffer(6)]], constant AttnIdxPfListArgs& a [[buffer(7)]],
+                                   uint2 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]]) {
+  threadgroup half Kg[64 * ATTN_ID];
+  threadgroup float T[64 * 64];
+  AttnPfListTgEpilogue epilogue{wq, S, mask, T, tg, t};
+  attn_idx_score_pf_list_run<false>(Qi, ikey, ulist, ucount, a, tg, t, Kg, epilogue);
 }
 
 // Register-epilogue variant of attn_idx_score_pf_list (same layout family as attn_idx_score_pf2; the 64x64 destination:
@@ -1058,63 +1143,8 @@ kernel void attn_idx_score_pf_list2(device half* Qi [[buffer(0)]], device const 
   threadgroup uint4 Kg_raw[64 * ATTN_ID / 8];  // 16,384 B (16 KiB exact); red[64] (512 B) aliases Kg_raw after op.run
   threadgroup half* Kg = (threadgroup half*)Kg_raw;
   threadgroup float2* red = (threadgroup float2*)Kg_raw;
-  const int nvirt = ucount[tg.y] * 8;
-  const int v0 = a.kc0 + int(tg.x) * 64;
-  if (v0 >= nvirt) return;
-  device const int* ul = ulist + (size_t)tg.y * a.cap;
-  attn_pf_list_gather_keys(ikey, ul, Kg, v0, nvirt, t);
-  auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(Qi, dextents<int32_t, 2>(ATTN_ID, a.qrows));
-  auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Kg, dextents<int32_t, 2>(ATTN_ID, 64));
-  constexpr auto desc = matmul2d_descriptor(64, 64, ATTN_ID, false, true, false);
-  matmul2d<desc, execution_simdgroups<4>> op;
-  auto mA = tA.template slice<ATTN_ID, 64>(0, int(tg.y) * 64);
-  auto cT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(tB), float>();
-  #pragma unroll
-  for (uint16_t i = 0; i < 32; ++i) cT[i] = 0;
-  op.run(mA, tB, cT);
-  const int r0 = attn_pf2_row(sg, l), q0 = int(tg.y) * 2;
-  float w[2][2];
-  for (int qq = 0; qq < 2; qq++)
-    for (int hb = 0; hb < 2; hb++) w[qq][hb] = q0 + qq < a.n ? wq[(q0 + qq) * ATTN_IH + r0 + 8 * hb] : 0.0f;
-  float v[16];  // [q][j][c]
-  #pragma unroll
-  for (int qq = 0; qq < 2; qq++)
-    #pragma unroll
-    for (int j = 0; j < 2; j++)
-      #pragma unroll
-      for (int c = 0; c < 4; c++) {
-        const int i0 = c + 8 * j + 16 * qq;
-        v[qq * 8 + j * 4 + c] = max(cT[i0], 0.0f) * w[qq][0] + max(cT[i0 + 4], 0.0f) * w[qq][1];
-      }
-  const bool b1 = (l >> 1) & 1, b2 = (l >> 2) & 1, b4 = (l >> 4) & 1;
-  float u[8];
-  #pragma unroll
-  for (int x = 0; x < 8; x++) { float sd = b1 ? v[x] : v[8 + x]; float kp = b1 ? v[8 + x] : v[x]; u[x] = kp + simd_shuffle_xor(sd, 2); }
-  float t4[4];
-  #pragma unroll
-  for (int x = 0; x < 4; x++) { float sd = b2 ? u[x] : u[4 + x]; float kp = b2 ? u[4 + x] : u[x]; t4[x] = kp + simd_shuffle_xor(sd, 4); }
-  float2 f;
-  #pragma unroll
-  for (int x = 0; x < 2; x++) { float sd = b4 ? t4[x] : t4[2 + x]; float kp = b4 ? t4[2 + x] : t4[x]; f[x] = kp + simd_shuffle_xor(sd, 16); }
-  threadgroup_barrier(mem_flags::mem_threadgroup);  // ensure all simdgroups finish reading Kg in op.run before aliasing red
-  if (sg >= 2) red[(sg & 1) * 32 + l] = f;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg >= 2) return;
-  f += red[(sg & 1) * 32 + l];
-  const int q = q0 + int(b1);
-  const int key0 = attn_pf2_col(sg, l) + 32 * int(b2) + 2 * int(b4);
-  if (q >= a.n) return;
-  const int len = (a.start + q + 1) / a.ratio;
-  device const uint* mask_q = mask + (size_t)q * a.mask_words;
-  float2 sc;
-  for (int c = 0; c < 2; c++) {
-    bool vis = attn_pf_list_visible(v0 + key0 + c, nvirt, len, ul, mask_q);
-    sc[c] = vis ? f[c] : -INFINITY;
-  }
-  const int tl = v0 + key0 - a.kc0;
-  device float* dst = S + (size_t)q * a.ld_s + tl;
-  if (tl + 2 <= a.kc) *(device float2*)dst = sc;
-  else if (tl < a.kc) dst[0] = sc[0];
+  AttnPfListRegEpilogue epilogue{wq, S, mask, red, tg, sg, l};
+  attn_idx_score_pf_list_run<true>(Qi, ikey, ulist, ucount, a, tg, t, Kg, epilogue);
 }
 
 struct AttnSrcMergeList {
@@ -1198,6 +1228,84 @@ kernel void attn_topk_merge_list_f(device const float* S [[buffer(0)]], device u
   if (tid == 0) Rc[q] = m;
 }
 
+// Shared decode candidate-list scorer implementation (layers 24..36): virtual key v -> row blist[v/8]*8 + v%8.
+// Parameterized by key tile width (64 baseline vs 32 optimized), T row stride, Kg/T union aliasing, and ws caching.
+template <int TILE_K, int T_STRIDE, bool ALIAS_KG_T, bool CACHE_WS>
+inline void attn_idx_score_dec2_list_impl(device const float* qraw, device const float* wraw,
+                                          device const float2* tab, device const half* ikey,
+                                          device float* scores, device const int* blist,
+                                          device atomic_uint* hist, constant AttnIdxDec2Args& a,
+                                          uint tg, ushort t, threadgroup half* Qs, threadgroup half* Kg,
+                                          threadgroup float* T, threadgroup float* ws) {
+  static_assert(TILE_K == 32 || TILE_K == 64, "TILE_K must be 32 or 64");
+  constexpr int PARTS_PER_KEY = 128 / TILE_K;
+  constexpr int PART_SHIFT = (TILE_K == 64) ? 1 : 2;
+  constexpr int DIMS_PER_PART = ATTN_ID / PARTS_PER_KEY;
+  constexpr int VECS_PER_PART = DIMS_PER_PART / 8;
+  {
+    float v[32];
+    attn_idx_prep_thread(qraw, tab, a.pos, a.actq, t, v);
+    threadgroup half* d = Qs + (t >> 2) * ATTN_ID + (t & 3) * 32;
+    for (int i = 0; i < 32; i++) d[i] = half(v[i]);
+    if constexpr (CACHE_WS) {
+      if (t < ATTN_IH) ws[t] = wraw[t] * (1.0f / 64.0f);
+    } else {
+      (void)ws;
+    }
+  }
+  auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Qs, dextents<int32_t, 2>(ATTN_ID, ATTN_IH));
+  auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Kg, dextents<int32_t, 2>(ATTN_ID, TILE_K));
+  constexpr auto desc = matmul2d_descriptor(ATTN_IH, TILE_K, ATTN_ID, false, true, false);
+  matmul2d<desc, execution_simdgroups<4>> op;
+  for (int tt = 0; tt < a.tiles_per_tg; tt++) {
+    const int k0 = (int(tg) * a.tiles_per_tg + tt) * TILE_K;
+    if (k0 >= a.nvirt) break;
+    {  // gather: thread t -> key t/PARTS_PER_KEY, DIMS_PER_PART dims (VECS_PER_PART uint4 loads)
+      int kl = t >> PART_SHIFT, part = t & (PARTS_PER_KEY - 1), v = k0 + kl;
+      int blk = v < a.nvirt ? blist[v >> 3] : -1;
+      threadgroup uint4* dst = (threadgroup uint4*)(Kg + kl * ATTN_ID + part * DIMS_PER_PART);
+      if (blk >= 0) {
+        device const uint4* src = (device const uint4*)(ikey + (size_t)(blk * 8 + (v & 7)) * ATTN_ID + part * DIMS_PER_PART);
+        for (int j = 0; j < VECS_PER_PART; j++) dst[j] = src[j];
+      } else {
+        for (int j = 0; j < VECS_PER_PART; j++) dst[j] = uint4(0);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto cT = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;
+    op.run(tA, tB, cT);
+    if constexpr (ALIAS_KG_T) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+      if (cT.is_valid_element(i)) {
+        auto id = cT.get_multidimensional_index(i);
+        float w;
+        if constexpr (CACHE_WS) {
+          w = ws[id[1]];
+        } else {
+          w = wraw[id[1]] * (1.0f / 64.0f);
+        }
+        T[id[1] * T_STRIDE + id[0]] = max(cT[i], 0.0f) * w;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < TILE_K) {
+      float s = 0;
+      for (int h = 0; h < ATTN_IH; h++) s += T[h * T_STRIDE + t];
+      const int v = k0 + t;
+      int blk = v < a.nvirt ? blist[v >> 3] : -1;
+      int pos = blk * 8 + (v & 7);
+      const bool valid = blk >= 0 && pos < a.len;
+      float sc = valid ? s : -INFINITY;
+      if (v < a.nvirt) scores[v] = sc;
+      attn_hist_add_score(hist, sc, valid, t);
+    }
+    if (tt + 1 < a.tiles_per_tg && k0 + TILE_K < a.nvirt) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
 // Decode fast path, candidate-list mode (layers 24..36): virtual key v -> row blist[v/8]*8 + v%8. Keys of each 64-key
 // tile (8 blocks) are gathered into threadgroup memory; histogram via device atomics. Same outputs as dec2.
 kernel void attn_idx_score_dec2_list(device const float* qraw [[buffer(0)]], device const float* wraw [[buffer(1)]],
@@ -1208,54 +1316,8 @@ kernel void attn_idx_score_dec2_list(device const float* qraw [[buffer(0)]], dev
   threadgroup half Qs[ATTN_IH * ATTN_ID];
   threadgroup float T[ATTN_IH * 64];
   threadgroup half Kg[64 * ATTN_ID];
-  {
-    float v[32];
-    attn_idx_prep_thread(qraw, tab, a.pos, a.actq, t, v);
-    threadgroup half* d = Qs + (t >> 2) * ATTN_ID + (t & 3) * 32;
-    for (int i = 0; i < 32; i++) d[i] = half(v[i]);
-  }
-  auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Qs, dextents<int32_t, 2>(ATTN_ID, ATTN_IH));
-  auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Kg, dextents<int32_t, 2>(ATTN_ID, 64));
-  constexpr auto desc = matmul2d_descriptor(ATTN_IH, 64, ATTN_ID, false, true, false);
-  matmul2d<desc, execution_simdgroups<4>> op;
-  for (int tt = 0; tt < a.tiles_per_tg; tt++) {
-    const int k0 = (int(tg) * a.tiles_per_tg + tt) * 64;
-    if (k0 >= a.nvirt) break;
-    {  // gather: thread t -> key t/2, 64 dims
-      int kl = t >> 1, part = t & 1, v = k0 + kl;
-      int blk = v < a.nvirt ? blist[v >> 3] : -1;
-      threadgroup uint4* dst = (threadgroup uint4*)(Kg + kl * ATTN_ID + part * 64);
-      if (blk >= 0) {
-        device const uint4* src = (device const uint4*)(ikey + (size_t)(blk * 8 + (v & 7)) * ATTN_ID + part * 64);
-        for (int j = 0; j < 8; j++) dst[j] = src[j];
-      } else {
-        for (int j = 0; j < 8; j++) dst[j] = uint4(0);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    auto cT = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;
-    op.run(tA, tB, cT);
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-      if (cT.is_valid_element(i)) {
-        auto id = cT.get_multidimensional_index(i);
-        T[id[1] * 64 + id[0]] = max(cT[i], 0.0f) * (wraw[id[1]] * (1.0f / 64.0f));
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (t < 64) {
-      float s = 0;
-      for (int h = 0; h < ATTN_IH; h++) s += T[h * 64 + t];
-      const int v = k0 + t;
-      int blk = v < a.nvirt ? blist[v >> 3] : -1;
-      int pos = blk * 8 + (v & 7);
-      const bool valid = blk >= 0 && pos < a.len;
-      float sc = valid ? s : -INFINITY;
-      if (v < a.nvirt) scores[v] = sc;
-      attn_hist_add_score(hist, sc, valid, t);
-    }
-    if (tt + 1 < a.tiles_per_tg && k0 + 64 < a.nvirt) threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
+  attn_idx_score_dec2_list_impl<64, 64, false, false>(qraw, wraw, tab, ikey, scores, blist, hist, a, tg, t,
+                                                      Qs, Kg, T, nullptr);
 }
 
 // Optimized decode candidate-list scorer (layers 24..36): 32-key tiles (4 blocks; grid
@@ -1273,56 +1335,8 @@ kernel void attn_idx_score_dec2_list_opt(device const float* qraw [[buffer(0)]],
     uint4 _align;
   } u;
   threadgroup float ws[ATTN_IH];
-  {
-    float v[32];
-    attn_idx_prep_thread(qraw, tab, a.pos, a.actq, t, v);
-    threadgroup half* d = Qs + (t >> 2) * ATTN_ID + (t & 3) * 32;
-    for (int i = 0; i < 32; i++) d[i] = half(v[i]);
-    if (t < ATTN_IH) ws[t] = wraw[t] * (1.0f / 64.0f);
-  }
-  auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Qs, dextents<int32_t, 2>(ATTN_ID, ATTN_IH));
-  auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(u.Kg, dextents<int32_t, 2>(ATTN_ID, 32));
-  constexpr auto desc = matmul2d_descriptor(ATTN_IH, 32, ATTN_ID, false, true, false);
-  matmul2d<desc, execution_simdgroups<4>> op;
-  for (int tt = 0; tt < a.tiles_per_tg; tt++) {
-    const int k0 = (int(tg) * a.tiles_per_tg + tt) * 32;
-    if (k0 >= a.nvirt) break;
-    {  // gather: thread t -> key t/4, 32 dims (four uint4 loads)
-      int kl = t >> 2, part = t & 3, v = k0 + kl;
-      int blk = v < a.nvirt ? blist[v >> 3] : -1;
-      threadgroup uint4* dst = (threadgroup uint4*)(u.Kg + kl * ATTN_ID + part * 32);
-      if (blk >= 0) {
-        device const uint4* src = (device const uint4*)(ikey + (size_t)(blk * 8 + (v & 7)) * ATTN_ID + part * 32);
-        for (int j = 0; j < 4; j++) dst[j] = src[j];
-      } else {
-        for (int j = 0; j < 4; j++) dst[j] = uint4(0);
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    auto cT = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;
-    op.run(tA, tB, cT);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-      if (cT.is_valid_element(i)) {
-        auto id = cT.get_multidimensional_index(i);
-        u.T[id[1] * 33 + id[0]] = max(cT[i], 0.0f) * ws[id[1]];
-      }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (t < 32) {
-      float s = 0;
-      for (int h = 0; h < ATTN_IH; h++) s += u.T[h * 33 + t];
-      const int v = k0 + t;
-      int blk = v < a.nvirt ? blist[v >> 3] : -1;
-      int pos = blk * 8 + (v & 7);
-      const bool valid = blk >= 0 && pos < a.len;
-      float sc = valid ? s : -INFINITY;
-      if (v < a.nvirt) scores[v] = sc;
-      attn_hist_add_score(hist, sc, valid, t);
-    }
-    if (tt + 1 < a.tiles_per_tg && k0 + 32 < a.nvirt) threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
+  attn_idx_score_dec2_list_impl<32, 33, true, true>(qraw, wraw, tab, ikey, scores, blist, hist, a, tg, t,
+                                                    Qs, u.Kg, u.T, ws);
 }
 
 // ---- Wave 10C: Batched candidate-list verify indexer (layers 24, 28, 32, 36) ----
