@@ -166,6 +166,24 @@ main.nosettings .chat { border-right: none; }
 .msg-thumb:hover { outline: 2px solid var(--ink); outline-offset: -2px; }
 .msg-thumb:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .msg-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.heic-fallback {
+  width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 3px; padding: 6px; background: var(--paper); color: var(--ink); border-radius: 0;
+  text-align: center; font-variant-numeric: tabular-nums; overflow: hidden;
+}
+.heic-fallback[hidden] { display: none; }
+.heic-badge {
+  display: inline-block; background: var(--ink); color: var(--paper); border-radius: 0;
+  padding: 2px 6px; font-size: var(--fs-xs); font-weight: 700; letter-spacing: .12em;
+  text-transform: uppercase; line-height: 1.2;
+}
+.heic-dims, .heic-size {
+  font-size: var(--fs-2xs); line-height: 1.2; max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.heic-dims { color: var(--ink); }
+.heic-size { color: var(--mute); }
+.msg-thumb .heic-fallback-msg { border: var(--hair); }
 .msg .tools { display: flex; flex-wrap: wrap; align-items: stretch; gap: 10px; margin-top: 12px; }
 .msg .tool-group { display: inline-flex; flex-wrap: wrap; align-items: stretch; }
 .msg .tools button { border: var(--hair); background: var(--paper); padding: 4px 10px; min-height: max(28px, var(--target-min)); font-size: var(--fs-xs); cursor: pointer;
@@ -333,6 +351,7 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
 .tile-thumb:hover { outline: 2px solid var(--ink); outline-offset: -2px; }
 .tile-thumb:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .tile-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.tile-thumb .heic-fallback-tile { padding: 18px 6px 6px; }
 .tile-rm {
   position: absolute; top: 0; right: 0; min-width: var(--target-min); min-height: var(--target-min); border: none;
   background: var(--ink); color: var(--paper); font-size: var(--fs-2xs); font-weight: 700;
@@ -449,6 +468,14 @@ form#composer.dragover { outline: 2px solid var(--ink); outline-offset: -4px; ba
   max-width: 100%; max-height: 100%; min-width: 0; min-height: 0; width: auto; height: auto; flex: 0 1 auto;
   object-fit: contain; display: block; border: var(--hair); background: var(--paper);
 }
+.zoom-body img[hidden] { display: none; }
+.zoom-body .heic-fallback-zoom {
+  width: auto; height: auto; min-width: 280px; max-width: 86vw; padding: 28px 32px; gap: 10px;
+  border: var(--hair); background: var(--paper); color: var(--ink);
+}
+.zoom-body .heic-fallback-zoom .heic-badge { font-size: var(--fs-base); padding: 4px 12px; letter-spacing: .16em; }
+.zoom-body .heic-fallback-zoom .heic-meta { font-size: var(--fs-sm); font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--ink); }
+.zoom-body .heic-fallback-zoom .heic-note { font-size: var(--fs-xs); letter-spacing: .06em; text-transform: uppercase; color: var(--mute); }
 
 /* ---------- settings & telemetry sidebar ---------- */
 aside { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
@@ -632,6 +659,9 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   .tile { width: calc(56px + var(--target-min) + 2px); }
   .tile-box { width: 100%; height: 56px; }
   .tile-thumb { width: 56px; height: 100%; }
+  .tile-thumb .heic-fallback-tile { padding: 4px; gap: 0; }
+  .tile-thumb .heic-fallback-tile .heic-dims,
+  .tile-thumb .heic-fallback-tile .heic-size { display: none; }
   .tile-meta { margin-top: 3px; line-height: 1.2; }
   .tile-meta > div:not(.tile-name) { display: none; }
   #text-attachments-bar { padding: 6px 12px; gap: 8px; }
@@ -1082,7 +1112,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
       <span id="zoom-caption"></span>
       <button id="zoom-close" type="button">CLOSE [ESC]</button>
     </div>
-    <div class="zoom-body"><img id="zoom-img" alt="Zoomed image preview"></div>
+    <div class="zoom-body"><img id="zoom-img" alt="Zoomed image preview"><div id="zoom-fallback" class="heic-fallback heic-fallback-zoom" hidden></div></div>
   </div>
 </dialog>
 <script>
@@ -2086,17 +2116,20 @@ function renderTray() {
     budgetEl.textContent = `${totalCount} / ${lim.max_images_per_request} IMG · ${fmtMp(totalPx)} / ${fmtMp(lim.max_request_pixels)} MP` +
       (hist.count > 0 ? ` (${hist.count} CHAT + ${staged.length} STAGED)` : "");
   }
-  const stagedKey = staged.map((img) => `${img.id}:${img.name}:${img.width}x${img.height}:${img.bytes}`).join("|");
+  const stagedKey = staged.map((img) => `${img.id}:${img.name}:${img.width}x${img.height}:${img.bytes}:${img.previewUnsupported ? 1 : 0}`).join("|");
   const tilesEl = $("#tray-tiles");
   if (tilesEl && stagedKey !== lastRenderedStagedKey) {
     lastRenderedStagedKey = stagedKey;
     tilesEl.innerHTML = staged.map((img, idx) => {
       const safeUrl = safeImageFor(img);
       const w = Number(img.width) || 0, h = Number(img.height) || 0;
+      const thumbInner = img.previewUnsupported
+        ? heicFallbackHtml(img, "tile")
+        : `<img src="${esc(safeUrl)}" alt="">`;
       return `<div class="tile" data-staged="${idx}">` +
         `<div class="tile-box">` +
           `<button class="tile-thumb" type="button" data-zoom-staged="${idx}" aria-label="Preview ${esc(img.name || "image")}">` +
-            `<img src="${esc(safeUrl)}" alt="">` +
+            thumbInner +
           `</button>` +
           `<button class="tile-rm" type="button" data-rm-staged="${idx}" aria-label="Remove ${esc(img.name)}">X</button>` +
         `</div>` +
@@ -2106,17 +2139,90 @@ function renderTray() {
   }
   syncComposerState();
 }
+function isHeicImage(img, url) {
+  const mime = img && typeof img.type === "string" ? img.type.toLowerCase() : "";
+  if (mime === "image/heic") return true;
+  const u = typeof url === "string" ? url : (img && typeof img.dataUrl === "string" ? img.dataUrl : "");
+  return /^data:image\/heic;base64,/i.test(u);
+}
+function heicFallbackInnerHtml(img, variant = "tile") {
+  const w = Number(img && img.width) || 0;
+  const h = Number(img && img.height) || 0;
+  const bytes = Number(img && img.bytes) || 0;
+  const dimsText = w > 0 && h > 0 ? `${w}x${h}` : "";
+  const sizeText = bytes > 0 ? fmtBytes(bytes) : "";
+  if (variant === "zoom") {
+    const meta = [dimsText, sizeText].filter(Boolean).join(" · ");
+    return `<span class="heic-badge">HEIC</span>` +
+      `<span class="heic-meta">${esc(meta || "PREVIEW UNAVAILABLE")}</span>` +
+      `<span class="heic-note">BROWSER PREVIEW UNSUPPORTED — WILL SEND TO SERVER</span>`;
+  }
+  return `<span class="heic-badge">HEIC</span>` +
+    (dimsText ? `<span class="heic-dims">${esc(dimsText)}</span>` : "") +
+    (sizeText ? `<span class="heic-size">${esc(sizeText)}</span>` : "");
+}
+function heicFallbackHtml(img, variant = "tile") {
+  return `<span class="heic-fallback heic-fallback-${variant}">${heicFallbackInnerHtml(img, variant)}</span>`;
+}
+function onHeicImgError(e) {
+  const target = e && e.target;
+  if (!target || String(target.tagName || "").toUpperCase() !== "IMG") return;
+  const btn = typeof target.closest === "function" ? target.closest(".tile-thumb, .msg-thumb") : null;
+  if (!btn || !btn.dataset) return;
+  if (btn.dataset.zoomStaged != null) {
+    const img = staged[Number(btn.dataset.zoomStaged)];
+    if (!img || !isHeicImage(img)) return;
+    img.previewUnsupported = true;
+    btn.innerHTML = heicFallbackHtml(img, "tile");
+  } else if (btn.dataset.zoomMsg != null && btn.dataset.zoomImg != null) {
+    const path = getActivePath();
+    const m = path[Number(btn.dataset.zoomMsg)];
+    const img = m && Array.isArray(m.images) ? m.images[Number(btn.dataset.zoomImg)] : null;
+    if (!img || !isHeicImage(img)) return;
+    img.previewUnsupported = true;
+    btn.innerHTML = heicFallbackHtml(img, "msg");
+  }
+}
+function showZoomFallback(img) {
+  const zImg = $("#zoom-img");
+  const zFallback = $("#zoom-fallback");
+  if (zImg) {
+    zImg.onerror = null;
+    zImg.hidden = true;
+    zImg.removeAttribute("src");
+  }
+  if (zFallback) {
+    zFallback.innerHTML = heicFallbackInnerHtml(img, "zoom");
+    zFallback.hidden = false;
+  }
+}
 let zoomReturnEl = null;
 function openZoom(img, triggerEl) {
   const safeUrl = safeImageFor(img);
   if (!safeUrl) return;
   const zImg = $("#zoom-img");
+  const zFallback = $("#zoom-fallback");
   const zCap = $("#zoom-caption");
   const zModal = $("#zoom-modal");
   if (!zImg || !zModal) return;
   zoomReturnEl = triggerEl || document.activeElement || null;
-  zImg.src = safeUrl;
-  zImg.alt = img.name || "Attached image";
+  if (img.previewUnsupported) {
+    showZoomFallback(img);
+  } else {
+    if (zFallback) {
+      zFallback.hidden = true;
+      zFallback.innerHTML = "";
+    }
+    zImg.hidden = false;
+    zImg.onerror = isHeicImage(img, safeUrl)
+      ? () => {
+          img.previewUnsupported = true;
+          showZoomFallback(img);
+        }
+      : null;
+    zImg.src = safeUrl;
+    zImg.alt = img.name || "Attached image";
+  }
   if (zCap) zCap.textContent = `${img.name || "image"} · ${Number(img.width) || 0}x${Number(img.height) || 0} · ${fmtBytes(Number(img.bytes) || 0)}`;
   if (!zModal.open) {
     if (typeof zModal.showModal === "function") zModal.showModal();
@@ -2136,7 +2242,16 @@ function closeZoom() {
 }
 function onZoomClose() {
   const zImg = $("#zoom-img");
-  if (zImg) zImg.removeAttribute("src");
+  if (zImg) {
+    zImg.onerror = null;
+    zImg.removeAttribute("src");
+    zImg.hidden = false;
+  }
+  const zFallback = $("#zoom-fallback");
+  if (zFallback) {
+    zFallback.hidden = true;
+    zFallback.innerHTML = "";
+  }
   const target = zoomReturnEl;
   zoomReturnEl = null;
   if (target && target.isConnected && typeof target.focus === "function") {
@@ -2161,6 +2276,165 @@ function decodeImageDims(dataUrl) {
     im.onerror = () => reject(new Error("unreadable image"));
     im.src = dataUrl;
   });
+}
+const HEIC_VALID_BRANDS = new Set(["heic", "heix", "hevc", "hevx", "mif1", "msf1"]);
+function parseHeicDims(input) {
+  let bytes;
+  if (input instanceof Uint8Array) {
+    bytes = input;
+  } else if (typeof input === "string") {
+    const comma = input.indexOf(",");
+    const b64 = comma >= 0 ? input.slice(comma + 1) : input;
+    if (!b64) return null;
+    let bin;
+    try {
+      bin = atob(b64);
+    } catch {
+      return null;
+    }
+    bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  } else {
+    return null;
+  }
+  const len = bytes.length;
+  if (len < 12) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, len);
+  const fourcc = (pos) => String.fromCharCode(bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]);
+  const readBox = (offset, end) => {
+    if (offset + 8 > end) return null;
+    const size32 = view.getUint32(offset);
+    const type = fourcc(offset + 4);
+    let headerSize = 8;
+    let boxEnd;
+    if (size32 === 0) {
+      boxEnd = end;
+    } else if (size32 === 1) {
+      if (offset + 16 > end) return null;
+      const hi = view.getUint32(offset + 8);
+      const lo = view.getUint32(offset + 12);
+      if (hi > 0x1fffff) return null;
+      const size64 = hi * 4294967296 + lo;
+      if (size64 < 16) return null;
+      headerSize = 16;
+      boxEnd = offset + size64;
+    } else {
+      if (size32 < 8) return null;
+      boxEnd = offset + size32;
+    }
+    if (boxEnd <= offset || boxEnd > end) return null;
+    return { type, start: offset + headerSize, end: boxEnd };
+  };
+
+  let hasValidBrand = false;
+  let metaBox = null;
+  for (let off = 0; off + 8 <= len; ) {
+    const box = readBox(off, len);
+    if (!box) break;
+    if (box.type === "ftyp" && box.start + 8 <= box.end) {
+      const major = fourcc(box.start);
+      if (HEIC_VALID_BRANDS.has(major)) hasValidBrand = true;
+      for (let p = box.start + 8; !hasValidBrand && p + 4 <= box.end; p += 4) {
+        if (HEIC_VALID_BRANDS.has(fourcc(p))) hasValidBrand = true;
+      }
+    } else if (box.type === "meta" && !metaBox) {
+      metaBox = box;
+    }
+    off = box.end;
+  }
+  if (!hasValidBrand || !metaBox) return null;
+  if (metaBox.start + 4 > metaBox.end) return null;
+
+  let primaryItemId = null;
+  let iprpBox = null;
+  for (let off = metaBox.start + 4; off + 8 <= metaBox.end; ) {
+    const box = readBox(off, metaBox.end);
+    if (!box) break;
+    if (box.type === "pitm" && box.start + 4 <= box.end) {
+      const ver = bytes[box.start];
+      if (ver === 0 && box.start + 6 <= box.end) {
+        primaryItemId = view.getUint16(box.start + 4);
+      } else if (ver >= 1 && box.start + 8 <= box.end) {
+        primaryItemId = view.getUint32(box.start + 4);
+      }
+    } else if (box.type === "iprp" && !iprpBox) {
+      iprpBox = box;
+    }
+    off = box.end;
+  }
+  if (!iprpBox) return null;
+
+  const props = []; // 1-indexed via props[idx - 1]
+  let firstIspe = null;
+  let firstIrot = null;
+  const ipmaBoxes = [];
+  for (let off = iprpBox.start; off + 8 <= iprpBox.end; ) {
+    const box = readBox(off, iprpBox.end);
+    if (!box) break;
+    if (box.type === "ipco") {
+      for (let pOff = box.start; pOff + 8 <= box.end; ) {
+        const pBox = readBox(pOff, box.end);
+        if (!pBox) break;
+        let prop = { type: pBox.type };
+        if (pBox.type === "ispe" && pBox.start + 12 <= pBox.end) {
+          const width = view.getUint32(pBox.start + 4);
+          const height = view.getUint32(pBox.start + 8);
+          prop = { type: "ispe", width, height };
+          if (!firstIspe && width > 0 && height > 0) firstIspe = prop;
+        } else if (pBox.type === "irot" && pBox.start + 1 <= pBox.end) {
+          const angle = bytes[pBox.start] & 0x03;
+          prop = { type: "irot", angle };
+          if (firstIrot === null) firstIrot = angle;
+        }
+        props.push(prop);
+        pOff = pBox.end;
+      }
+    } else if (box.type === "ipma") {
+      ipmaBoxes.push(box);
+    }
+    off = box.end;
+  }
+
+  let chosenIspe = null;
+  let chosenIrot = null;
+  if (primaryItemId !== null && ipmaBoxes.length) {
+    for (const ipma of ipmaBoxes) {
+      if (ipma.start + 8 > ipma.end) continue;
+      const ver = bytes[ipma.start];
+      const flags = (bytes[ipma.start + 1] << 16) | (bytes[ipma.start + 2] << 8) | bytes[ipma.start + 3];
+      const entryCount = view.getUint32(ipma.start + 4);
+      let pos = ipma.start + 8;
+      const idSize = ver < 1 ? 2 : 4;
+      const propRefSize = (flags & 1) ? 2 : 1;
+      for (let e = 0; e < entryCount && pos + idSize + 1 <= ipma.end; e++) {
+        const itemId = ver < 1 ? view.getUint16(pos) : view.getUint32(pos);
+        pos += idSize;
+        const assocCount = bytes[pos++];
+        if (pos + assocCount * propRefSize > ipma.end) break;
+        if (itemId === primaryItemId) {
+          for (let a = 0; a < assocCount; a++) {
+            const propIdx = propRefSize === 2 ? (view.getUint16(pos) & 0x7fff) : (bytes[pos] & 0x7f);
+            pos += propRefSize;
+            const p = propIdx > 0 ? props[propIdx - 1] : null;
+            if (!p) continue;
+            if (p.type === "ispe" && p.width > 0 && p.height > 0 && !chosenIspe) chosenIspe = p;
+            else if (p.type === "irot" && chosenIrot === null) chosenIrot = p.angle;
+          }
+        } else {
+          pos += assocCount * propRefSize;
+        }
+      }
+    }
+  }
+
+  const ispe = chosenIspe || firstIspe;
+  if (!ispe || ispe.width <= 0 || ispe.height <= 0) return null;
+  const irot = chosenIspe ? chosenIrot : firstIrot;
+  const swap = irot === 1 || irot === 3;
+  return {
+    width: swap ? ispe.height : ispe.width,
+    height: swap ? ispe.width : ispe.height,
+  };
 }
 async function addImageFiles(fileList) {
   const files = Array.from(fileList || []);
@@ -2195,11 +2469,21 @@ async function addImageFiles(fileList) {
       errs.push(`${name}: MAX ${lim.max_images_per_request} IMAGES PER REQUEST EXCEEDED`);
       continue;
     }
-    let dataUrl, dims;
+    let dataUrl, dims, previewUnsupported = false;
     try {
       dataUrl = normalizeImageDataUrl(await readFileAsDataUrl(file), mime);
       if (!safeImageUrl(dataUrl)) throw new Error("invalid image data URL");
-      dims = await decodeImageDims(dataUrl);
+      try {
+        dims = await decodeImageDims(dataUrl);
+      } catch (decodeErr) {
+        if (mime === "image/heic") {
+          dims = parseHeicDims(dataUrl);
+          if (!dims) throw decodeErr;
+          previewUnsupported = true;
+        } else {
+          throw decodeErr;
+        }
+      }
     } catch {
       errs.push(`${name}: FAILED TO DECODE IMAGE`);
       continue;
@@ -2222,6 +2506,7 @@ async function addImageFiles(fileList) {
       continue;
     }
     const candidate = { id: nextImgId++, name, type: mime, bytes: file.size, width: dims.width, height: dims.height, dataUrl };
+    if (previewUnsupported) candidate.previewUnsupported = true;
     safeImageUrlCache.set(candidate, { dataUrl, safeUrl: dataUrl });
     const estBytes = baseBytes + dataUrl.length + 64;
     if (estBytes > lim.max_body_bytes) {
@@ -2360,6 +2645,7 @@ function sanitizeNodeData(raw) {
           height: Number(img.height) || 0,
           dataUrl,
         };
+        if (img.previewUnsupported) clean.previewUnsupported = true;
         safeImageUrlCache.set(clean, { dataUrl, safeUrl: dataUrl });
         return clean;
       });
@@ -3583,7 +3869,9 @@ function createMsgNode(m, idx, live, isLatest = false, path = getActivePath(), r
       if (validImgs.length) {
         html += `<div class="msg-imgs">` + validImgs.map(({ img, j, url }) =>
           `<button class="msg-thumb" type="button" data-zoom-msg="${idx}" data-zoom-img="${j}" title="${esc(img.name || "image")} (${Number(img.width) || 0}x${Number(img.height) || 0})">` +
-            `<img src="${esc(url)}" alt="${esc(img.name || "attached image")}">` +
+            (img.previewUnsupported
+              ? heicFallbackHtml(img, "msg")
+              : `<img src="${esc(url)}" alt="${esc(img.name || "attached image")}">`) +
           `</button>`
         ).join("") + `</div>`;
       }
@@ -4147,6 +4435,7 @@ function flashCopyState(btn, ok, idleLabel) {
   }, 900);
 }
 
+$("#log").addEventListener("error", onHeicImgError, true);
 $("#log").addEventListener("click", async (e) => {
   const z = e.target.closest("[data-zoom-msg]");
   if (z && z.dataset && z.dataset.zoomMsg != null) {
@@ -4375,6 +4664,7 @@ $("#log").addEventListener("click", async (e) => {
 });
 
 if ($("#tray-tiles")) {
+  $("#tray-tiles").addEventListener("error", onHeicImgError, true);
   $("#tray-tiles").addEventListener("click", (e) => {
     const rm = e.target.closest("[data-rm-staged]");
     if (rm && rm.dataset && rm.dataset.rmStaged != null) {
