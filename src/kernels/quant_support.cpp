@@ -1,9 +1,78 @@
-// Portable CPU-side quantization capability predicates and shared kernel-name lookup helpers.
+// Portable CPU-side quantization capability predicates, tile-override parsers, and shared kernel-name lookup helpers.
 #include "kernels/quant.hpp"
-#include <algorithm>
+#include "kernels/quant_support.hpp"
 #include "core/env.hpp"
 
+#include <algorithm>
+#include <charconv>
+#include <string_view>
+
+#include <cerrno>
+#include <cstdlib>
+#include <string>
+
 namespace ms::q {
+
+namespace {
+
+void skip_ws(std::string_view& sv) {
+  while (!sv.empty() &&
+         (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\n' ||
+          sv.front() == '\r' || sv.front() == '\v' || sv.front() == '\f')) {
+    sv.remove_prefix(1);
+  }
+}
+
+bool consume_literal(std::string_view& sv, std::string_view lit) {
+  if (!sv.starts_with(lit)) return false;
+  sv.remove_prefix(lit.size());
+  return true;
+}
+
+bool parse_int(std::string_view& sv, int& out) {
+  skip_ws(sv);
+  int val = 0;
+  const char* begin = sv.data();
+  const char* end = begin + sv.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, val);
+  if (ec != std::errc{}) return false;
+  sv.remove_prefix(static_cast<size_t>(ptr - begin));
+  out = val;
+  return true;
+}
+
+}  // namespace
+
+bool parse_mm_tile(std::string_view sv, MmTile& out) {
+  int tm = 0, tn = 0, nbuf = 0;
+  if (!parse_int(sv, tm) || !consume_literal(sv, "x") || !parse_int(sv, tn) ||
+      !consume_literal(sv, "_b") || !parse_int(sv, nbuf)) {
+    return false;
+  }
+  int nsg = (tm == 128 && tn == 128) ? 8 : 4;
+  if (consume_literal(sv, "_s")) {
+    int sg = 0;
+    if (!parse_int(sv, sg)) return false;
+    nsg = sg;
+  }
+  skip_ws(sv);
+  if (!sv.empty()) return false;
+  out = MmTile{tm, tn, nsg, nbuf};
+  return true;
+}
+
+bool parse_moe_rk(std::string_view sv, MoeRKern& out) {
+  int tm = 0, tn = 0, tk = 0, nsg = 0;
+  if (!parse_int(sv, tm) || !consume_literal(sv, "x") || !parse_int(sv, tn) ||
+      !consume_literal(sv, "k") || !parse_int(sv, tk) ||
+      !consume_literal(sv, "s") || !parse_int(sv, nsg)) {
+    return false;
+  }
+  skip_ws(sv);
+  if (!sv.empty()) return false;
+  out = MoeRKern{tm, tn, tk, nsg};
+  return true;
+}
 
 namespace detail {
 
@@ -137,5 +206,29 @@ bool matmul_supported(QType t) { return detail::kname(t) != nullptr && t != QTyp
 bool moe_routed_supported(QType t) { return detail::moe_routed_name(t) != nullptr && detail::mm_moe_name(t) != nullptr; }
 
 bool moe_shared_supported(QType t) { return detail::moe_shared_name(t) != nullptr && detail::mm_moe_name(t) != nullptr; }
+
+bool moe_gu_um8_from_env(bool dflt) {
+  const char* v = std::getenv("MACSEEK_MOE_GU_UM8");
+  if (!v || !*v) return dflt;
+  errno = 0;
+  char* end = nullptr;
+  long parsed = std::strtol(v, &end, 10);
+  if (errno == ERANGE || end == v || *end != '\0') return dflt;
+  return parsed != 0;
+}
+
+bool moe_verify_use_um8(int n, bool um8_enabled) {
+  return um8_enabled && n >= 5;
+}
+
+bool moe_verify_use_um8_tile(int n, uint32_t nu, bool um8_enabled) {
+  return moe_verify_use_um8(n, um8_enabled) && nu >= 5u;
+}
+
+std::string moe_verify_um_kernel_name(QType t, bool mt8) {
+  const char* r_gu = detail::moe_routed_name(t);
+  if (!r_gu) return {};
+  return std::string(mt8 ? "q_moe_gu_t_r_uM8_" : "q_moe_gu_t_r_uM_") + r_gu + "_r1";
+}
 
 }  // namespace ms::q

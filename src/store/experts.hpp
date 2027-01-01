@@ -17,15 +17,20 @@
 // `encodeWaitForEvent:io_event value:lease.ticket` and be committed before the reads finish.
 #include "core/metal.hpp"
 #include "gguf/gguf.hpp"
+#include "store/prefetch_policy.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -167,6 +172,32 @@ inline void partition_arena_equal_split(std::vector<ExpertClassInfo>& classes, i
   }
 }
 
+// Parse routing statistics file (nl lines of ne non-negative finite demand access counts). Pure C++, no Metal deps.
+inline bool parse_routing_stats(const std::string& path, int nl, int ne, std::vector<double>& out) {
+  if (nl <= 0 || ne <= 0 || (uint64_t)nl > (uint64_t)std::numeric_limits<int>::max() / (uint64_t)ne) {
+    out.clear();
+    return false;
+  }
+  std::ifstream in(path);
+  if (!in) return false;
+  std::vector<double> tmp((size_t)nl * (size_t)ne, 0.0);
+  std::string line;
+  int l = 0;
+  while (std::getline(in, line) && l < nl) {
+    if (line.empty() || line[0] == '#') continue;
+    std::istringstream ss(line);
+    for (int e = 0; e < ne; e++) {
+      double v = 0.0;
+      if (!(ss >> v) || !std::isfinite(v) || v < 0.0) return false;
+      tmp[(size_t)l * (size_t)ne + (size_t)e] = v;
+    }
+    l++;
+  }
+  if (l != nl) return false;
+  out.swap(tmp);
+  return true;
+}
+
 enum class PolicyKind { LRU, LFU, Static };
 const char* policy_name(PolicyKind k);
 
@@ -206,6 +237,12 @@ struct ExpertCacheOptions {
   bool dry_io = false;              // policy simulation: no reads, slots become ready immediately
   bool prefault = true;             // touch every arena page at startup (parallel): no zero-fill faults on the miss
                                     // path (~2 µs per 16 KiB page = ~1 ms per expert otherwise); env MACSEEK_ARENA_PREFAULT
+  bool prefault_async = false;      // opt-in: prefault only a sync low-index prefix at startup and fault tail free
+                                    // slots in background workers (0 = default legacy sync full prefault);
+                                    // env MACSEEK_ARENA_PREFAULT_ASYNC
+  size_t prefault_sync_bytes = 512ull << 20;  // sync prefix byte budget across classes; env MACSEEK_ARENA_PREFAULT_SYNC_MB
+  int prefault_threads = 2;         // low-priority background prefault workers (1..8); env MACSEEK_ARENA_PREFAULT_THREADS
+  uint64_t prefault_headroom_bytes = 3ull << 30;  // halt background prefault if available RAM drops below headroom; env MACSEEK_HEADROOM_GB
   bool wire = false;                // mlock the arena at startup (implies prefault; never compressed/paged out);
                                     // env MACSEEK_ARENA_MLOCK=1. Recommended in production once sized by memguard
   double class_slack_pct = 0.0;     // coalesce size classes within this % of slot bytes (0 = exact per-type classes;
@@ -280,7 +317,9 @@ class ExpertCache {
   void record_weights(int layer, const int* counts, int n_exp);
   // Prefetch: low-priority loads for absent experts (skipped if no evictable slot). Returns number issued.
   // If max_issue > 0, stops after issuing at most max_issue new SSD reads (already-resident experts don't count).
-  int prefetch(int layer, const int* ids, int n, int max_issue = 0);
+  // Mode selects speculative decode/verify throttling (default) vs prefill bulk lookahead.
+  int prefetch(int layer, const int* ids, int n, int max_issue = 0,
+               PrefetchMode mode = PrefetchMode::Speculative);
   // Cancel still-loading speculative prefetches for `layer` that were NOT used by demand ensure(). Returns count.
   int cancel_unused_prefetches(int layer);
   // Adjust eviction policy's per-layer access weight (stall-weighted LFU).
@@ -340,11 +379,11 @@ class ExpertCache {
   void evict_locked(int s);
   void load_locked(int s, uint32_t key, int prio);
   void flush_submits(uint64_t batch_id = 0);   // submit requests queued by load_locked (call after dropping mu_)
-  void on_loaded(int s, uint64_t bytes);
+  void on_loaded(int s, uint64_t bytes, int errors);
   ExpertView view_locked(int s) const;
   void release_slots(const std::vector<int>& slots);
   void complete_tickets_locked();
-  uint32_t key(int layer, int e) const { return (uint32_t)(layer * L_.n_experts + e); }
+  uint32_t key(int layer, int e) const { return (uint32_t)((uint64_t)layer * (uint64_t)L_.n_experts + (uint64_t)e); }
 
   ExpertLayout L_;
   ExpertCacheOptions o_;

@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -38,11 +39,6 @@ bool parse_exact_int(std::string_view s, T& out) {
   if (ec != std::errc{} || ptr != s.data() + s.size()) return false;
   out = v;
   return true;
-}
-
-int parse_int_or(std::string_view s, int fallback) {
-  int v = fallback;
-  return parse_exact_int(s, v) ? v : fallback;
 }
 
 bool read_file(const std::string& path, std::string& out) {
@@ -110,7 +106,12 @@ int cmd_tokenize(const cli::ParsedArgs& a) {
   auto tk = load_tok(a);
   const bool special = !a.flag("--no-parse-special");
   if (a.has("--bench")) {
-    int n = parse_int_or(a.get("--bench"), 0);
+    int n = 1;
+    std::string parse_err;
+    if (!cli::parse_opt_int(a, "--bench", 1, n, 0, std::numeric_limits<int>::max(), &parse_err)) {
+      fprintf(stderr, "error: %s\n", parse_err.c_str());
+      return 2;
+    }
     double best = 1e30;
     size_t nt = 0;
     for (int i = 0; i < std::max(1, n); i++) {
@@ -145,16 +146,10 @@ int cmd_detok(const cli::ParsedArgs& a) {
     for (auto& p : a.pos) src += p + " ";
   }
   std::vector<int32_t> ids;
-  const char* p = src.c_str();
-  while (*p) {
-    if ((*p >= '0' && *p <= '9') || *p == '-') {
-      char* e;
-      long v = strtol(p, &e, 10);
-      ids.push_back((int32_t)v);
-      p = e;
-    } else {
-      p++;
-    }
+  std::string parse_err;
+  if (!cli::parse_token_ids(src, ids, &parse_err)) {
+    fprintf(stderr, "error: %s\n", parse_err.c_str());
+    return 2;
   }
   auto tk = load_tok(a);
   const bool special = !a.flag("--no-special");
@@ -240,6 +235,19 @@ void on_signal(int sig) {
 }
 
 int cmd_serve(const cli::ParsedArgs& a) {
+  server::ServerConfig cfg;
+  cfg.host = a.get("--host", "127.0.0.1");
+  std::string parse_err;
+  if (!cli::parse_opt_int(a, "--port", 8080, cfg.port, 0, 65535, &parse_err)) {
+    fprintf(stderr, "error: %s\n", parse_err.c_str());
+    return 2;
+  }
+  if (a.has("--max-tokens") &&
+      !cli::parse_opt_int(a, "--max-tokens", cfg.default_max_tokens, cfg.default_max_tokens, 1,
+                          std::numeric_limits<int>::max(), &parse_err)) {
+    fprintf(stderr, "error: %s\n", parse_err.c_str());
+    return 2;
+  }
   cli::apply_serve_env(a);
   auto tk = load_tok(a);
   std::unique_ptr<server::Backend> backend;
@@ -248,10 +256,6 @@ int cmd_serve(const cli::ParsedArgs& a) {
   } else {
     backend = ms::make_model_backend(*tk, a.get("--model-id", "deepseek-v4.1-flash"));
   }
-  server::ServerConfig cfg;
-  cfg.host = a.get("--host", "127.0.0.1");
-  cfg.port = parse_int_or(a.get("--port", "8080"), 0);
-  if (a.has("--max-tokens")) cfg.default_max_tokens = parse_int_or(a.get("--max-tokens"), 0);
   if (a.has("--api-key")) {
     cfg.api_key = a.get("--api-key");
   } else if (const char* env_key = getenv("MACSEEK_API_KEY")) {

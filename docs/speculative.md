@@ -48,7 +48,9 @@ the exact per-(row, token) accumulation order of `n=1`:
   with zero barriers, matching `q_mv`'s exact `ks` reduction order; `QB_Q5K` uses `half4` unpack).
 - **Routed MoE gate+up (`q_moe_gu_t_r_{u1,u2,uM}`):** 0-ULP bit-exact `IQ1_S` / `IQ2_XXS` `dot_b` with **3-way
   GPU-indirect deduplication** (`u1` single-use, `u2_r2` 2-use with `#pragma clang loop unroll(disable)` + single-`Block`
-  unpack, `uM3+` 3+-use). Deduplicated experts are read and decoded once across tokens (`0/20480` bit-exact in `test_quant_moe`).
+  unpack, `uM3+` 3+-use on the `MT=4` tile, plus opt-in `MACSEEK_MOE_GU_UM8=1` routing `nu >= 5` experts to the
+  single-pass `uM8` `MT=8` tile). Deduplicated experts are read and decoded once across tokens (`0/20480` bit-exact in
+  `test_quant_moe`).
 - **Routed MoE down (`q_moe_down_t_r_b`):** 4-row `RawHdr` hoisting (`QB_IQ1S_T` / `QB_IQ2XXS_T`, 0 B TG mem), preserving
   exact per-token expert-slot accumulation order.
 - **Hyper-connections & router:** L2-co-scheduled `arch_hc_step_n` across all `n` tokens on the same chunk; exact BF16
@@ -97,6 +99,8 @@ All runs `swap_grew=false`, 100% bit-exact vs `n=1`:
 - `MACSEEK_SPEC_RAW_CAL=1` (default; accumulate raw pre-calibration probabilities in per-tier calibration; set `0` to use calibrated probabilities)
 - `MACSEEK_SPEC_WARMUP_STEPS=4` (default; minimum `K=1` steps before locking per-`K` cost EMA entries and enabling >25% `K=1` drift rescaling; set `0` for immediate lock)
 - `MACSEEK_SPEC_RESET_TIER_ON_SYNC=1` (default; reset per-tier acceptance calibration priors on `SpecDrafter::sync_prompt`; set `0` to retain prior-turn calibration)
+- `MACSEEK_SPEC_ADAPT=0` (default, opt-in; set `1` to enable per-request adaptive gating: a rolling window of the last 8 spec verify steps, >=6 samples, disables speculation for the rest of the request when >20% slower in ms/token than the measured `K=1` decode baseline)
+- `MACSEEK_SPEC_ADAPT_WARM=2` (default when `MACSEEK_SPEC_ADAPT=1`; number of timed `K=1` baseline samples after the cold first decode step, clamped `0..8`; `0` disables gating)
 - `MACSEEK_VERIFY_2CB=1` (2-CB progressive verify encoding)
 - `MACSEEK_VERIFY_TWOPHASE=1` (Two-Phase `GU-first` verify I/O)
 - `MACSEEK_VERIFY_LATE_PF=1` (overlap `prefetch_next_n` with GPU `RoutedGu`)

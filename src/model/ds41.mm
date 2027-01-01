@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <sys/stat.h>
 #include <thread>
 #include <type_traits>
 
@@ -139,8 +140,8 @@ struct Model::Impl {
     Buffer kv_stage;     // half [40][8][512]
     Buffer moe_scratch;  // float [8 * 7 * 2304]
     Buffer ptr_tbl;      // [40] x 4096 B (each: n*6 QDecPtr = 1152 B max)
-    Buffer uniq_tbl;     // [40] x 8192 B ([0..47] u1, [48..71] uM, [72..95] u2, [96..111] u3+)
-    Buffer ind_tbl;      // [40] x 64 B (four MTLDispatchThreadgroupsIndirectArguments: u1, uM, u2, u3+)
+    Buffer uniq_tbl;     // [40] x 8192 B ([0..47] u1, [48..71] uM, [72..95] u2, [96..111] u3+, [112..135] u5+)
+    Buffer ind_tbl;      // [40] x 64 B (five MTLDispatchThreadgroupsIndirectArguments: u1, uM, u2, u3+, u5+)
     Buffer logits;       // float [8][vocab]
     Buffer arg, arg_val; // uint32 [8], float [8]
     std::vector<char> cst_bak[4];
@@ -191,13 +192,26 @@ struct Model::Impl {
 static W wt(const Weights& w, const std::string& name) {
   const WTensor* t = w.find(name);
   if (!t) return W{};
+  if (t->n_dims < 1 || t->n_dims > 4 || t->ne[0] <= 0 || t->ne[0] > std::numeric_limits<int>::max()) {
+    fprintf(stderr, "macseek: invalid tensor '%s' dims (n_dims=%d, ne[0]=%lld)\n",
+            name.c_str(), t->n_dims, (long long)t->ne[0]);
+    abort();
+  }
   W r; r.b = t->buf; r.t = (QType)(int)t->type;
   r.cols = (int)t->ne[0];
   // GGUF stores tensors contiguously with ne[0] fastest. Block-diagonal weights (attn_output_a) are 3D
   // [cols][rows_per_group][groups] and are consumed as one flat [groups*rows_per_group][cols] matrix with the
   // group count passed by the caller; the logical row count is therefore the product of the outer dimensions.
   int64_t rows = 1;
-  for (int i = 1; i < t->n_dims; i++) rows *= (int64_t)t->ne[i];
+  for (int i = 1; i < t->n_dims; i++) {
+    const int64_t d = (int64_t)t->ne[i];
+    if (d <= 0 || rows > std::numeric_limits<int>::max() / d) {
+      fprintf(stderr, "macseek: invalid tensor '%s' outer dim %d (%lld, rows=%lld)\n",
+              name.c_str(), i, (long long)d, (long long)rows);
+      abort();
+    }
+    rows *= d;
+  }
   r.rows = (int)rows;
   return r;
 }
@@ -308,8 +322,15 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
   P.head = wt(*w_, "output.weight");
   {  // attn_kv.metal reads indexer.attn_k as raw BF16 [128][512]; dequantize Q8_0 / F16 / F32 GGUF tensors once at load
     int need = 0;
-    for (int l = 0; l < cfg_.n_layers; l++)
-      if (P.L[l].idx_k && P.L[l].idx_k.t != QType::BF16) need++;
+    for (int l = 0; l < cfg_.n_layers; l++) {
+      const W& ik = P.L[l].idx_k;
+      if (!ik) continue;
+      if (ik.rows != 128 || ik.cols != 512) {
+        fprintf(stderr, "macseek: unexpected indexer.attn_k shape [%d, %d]\n", ik.rows, ik.cols);
+        abort();
+      }
+      if (ik.t != QType::BF16) need++;
+    }
     if (need > 0) {
       const size_t n_el = 128ull * 512ull;
       Buffer all = d.alloc(n_el * 2 * (size_t)need, "idx_k_bf16");
@@ -317,10 +338,6 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
       for (int l = 0; l < cfg_.n_layers; l++) {
         W& ik = P.L[l].idx_k;
         if (!ik || ik.t == QType::BF16) continue;
-        if (ik.rows != 128 || ik.cols != 512) {
-          fprintf(stderr, "macseek: unexpected indexer.attn_k shape [%d, %d]\n", ik.rows, ik.cols);
-          abort();
-        }
         uint16_t* dst = (uint16_t*)all.cpu() + (size_t)slot * n_el;
         normalize_idx_k_bf16(ik.t, ik.b.cpu(), dst);
         ik.b = all.sub((size_t)slot * n_el * 2, n_el * 2);
@@ -435,7 +452,7 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
 
   // engram hashing
   const TensorInfo& pe = (engram_g_ ? *engram_g_ : *g_).at("per_layer_token_embd.weight");
-  if (pe.n_dims != 2 || pe.ne[1] <= 0) {
+  if (pe.n_dims != 2 || pe.ne[0] != 256 || pe.ne[1] <= 0) {
     fprintf(stderr, "macseek: invalid per_layer_token_embd.weight shape (%dD [%lld, %lld])\n",
             pe.n_dims, (long long)pe.ne[0], (long long)pe.ne[1]);
     abort();
@@ -546,6 +563,11 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
 
   // expert cache last: size dynamically from host MemStatus, Metal recommendedMaxWorkingSetSize, and model working set
   ExpertLayout layout = ExpertLayout::from_gguf(*g_);
+  if (layout.n_layers != cfg_.n_layers || layout.n_experts != cfg_.n_experts) {
+    fprintf(stderr, "macseek: expert layout mismatch (%d layers x %d experts, expected %d x %d)\n",
+            layout.n_layers, layout.n_experts, cfg_.n_layers, cfg_.n_experts);
+    abort();
+  }
   ExpertCacheOptions co = ExpertCacheOptions::from_env();
   const uint64_t rec_ws = (uint64_t)d.recommended_working_set();
   const uint64_t model_ws = layout.coalesced_working_set_bytes(co.class_slack_pct);
@@ -578,8 +600,8 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
   if (o.verbose || arena == 0) {
     fprintf(stderr,
             "macseek: budget (%s): metal_ws %.2f GiB | gpu_budget %.2f GiB | model_ws %.2f GiB | arena %.2f GiB\n",
-            breq.auto_arena ? "auto" : "legacy", rec_ws / 1073741824.0, budget.gpu_budget / 1073741824.0,
-            model_ws / 1073741824.0, arena / 1073741824.0);
+            breq.auto_arena ? "auto, MACSEEK_AUTO_ARENA=1" : "legacy, default", rec_ws / 1073741824.0,
+            budget.gpu_budget / 1073741824.0, model_ws / 1073741824.0, arena / 1073741824.0);
   }
   co.arena_bytes = arena;
   cache_ = std::make_unique<ExpertCache>(layout, co);
@@ -1106,7 +1128,12 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       if (idxsrc) linear(E, L.idx_qb, P.qrn, P.iq, n);
       E.barrier();
     }
-    attn::LayerIO io; io.layer = l; io.q = P.q; io.kv = P.kv; io.kv_norm = L.kv_norm.b; io.sinks = L.sinks.b; io.out = P.aout;
+    const bool direct_attn_f16 = use_direct_attn_f16(pf_fuse, n, mvn_max(), attn::pf_folded_active(P.ast, n),
+                                                     o_.actq_out, dbg_pf_on);
+    const Buffer aout_f16 = P.aout.sub(0, (size_t)n * 32768 * 2);
+    attn::LayerIO io; io.layer = l; io.q = P.q; io.kv = P.kv; io.kv_norm = L.kv_norm.b; io.sinks = L.sinks.b;
+    io.out = direct_attn_f16 ? aout_f16 : P.aout;
+    io.out_f16 = direct_attn_f16;
     if (kvsrc) { io.c_kv = P.ckv; io.c_gate = L.c_gate ? P.cgate : Buffer{}; io.c_norm = L.c_norm.b; io.idx_wk = L.idx_k.b; io.idx_knorm = L.idx_knorm.b; }
     if (idxsrc) { io.idx_q = P.iq; io.idx_w = P.iw; }
     dbg_pt(E, l, 1, P.q, 32768); dbg_pt(E, l, 2, P.kv, 512);
@@ -1122,12 +1149,15 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       E.barrier();
       linear(E, L.o_b, oa_use, P.sub, n); E.barrier();
     } else if (pf_fuse.woa) {
-      q::encode_f32_to_f16(E, P.aout, P.aout16, (size_t)n * 32768); E.barrier();
+      const Buffer aout16_use = direct_attn_f16 ? aout_f16 : P.aout16;
+      if (!direct_attn_f16) {
+        q::encode_f32_to_f16(E, P.aout, P.aout16, (size_t)n * 32768); E.barrier();
+      }
       const size_t rb = (size_t)L.o_a.b.size / 8192;  // bytes per weight row
       q::MatmulHItem grp_c[8];
       for (int g = 0; g < 8; g++)
         grp_c[g] = {L.o_a.t, L.o_a.b.sub((size_t)g * 1024 * rb, 1024 * rb), 1024, 4096,
-                    P.aout16.sub((size_t)g * 4096 * 2, (size_t)n * 32768 * 2 - (size_t)g * 4096 * 2),
+                    aout16_use.sub((size_t)g * 4096 * 2, (size_t)n * 32768 * 2 - (size_t)g * 4096 * 2),
                     oa_use.sub((size_t)g * 1024 * 2, (size_t)n * 8192 * 2 - (size_t)g * 1024 * 2),
                     false, 32768, 8192, true};
       q::encode_matmul_h_batch(E, grp_c, 8, n);
@@ -1153,10 +1183,15 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     }
     dbg_pt(E, l, 7, P.sub, 5120);
     // ---- hyper-connection boundary into the FFN ----
+    const bool direct_ffn_f16 = use_direct_ffn_f16(pf_fuse, dec, n, mvn_max(), dbg_pf_on, dbg_pf_on);
+    const Buffer x_f16 = P.x.sub(0, (size_t)n * 5120 * 2);
     {
       arch::HcStep a; a.h_in = h; a.h_out = h; a.x_sub = P.sub; a.mix_prev = P.mixA;
       a.fn = L.hc_ffn_fn.b; a.scale = L.hc_ffn_scale.b; a.base = L.hc_ffn_base.b; a.mix_out = P.mixF;
-      a.norm_w = L.ffn_norm.b; a.x_out = P.x; a.n = n;
+      a.norm_w = L.ffn_norm.b;
+      if (direct_ffn_f16) { a.x_out = Buffer{}; a.x_out16 = x_f16; }
+      else { a.x_out = P.x; }
+      a.n = n;
       arch::encode_hc_step(E, a, P.asc); E.barrier();
     }
     // ---- router ----
@@ -1175,10 +1210,12 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     else {
       const bool do_pf_pred = pf_pred && n >= pf_prefetch_min && l + 1 < cfg_.n_layers;
       if (pf_fuse.router && n > mvn_max()) {
-        // Convert P.x once into dead P.aout scratch and share across L.gate_inp and P.L[l+1].gate_inp.
-        const Buffer x16 = P.aout.sub(0, (size_t)n * 5120 * 2);
-        q::encode_f32_to_f16(E, P.x, x16, (size_t)n * 5120);
-        E.barrier();
+        // When direct_ffn_f16 ran, P.x already holds F16; otherwise convert P.x once into dead P.aout scratch.
+        const Buffer x16 = direct_ffn_f16 ? x_f16 : P.aout.sub(0, (size_t)n * 5120 * 2);
+        if (!direct_ffn_f16) {
+          q::encode_f32_to_f16(E, P.x, x16, (size_t)n * 5120);
+          E.barrier();
+        }
         q::MatmulHItem grp_r[2];
         int nr = 0;
         grp_r[nr++] = {L.gate_inp.t, L.gate_inp.b, L.gate_inp.rows, L.gate_inp.cols, x16, P.rlog};
@@ -1621,8 +1658,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     // prefill: start streaming layer 0's first `pf_lead` experts while layer 0 attention runs; later layers are
     // prefetched right after layer l's last MoE group is ensured (below) so l+1 never evicts l's own experts.
     if (!dec && n >= pf_prefetch_min) {
-      if (l == 0) cache_->prefetch(0, all_ids.data(), std::min(384, pf_lead));
-      if (!pf_pred && pf_lead_early && l + 1 < cfg_.n_layers) cache_->prefetch(l + 1, all_ids.data(), std::min(384, pf_lead));
+      if (l == 0) cache_->prefetch(0, all_ids.data(), std::min(384, pf_lead), 0, PrefetchMode::Bulk);
+      if (!pf_pred && pf_lead_early && l + 1 < cfg_.n_layers) cache_->prefetch(l + 1, all_ids.data(), std::min(384, pf_lead), 0, PrefetchMode::Bulk);
     }
     static const bool dbg_pf = getenv("MACSEEK_DBG_PF") != nullptr;   // diagnostics: prefill per-layer row-0 checkpoints
     auto dbg_pf_copy = [&](int slot, Buffer src) {
@@ -1682,7 +1719,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         }
         std::vector<int> ids;
         for (int x = 0; x < 384; x++) if (want[x]) ids.push_back(x);
-        cache_->prefetch(l + 1, ids.data(), (int)ids.size());
+        cache_->prefetch(l + 1, ids.data(), (int)ids.size(), 0, PrefetchMode::Bulk);
       }
       // CPU routing tables, experts processed in groups that fit the cache
       Timer troute;
@@ -1732,7 +1769,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         else if (!pf_pred && !pf_lead_early && pf_lead > 0 && n >= pf_prefetch_min && l + 1 < cfg_.n_layers) {
           // Pin layer l's hottest resident experts BEFORE prefetch(l+1) evicts them!
           if (pf_pin_l && pf_pin_bal_l && n >= 1024) pinned_ += cache_->pin_layer_resident(l, pf_pin_pl_l, pf_pin_min_l);
-          cache_->prefetch(l + 1, all_ids.data(), std::min(384, pf_lead));  // overlap l+1 with l's last group + l+1 attn
+          cache_->prefetch(l + 1, all_ids.data(), std::min(384, pf_lead), 0, PrefetchMode::Bulk);  // overlap l+1 with l's last group + l+1 attn
         }
         if (gi >= 2) { encs[gi - 2]->wait(); moe_gpu_ms += encs[gi - 2]->gpu_ms(); encs[gi - 2].reset(); }  // scratch reuse
         std::vector<int> gids = group_ids(gi);
@@ -1779,7 +1816,10 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         m.tok = P.route_dev[sb].sub(0, (size_t)n * 6 * 4); m.wt = P.route_dev[sb].sub((size_t)n * 6 * 4, (size_t)n * 6 * 4);
         m.slot_of = P.route_dev[sb].sub((size_t)n * 6 * 8, (size_t)n * 6 * 4); m.k_per_token = 6;
         m.has_shared = gi == 0; m.t_shared = L.sh_gate.t; m.shared = q::ExpertSlot{L.sh_gate.b, L.sh_up.b, L.sh_down.b};
-        m.X = P.x; m.Y = P.sub; m.scratch = P.moe_scr[sb];
+        const bool direct_ffn_f16 = use_direct_ffn_f16(pf_fuse, dec, n, mvn_max(), dbg_pf, dbg_pf_on);
+        m.X = direct_ffn_f16 ? P.x.sub(0, (size_t)n * 5120 * 2) : P.x;
+        m.x_f16 = direct_ffn_f16;
+        m.Y = P.sub; m.scratch = P.moe_scr[sb];
         m.overwrite = pf_fuse.moe_overwrite && n > mvn_max() && gi == 0;
         q::encode_moe_prefill(eg, m);
         eg.between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeSignalEvent:pchain value:++pval]; });
@@ -2520,7 +2560,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     }
     ExpertLease lease = cache_->ensure(l, uniq_ids, n_uniq, n_firm);
     uint64_t* ptbl = (uint64_t*)((char*)V.ptr_tbl.cpu() + (size_t)l * 4096);
-    static_assert(112 * sizeof(q::UniqueGuDesc) <= 8192, "uniq_tbl fits u1 + uM + u2 + u3");
+    static_assert(136 * sizeof(q::UniqueGuDesc) <= 8192, "uniq_tbl fits u1 + uM + u2 + u3 + u5");
     q::UniqueGuDesc tmp_u[48];
     for (int u = 0; u < n_uniq; u++) {
       tmp_u[u].g = lease.views[u].gpu[0];
@@ -2542,13 +2582,15 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     q::UniqueGuDesc* utblM = utbl1 + 48;
     q::UniqueGuDesc* utbl2 = utbl1 + 72;
     q::UniqueGuDesc* utbl3 = utbl1 + 96;
-    uint32_t n_u1 = 0, n_uM = 0, n_u2 = 0, n_u3 = 0;
+    q::UniqueGuDesc* utbl5 = utbl1 + 112;
+    uint32_t n_u1 = 0, n_uM = 0, n_u2 = 0, n_u3 = 0, n_u5 = 0;
     for (int u = 0; u < n_uniq; u++) {
       if (tmp_u[u].n_uses == 1u) utbl1[n_u1++] = tmp_u[u];
       else if (tmp_u[u].n_uses >= 2u) {
         utblM[n_uM++] = tmp_u[u];
         if (tmp_u[u].n_uses == 2u) utbl2[n_u2++] = tmp_u[u];
         else utbl3[n_u3++] = tmp_u[u];
+        if (tmp_u[u].n_uses >= 5u) utbl5[n_u5++] = tmp_u[u];
       }
     }
     uint32_t* ind = (uint32_t*)((char*)V.ind_tbl.cpu() + (size_t)l * 64);
@@ -2557,6 +2599,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     ind[3] = kGuTiles * n_uM; ind[4] = 1u; ind[5] = 1u;
     ind[6] = kGuTiles * n_u2; ind[7] = 1u; ind[8] = 1u;
     ind[9] = kGuTiles * n_u3; ind[10] = 1u; ind[11] = 1u;
+    ind[12] = kGuTiles * n_u5; ind[13] = 1u; ind[14] = 1u;
     auto post_layer = [&]() {
       if (l == 0 && l0_pred_on) {
         for (int t = 0; t < n; t++) {
@@ -3029,6 +3072,37 @@ bool restore_state(const MemState& st, attn::State& ast, EngramHasher::State& hs
 
 bool Model::save_state(const std::string& path) const {
   return save_state_file(path, cfg_, p_->ast, hasher_->state(), pos_);
+}
+
+uint64_t Model::weights_fingerprint() const {
+  Fnv1a64 h;
+  const uint64_t cfg_fp = state_config_fingerprint(cfg_);
+  h.update_val<uint64_t>(cfg_fp);
+  static constexpr char kDomain[] = "macseek-model-files-v1";
+  h.update(kDomain, sizeof(kDomain) - 1);
+  auto add_file = [&](const std::string& p) {
+    h.update_val<uint64_t>((uint64_t)p.size());
+    h.update(p.data(), p.size());
+    struct stat st{};
+    uint64_t sz = 0;
+    int64_t sec = 0, nsec = 0;
+    if (stat(p.c_str(), &st) == 0) {
+      sz = (uint64_t)st.st_size;
+      sec = (int64_t)st.st_mtime;
+#ifdef __APPLE__
+      nsec = (int64_t)st.st_mtimespec.tv_nsec;
+#else
+      nsec = (int64_t)st.st_mtim.tv_nsec;
+#endif
+    }
+    h.update_val<uint64_t>(sz);
+    h.update_val<int64_t>(sec);
+    h.update_val<int64_t>(nsec);
+  };
+  if (g_)
+    for (int i = 0; i < g_->n_splits(); i++) add_file(g_->path(i));
+  if (engram_g_) add_file(engram_g_->path(0));
+  return h.digest();
 }
 
 bool Model::load_state(const std::string& path) {

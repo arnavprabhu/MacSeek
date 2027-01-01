@@ -34,6 +34,8 @@ struct Options {
   int key_chunk = 16384;   // prefill indexer key chunk (multiple of 64). env MACSEEK_ATTN_KCHUNK
   int dec_rows_split = 64; // decode split-K rows per threadgroup (multiple of 16). env MACSEEK_ATTN_DEC_SPLIT
   int dec_heads_tg = 8;    // heads per sparse-attention threadgroup, decode (8|16). env MACSEEK_ATTN_DEC_HEADS
+  bool dec_sparse_packed = false;  // opt-in 8-row staged <= 16 KiB threadgroup SRAM decode/verify sparse kernels
+                                   // (attn_sparse_{,lc_}h8{,_n}_packed; hg == 8 only). env MACSEEK_ATTN_DEC_PACKED
   bool dec_fast_index = true;  // tensor-op decode scorer + histogram/compaction top-k (0: simdgroup scorer +
                                // single-threadgroup radix select). env MACSEEK_ATTN_DEC_FAST
   bool dec_list_opt = true;    // 32-key aliased TG SRAM candidate-list decode scorer (1: default, 0: 64-key baseline).
@@ -113,6 +115,19 @@ inline int pf2_qblock_from_env(int dflt = 64) {
   return parse_pf2_qblock_str(std::getenv("MACSEEK_ATTN_PF2_QBLOCK"), dflt);
 }
 
+// Portable parser for MACSEEK_ATTN_DEC_PACKED (shared by Options::from_env and CPU tests).
+inline bool parse_dec_sparse_packed_str(const char* v, bool dflt = false) {
+  if (!v || !*v) return dflt;
+  errno = 0;
+  char* end = nullptr;
+  long parsed = std::strtol(v, &end, 10);
+  if (errno == ERANGE || end == v || *end != '\0') return dflt;
+  return parsed != 0;
+}
+inline bool dec_sparse_packed_from_env(bool dflt = false) {
+  return parse_dec_sparse_packed_str(std::getenv("MACSEEK_ATTN_DEC_PACKED"), dflt);
+}
+
 // All attention-side state + scratch. Layouts (all row-major, little endian):
 //   rope_plain / rope_yarn : float2 [max_pos][32] (cos, sin) — theta 1e4 (layers 0,1) / theta 1.6e5 + YaRN (layers 2..39)
 //   win[L]                 : half [128][512]   window KV ring, slot = pos % 128 (fp8-sim values, exact in f16)
@@ -145,6 +160,9 @@ struct State {
   Buffer ulist, ucount;           // prefill: union of candidate blocks per 2-query tile, int [n/2][4096], int [n/2]
   Buffer dec_cnt;                 // decode fused combine: uint [16] last-threadgroup counters (self-resetting)
 };
+inline bool pf_folded_active(const State& s, int n) {
+  return s.opt.pf_mpp && (bool)s.pfQ && s.pf_fold_ok && n > 1;
+}
 void init(State& s, const Options& o);
 // Buffers that make up the persistent attention state after `pos` tokens (for save/load snapshots), with the number
 // of meaningful bytes from the start of each buffer: 40 window rings, 4 x (compressed KV rows, index-key rows,
@@ -166,7 +184,8 @@ struct LayerIO {
   Buffer kv;         // [n][512]      wkv x (pre-norm)
   Buffer kv_norm;    // [512]         attn_kv_a_norm weight
   Buffer sinks;      // [64]
-  Buffer out;        // [n][64][512]  attention output after inverse rope (before wo_a / its fp8 sim)
+  Buffer out;        // [n][64][512]  attention output after inverse rope (f32, or f16 when out_f16=true on folded prefill)
+  bool out_f16 = false;  // direct F16 output on folded two-pass prefill (attn_pf2_pv_f16 / attn_pf2_pv_packed_f16)
   // kv source layers (2, 8, 14, 20):
   Buffer c_kv, c_gate;  // [n][512] attn_compressor_kv x, attn_compressor_gate x (gate: ratio-2 only)
   Buffer c_norm;        // [512] attn_compressor_norm
@@ -198,7 +217,7 @@ void encode_index_prefill(Enc& e, State& s, int layer, const Buffer& iq, const B
 // hook (decode): called after the sparse dispatch (stage 2) and after the combine dispatch (stage 3, unfused only),
 // before their barriers.
 void encode_sparse(Enc& e, State& s, int layer, const Buffer& q, const Buffer& sinks, const Buffer& out, int start, int n,
-                   bool fused_combine = false, const StageHook& hook = {});
+                   bool fused_combine = false, const StageHook& hook = {}, bool out_f16 = false);
 // Exact multi-token decode sparse attention (n in 1..8): reads ring for wp < start and chunk_kv for wp >= start,
 // using identical split-K combine per token t = 0..n-1 (bit-identical to n sequential decode calls).
 void encode_sparse_verify(Enc& e, State& s, int layer, const Buffer& q, const Buffer& chunk_kv, const Buffer& sinks,

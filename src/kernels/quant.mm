@@ -1,6 +1,7 @@
 // Host encode functions of the quant module.
 #import <Metal/Metal.h>
 #include "kernels/quant.hpp"
+#include "kernels/quant_support.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -205,16 +206,11 @@ void encode_matmul(Enc& e, QType t, const Buffer& W, int rows, int cols, const B
                    bool accumulate);
 namespace {
 struct QMmArgs { uint32_t n, rows, cols, row_bytes, x_stride, y_stride, accumulate, y_f16; };
-struct MmTile { int tm, tn, nsg, nbuf; };
 // fused dequant-tile kernel shape: 64-token tiles for small n, 128-token tiles otherwise (bench_qmatmul)
 MmTile mm_tile(int n) {
   static const std::string env = env_str("MACSEEK_MM_TILE", "");
   MmTile r = n <= 32 ? MmTile{32, 64, 4, 2} : n <= 96 ? MmTile{64, 64, 4, 2} : MmTile{128, 64, 4, 2};
-  if (!env.empty() && sscanf(env.c_str(), "%dx%d_b%d", &r.tm, &r.tn, &r.nbuf) == 3) {
-    r.nsg = (r.tm == 128 && r.tn == 128) ? 8 : 4;
-    int sg = 0;
-    if (sscanf(env.c_str(), "%*dx%*d_b%*d_s%d", &sg) == 1) r.nsg = sg;
-  }
+  if (!env.empty()) parse_mm_tile(env, r);
   return r;
 }
 constexpr size_t kDeqScratchMin = (size_t)80 << 20;  // covers L.q_b (32768x1280) and L.o_b (5120x8192) without growing
@@ -393,6 +389,7 @@ void encode_matmul(Enc& e, QType t, const Buffer& W, int rows, int cols, const B
 namespace {
 struct QMoeArgs {  // must match quant_moe.metal
   uint32_t n_routed, has_shared, dim, inter, rb_gu_r, rb_d_r, rb_gu_s, rb_d_s, ksplit, tiles, overwrite, pad;
+  uint32_t gu_filter;  // q_moe_gu_t_r_uM/uM8 nu filter: 0 = all nu>=2, 1 = only nu 2..4, 2 = only nu>=5
 };
 }  // namespace
 
@@ -418,7 +415,7 @@ void encode_moe_decode(Enc& e, const MoeDecodeArgs& a) {
   QMoeArgs args{(uint32_t)a.n_routed, a.has_shared ? 1u : 0u, (uint32_t)kExpertDim, (uint32_t)kExpertInter,
                 (uint32_t)row_bytes(a.t_gate_up, kExpertDim), (uint32_t)row_bytes(a.t_down, kExpertInter),
                 (uint32_t)row_bytes(a.t_shared, kExpertDim), (uint32_t)row_bytes(a.t_shared, kExpertInter), 1, 0,
-                a.overwrite_shared ? 1u : 0u, 0};
+                a.overwrite_shared ? 1u : 0u, 0, 0};
   const ExpertSlot& any = a.n_routed > 0 ? a.slot[0] : a.shared;
   auto slot_or = [&](int i, const Buffer ExpertSlot::*m) -> const Buffer& {
     return i < a.n_routed ? a.slot[i].*m : any.*m;
@@ -503,7 +500,7 @@ void encode_moe_decode_table_part(Enc& e, const MoeDecodeArgs& a, const Buffer& 
   QMoeArgs args{(uint32_t)a.n_routed, d_s ? 1u : 0u, (uint32_t)kExpertDim, (uint32_t)kExpertInter,
                 (uint32_t)row_bytes(a.t_gate_up, kExpertDim), (uint32_t)row_bytes(a.t_down, kExpertInter),
                 (uint32_t)row_bytes(a.t_shared, kExpertDim), (uint32_t)row_bytes(a.t_shared, kExpertInter), 1, 0,
-                a.overwrite_shared ? 1u : 0u, 0};
+                a.overwrite_shared ? 1u : 0u, 0, 0};
   auto moe_pso = [](void* (&cache)[48][5], QType t, int nr, const char* prefix, const char* tn) -> void* {
     const int ti = (int)t, ni = nr <= 4 ? nr : 0;
     if (ti >= 0 && ti < 48 && ni > 0 && cache[ti][ni]) return cache[ti][ni];
@@ -584,7 +581,7 @@ void encode_moe_verify_shared(Enc& e, const MoeDecodeArgs& a, int n, bool do_gu,
   QMoeArgs args{(uint32_t)a.n_routed, 1u, (uint32_t)kExpertDim, (uint32_t)kExpertInter,
                 (uint32_t)row_bytes(a.t_gate_up, kExpertDim), (uint32_t)row_bytes(a.t_down, kExpertInter),
                 (uint32_t)row_bytes(a.t_shared, kExpertDim), (uint32_t)row_bytes(a.t_shared, kExpertInter),
-                1, 0, a.overwrite_shared ? 1u : 0u, (uint32_t)n};
+                1, 0, a.overwrite_shared ? 1u : 0u, (uint32_t)n, 0};
   auto pso_sb = [](void* (&cache)[48][3][4], QType t, int nr, int nt_, const char* prefix, const char* tn) -> void* {
     const int ti = (int)t, ni = nr <= 2 ? nr : 0, nti = nt_ / 2 - 1;
     if (ti >= 0 && ti < 48 && ni > 0 && cache[ti][ni][nti]) return cache[ti][ni][nti];
@@ -630,14 +627,17 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
                     env_d_rsg = env_int("MACSEEK_MOE_D_RSG", 2);
   QMoeArgs args{(uint32_t)a.n_routed, 0u, (uint32_t)kExpertDim, (uint32_t)kExpertInter,
                 (uint32_t)row_bytes(a.t_gate_up, kExpertDim), (uint32_t)row_bytes(a.t_down, kExpertInter),
-                0u, 0u, 1, 0, 0u, (uint32_t)n};
+                0u, 0u, 1, 0, 0u, (uint32_t)n, 0};
   static void* pso_gur[48] = {};
   static void* pso_guru1[48] = {};
   static void* pso_guru2[48][3] = {};
   static void* pso_guruM[48] = {};
+  static void* pso_guruM8[48] = {};
   static void* pso_dr[48][5] = {};
   static const long gu_dedup_env = env_int("MACSEEK_MOE_GU_DEDUP", -1);
   static const long gu_u2_mode = env_int("MACSEEK_MOE_GU_U2", 2);  // 0=u1+uM, 1=u1+u2_r1+uM3+, 2=u1+u2_r2+uM3+
+  const bool gu_um8_enabled = moe_gu_um8_from_env();
+  const bool um8_on = moe_verify_use_um8(n, gu_um8_enabled);
   // 1) Routed gate+up+SwiGLU: auto uses indirect u1+uM (or u1+u2+uM3+) dedup on IQ1_S & IQ2_XXS.
   if (part == 0 || part == 1) {
     const int ks = (int)env_gu_ks;
@@ -650,6 +650,27 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
             a.t_gate_up == QType::Q3_K || a.t_gate_up == QType::Q4_K ||
             a.t_gate_up == QType::MXFP4) && n >= 2);
     if (gu_dedup) {
+      const int nrM = 1, rsgM = 8, rptM = nrM * rsgM;
+      auto set_um_pipeline = [&](bool mt8) -> void* {
+        void** cache = mt8 ? pso_guruM8 : pso_guruM;
+        void* p = (ti >= 0 && ti < 48) ? cache[ti] : nullptr;
+        if (!p) {
+          p = quant_pipeline(a.t_gate_up, moe_verify_um_kernel_name(a.t_gate_up, mt8));
+          if (ti >= 0 && ti < 48) cache[ti] = p;
+        }
+        return p;
+      };
+      // ind_off >= 0 dispatches from the fifth indirect argument (utbl5 / nu>=5 bucket); -1 uses a flat grid.
+      auto dispatch_uM = [&](bool mt8, uint32_t gu_filter, const Buffer& utbl, int ind_off) {
+        args.tiles = (kExpertInter + rptM - 1) / rptM;
+        args.gu_filter = gu_filter;
+        e.set_pipeline(set_um_pipeline(mt8));
+        e.set_buffer(0, a.x); e.set_buffer(1, a.scratch); e.set_value(2, args);
+        e.set_buffer(3, a.weights); e.set_buffer(4, utbl);
+        e.set_threadgroup_memory(0, sizeof(float) * rptM * 2 * ks);
+        if (ind_off >= 0) e.dispatch_indirect(ind_buf, (size_t)ind_off, 32 * rsgM * ks);
+        else e.dispatch_groups(args.tiles * n * a.n_routed, 1, 1, 32 * rsgM * ks);
+      };
       // Dispatch A: nu==1 fast path (NR=2, rsg=4 -> 8 rows/TG)
       const int nr1 = 2, rsg1 = 4, rpt1 = nr1 * rsg1;
       args.tiles = (kExpertInter + rpt1 - 1) / rpt1;
@@ -681,36 +702,32 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
         e.dispatch_indirect(ind_buf, 24, 32 * rsg2 * ks);
         // Dispatch B2: nu>=3 dedup path (0 TGs at n==2!)
         if (n >= 3) {
-          const int nrM = 1, rsgM = 8, rptM = nrM * rsgM;
-          args.tiles = (kExpertInter + rptM - 1) / rptM;
-          void* pM = (ti >= 0 && ti < 48) ? pso_guruM[ti] : nullptr;
-          if (!pM) {
-            pM = quant_pipeline(a.t_gate_up, std::string("q_moe_gu_t_r_uM_") + r_gu + "_r1");
-            if (ti >= 0 && ti < 48) pso_guruM[ti] = pM;
+          const Buffer utbl3 = uniq_table.sub(96 * sizeof(UniqueGuDesc), 16 * sizeof(UniqueGuDesc));
+          if (um8_on) {
+            // nu 3..4 stay on MT=4; only nu>=5 goes to the single-pass MT=8 tile (utbl5, 5th ind arg).
+            dispatch_uM(false, 1u, utbl3, 36);
+            dispatch_uM(true, 2u, uniq_table.sub(112 * sizeof(UniqueGuDesc), 24 * sizeof(UniqueGuDesc)), 48);
+          } else {
+            dispatch_uM(false, 0u, utbl3, 36);
           }
-          e.set_pipeline(pM);
-          e.set_buffer(0, a.x); e.set_buffer(1, a.scratch); e.set_value(2, args);
-          e.set_buffer(3, a.weights);
-          e.set_buffer(4, uniq_table.sub(96 * sizeof(UniqueGuDesc), 16 * sizeof(UniqueGuDesc)));
-          e.set_threadgroup_memory(0, sizeof(float) * rptM * 2 * ks);
-          e.dispatch_indirect(ind_buf, 36, 32 * rsgM * ks);
         }
       } else {
         // Dispatch B (concurrent, disjoint h rows): nu>=2 dedup path (NR=1, rsg=8 -> 8 rows/TG)
-        const int nrM = 1, rsgM = 8, rptM = nrM * rsgM;
-        args.tiles = (kExpertInter + rptM - 1) / rptM;
-        void* pM = (ti >= 0 && ti < 48) ? pso_guruM[ti] : nullptr;
-        if (!pM) {
-          pM = quant_pipeline(a.t_gate_up, std::string("q_moe_gu_t_r_uM_") + r_gu + "_r1");
-          if (ti >= 0 && ti < 48) pso_guruM[ti] = pM;
+        if (ind_buf) {
+          const Buffer utblM = uniq_table.sub(48 * sizeof(UniqueGuDesc), 24 * sizeof(UniqueGuDesc));
+          if (um8_on) {
+            dispatch_uM(false, 1u, utblM, 12);
+            dispatch_uM(true, 2u, uniq_table.sub(112 * sizeof(UniqueGuDesc), 24 * sizeof(UniqueGuDesc)), 48);
+          } else {
+            dispatch_uM(false, 0u, utblM, 12);
+          }
+        } else if (um8_on) {
+          // Flat table: each kernel filters its own nu range (MT=4 handles nu 2..4, MT=8 handles nu>=5).
+          dispatch_uM(false, 1u, uniq_table, -1);
+          dispatch_uM(true, 2u, uniq_table, -1);
+        } else {
+          dispatch_uM(false, 0u, uniq_table, -1);
         }
-        e.set_pipeline(pM);
-        e.set_buffer(0, a.x); e.set_buffer(1, a.scratch); e.set_value(2, args);
-        e.set_buffer(3, a.weights);
-        e.set_buffer(4, ind_buf ? uniq_table.sub(48 * sizeof(UniqueGuDesc), 24 * sizeof(UniqueGuDesc)) : uniq_table);
-        e.set_threadgroup_memory(0, sizeof(float) * rptM * 2 * ks);
-        if (ind_buf) e.dispatch_indirect(ind_buf, 12, 32 * rsgM * ks);
-        else e.dispatch_groups(args.tiles * n * a.n_routed, 1, 1, 32 * rsgM * ks);
       }
     } else {
       const int nr = 2, rsg = 4, rows_per_tg = nr * rsg;
@@ -756,7 +773,6 @@ int moe_tm() { static const int v = (int)env_int("MACSEEK_MOEP_TM", 64); return 
 int moe_env_path() { static const int v = (int)env_int("MACSEEK_MOEP_PATH", 1); return v; }
 // Startup cooperative-tensor layout probe: 1 = probe once and fall back to path 0 on mismatch (default), 0 = skip probe
 bool moe_layout_check_enabled() { static const bool v = env_int("MACSEEK_MOEP_LAYOUT_CHECK", 1) != 0; return v; }
-struct MoeRKern { int tm, tn, tk, nsg; };
 // shared expert through pre-dequantized half weights + dense GEMMs (1, default) or the grouped kernels (0)
 bool moe_shared_dense() { static const bool v = env_int("MACSEEK_MOEP_SHDENSE", 1) != 0; return v; }
 // optimized register-path QDeqq (2 KB TG-staged IQ2_S, vectorized loads, 4 specializations) and TK=64 down (0 = baseline default, 1 = opt-in)
@@ -778,7 +794,7 @@ MoeRKern moe_rk(QType t, bool down, int cls) {
   if (d.tm) d.tk = down ? tk_dn : tk_gu;
   std::string v = env_str(envs[down][cls], "");
   if (v == "0") return MoeRKern{0, 0, 0, 0};
-  if (!v.empty()) sscanf(v.c_str(), "%dx%dk%ds%d", &d.tm, &d.tn, &d.tk, &d.nsg);
+  if (!v.empty()) parse_moe_rk(v, d);
   return d;
 }
 struct QMoePArgs { uint32_t n, total, dim, inter, rb_gu, rb_d, k_per_token; };
@@ -993,7 +1009,7 @@ void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
   QMoePArgs args{(uint32_t)n, (uint32_t)total, (uint32_t)kExpertDim, (uint32_t)kExpertInter, 0, 0, (uint32_t)a.k_per_token};
   // 1) gather + convert (+ shared gate/up -> half)
   if (!(skip & 1)) {
-    e.set_pipeline("q_moe_gather");
+    e.set_pipeline(a.x_f16 ? "q_moe_gather_f16" : "q_moe_gather");
     e.set_buffer(0, a.X); e.set_buffer(1, s_xg); e.set_buffer(2, a.tok.buf ? a.tok : a.scratch); e.set_value(3, args);
     e.dispatch_threads(kExpertDim / 4, (uint32_t)(a.has_shared ? rows : total), 1, 64, 1);
   }

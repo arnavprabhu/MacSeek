@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -496,14 +497,37 @@ std::string Gguf::basename(int split) const {
   return s == std::string::npos ? p : p.substr(s + 1);
 }
 
+static bool double_to_i64(double x, int64_t& out) {
+  if (!std::isfinite(x) || x < -9223372036854775808.0 || x >= 9223372036854775808.0) return false;
+  out = (int64_t)x;
+  return true;
+}
+
 const KvValue* Gguf::kv(const std::string& key) const { auto it = kv_.find(key); return it == kv_.end() ? nullptr : &it->second; }
-int64_t Gguf::get_i64(const std::string& key, int64_t d) const { auto* v = kv(key); return v ? (v->is_float() ? (int64_t)v->f : v->i) : d; }
+int64_t Gguf::get_i64(const std::string& key, int64_t d) const {
+  auto* v = kv(key);
+  if (!v) return d;
+  if (v->is_float()) {
+    int64_t out = 0;
+    return double_to_i64(v->f, out) ? out : d;
+  }
+  return v->i;
+}
 double Gguf::get_f64(const std::string& key, double d) const { auto* v = kv(key); return v ? v->f : d; }
 std::string Gguf::get_str(const std::string& key, const std::string& d) const { auto* v = kv(key); return v && v->type == KvType::STR ? v->s : d; }
 std::vector<int64_t> Gguf::get_arr_i64(const std::string& key) const {
   auto* v = kv(key);
   if (!v || v->type != KvType::ARR) return {};
-  if (v->is_float()) { std::vector<int64_t> o; for (double x : v->af) o.push_back((int64_t)x); return o; }
+  if (v->is_float()) {
+    std::vector<int64_t> o;
+    o.reserve(v->af.size());
+    for (double x : v->af) {
+      int64_t iv = 0;
+      if (!double_to_i64(x, iv)) return {};
+      o.push_back(iv);
+    }
+    return o;
+  }
   return v->ai;
 }
 std::vector<float> Gguf::get_arr_f32(const std::string& key) const {
