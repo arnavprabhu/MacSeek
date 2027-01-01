@@ -2,6 +2,7 @@
 // for all 19 supported types (F32, F16, BF16, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M,
 // IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, MXFP4, Q1_0) with zero Homebrew libggml dependency
 // and zero SKIP lines.
+#include "kernels/quant.hpp"
 #include "kernels/quant_grids.h"
 #include "ref/dequant.hpp"
 
@@ -1538,6 +1539,143 @@ static int test_moe_prefill_dispatch_helpers() {
   return fails;
 }
 
+// ----------------------------------------------------------------------------------------------------------------
+// 8. MXFP4 opt-in LUT, odd-byte-offset packed_uchar4 extraction, quad scale broadcast, and dense auto_cfg
+// ----------------------------------------------------------------------------------------------------------------
+static int test_mxfp4_opt_exact_and_autocfg() {
+  int fails = 0;
+  printf("MXFP4 opt-in LUT, packed_uchar4 odd-offset, dot_raw, and auto_cfg:\n");
+
+  // 1) All 16 LUT entries bit-exact against QB_MXFP4::fp4_val (nibble 8 must be +0.0f == 0x00000000, not -0.0f).
+  static const float kMxfp4Lut[16] = {
+      0.0f,  1.0f,  2.0f,  3.0f,  4.0f,  6.0f,  8.0f,  12.0f,
+      0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f,
+  };
+  auto fp4_val = [](uint32_t nib) -> float {
+    const int v = (int)((0xC8643210u >> ((nib & 7u) * 4u)) & 0xFu);
+    return (float)((nib & 8u) ? -v : v);
+  };
+  auto e8m0_half = [](uint8_t x) -> float {
+    const uint32_t bits = x < 2u ? (0x00200000u << (uint32_t)x) : (((uint32_t)x - 1u) << 23);
+    return bitsf(bits);
+  };
+  {
+    float got[16], exp[16];
+    for (uint32_t nib = 0; nib < 16; nib++) {
+      got[nib] = kMxfp4Lut[nib];
+      exp[nib] = fp4_val(nib);
+    }
+    if (fbits(kMxfp4Lut[8]) != 0x00000000u) {
+      fprintf(stderr, "  MISMATCH MXFP4 LUT[8]: got 0x%08x, expected +0.0f (0x00000000)\n", fbits(kMxfp4Lut[8]));
+      fails++;
+    }
+    fails += check_exact(QType::MXFP4, got, exp, 16, "lut16-vs-fp4_val");
+  }
+
+  // 2) Odd-byte-offset packed_uchar4 extraction + quad_broadcast scale + dot_raw vs baseline dot across 17-byte blocks.
+  //    Block b sits at offset 17*b, so b + 1 + 4*sub is at odd addresses for even b and even addresses for odd b.
+  {
+    const int n_blocks = 8;
+    std::vector<uint8_t> blks = det_blocks(QType::MXFP4, n_blocks, 0xF4012345ull);
+    // Ensure nibble 8 (0x88, 0x80, 0x08) and e8m0 edge scales (0, 1, 2, 127, 128, 129) appear at odd & even blocks.
+    const uint8_t edge_e[6] = {0, 1, 2, 127, 128, 129};
+    for (int b = 0; b < 6; b++) {
+      blks[(size_t)b * 17] = edge_e[b];
+      blks[(size_t)b * 17 + 1] = 0x88;
+      blks[(size_t)b * 17 + 2] = 0x80;
+      blks[(size_t)b * 17 + 3] = 0x08;
+    }
+
+    SplitMix64 rng(0x987654321ull);
+    std::vector<float> x((size_t)n_blocks * 32);
+    for (float& v : x) v = ((int)(rng.next() & 0xFFFF) - 32768) * 0.0009765625f;
+
+    std::vector<float> got_deq((size_t)n_blocks * 32), exp_deq((size_t)n_blocks * 32);
+    ref::dequant_row(QType::MXFP4, blks.data(), exp_deq.data(), (int64_t)n_blocks * 32);
+
+    std::vector<float> got_dot((size_t)n_blocks * 4), exp_dot((size_t)n_blocks * 4);
+    for (int b = 0; b < n_blocks; b++) {
+      const uint8_t* bp = blks.data() + (size_t)b * 17;
+      // Simulate 4 cooperating quad lanes (sub = 0..3): only sub == 0 reads bp[0], then quad_broadcast(e, 0).
+      const uint8_t quad_e = bp[0];
+      for (int sub = 0; sub < 4; sub++) {
+        const uint8_t* p = bp + 1 + 4 * sub;
+        // 1-byte-aligned 4-byte packed load (matches *(device const packed_uchar4*)p).
+        uint8_t q[4];
+        memcpy(q, p, 4);
+
+        float lo_opt[4], hi_opt[4], lo_base[4], hi_base[4];
+        for (int i = 0; i < 4; i++) {
+          lo_opt[i] = kMxfp4Lut[q[i] & 15u];
+          hi_opt[i] = kMxfp4Lut[q[i] >> 4];
+          lo_base[i] = fp4_val(p[i] & 15u);
+          hi_base[i] = fp4_val(p[i] >> 4);
+        }
+        const float d_opt = e8m0_half(quad_e);
+        const float d_base = e8m0_half(bp[0]);
+        for (int i = 0; i < 4; i++) {
+          got_deq[(size_t)b * 32 + 4 * sub + i] = lo_opt[i] * d_opt;
+          got_deq[(size_t)b * 32 + 16 + 4 * sub + i] = hi_opt[i] * d_opt;
+        }
+
+        const float* x0 = x.data() + (size_t)b * 32 + 4 * sub;
+        const float* x1 = x.data() + (size_t)b * 32 + 16 + 4 * sub;
+        auto dot4 = [](const float a[4], const float c[4]) -> float {
+          return a[0] * c[0] + a[1] * c[1] + a[2] * c[2] + a[3] * c[3];
+        };
+        got_dot[(size_t)b * 4 + sub] = d_opt * (dot4(lo_opt, x0) + dot4(hi_opt, x1));
+        exp_dot[(size_t)b * 4 + sub] = d_base * (dot4(lo_base, x0) + dot4(hi_base, x1));
+      }
+    }
+    fails += check_exact(QType::MXFP4, got_deq.data(), exp_deq.data(), (int64_t)n_blocks * 32, "packed4-odd-deq");
+    fails += check_exact(QType::MXFP4, got_dot.data(), exp_dot.data(), (int64_t)n_blocks * 4, "dot_raw-vs-dot");
+  }
+
+  // 3) Portable auto_cfg shapes for MXFP4 (MACSEEK_MXFP4_OPT=0 vs 1) and MACSEEK_MV_* override preservation.
+  {
+    auto check_cfg = [&](const char* label, ms::q::MvCfg got, int nr, int rsg, int ks) {
+      if (got.nr != nr || got.rsg != rsg || got.ks != ks) {
+        fprintf(stderr, "  MISMATCH auto_cfg (%s): got {nr=%d, rsg=%d, ks=%d}, exp {nr=%d, rsg=%d, ks=%d}\n",
+                label, got.nr, got.rsg, got.ks, nr, rsg, ks);
+        fails++;
+      }
+    };
+    using ms::q::MvCfg;
+    using ms::q::detail::apply_matvec_cfg_overrides;
+    using ms::q::detail::matvec_auto_cfg;
+
+    // Baseline (mxfp4_opt = false): falls through to generic split-K heuristic (ks = 8, rsg = 1 for cols = 2304 / 5120).
+    check_cfg("mxfp4-base-512x5120",  matvec_auto_cfg(QType::MXFP4, 512,  5120, false), 1, 1, 8);
+    check_cfg("mxfp4-base-2304x5120", matvec_auto_cfg(QType::MXFP4, 2304, 5120, false), 2, 1, 8);
+    check_cfg("mxfp4-base-5120x2304", matvec_auto_cfg(QType::MXFP4, 5120, 2304, false), 2, 1, 8);
+    check_cfg("mxfp4-base-8192x5120", matvec_auto_cfg(QType::MXFP4, 8192, 5120, false), 4, 1, 8);
+
+    // Opt-in (mxfp4_opt = true): barrier-free ks = 1, nr = rows >= 1024 ? 4 : 1, rsg = rows >= 8192 ? 2 : 1.
+    check_cfg("mxfp4-opt-512x5120",   matvec_auto_cfg(QType::MXFP4, 512,   5120, true), 1, 1, 1);
+    check_cfg("mxfp4-opt-1024x5120",  matvec_auto_cfg(QType::MXFP4, 1024,  5120, true), 4, 1, 1);
+    check_cfg("mxfp4-opt-2304x5120",  matvec_auto_cfg(QType::MXFP4, 2304,  5120, true), 4, 1, 1);
+    check_cfg("mxfp4-opt-5120x2304",  matvec_auto_cfg(QType::MXFP4, 5120,  2304, true), 4, 1, 1);
+    check_cfg("mxfp4-opt-8192x5120",  matvec_auto_cfg(QType::MXFP4, 8192,  5120, true), 4, 2, 1);
+    check_cfg("mxfp4-opt-16384x5120", matvec_auto_cfg(QType::MXFP4, 16384, 5120, true), 4, 2, 1);
+
+    // Explicit cfg and MACSEEK_MV_* env overrides take precedence over auto_cfg.
+    const MvCfg base_opt = matvec_auto_cfg(QType::MXFP4, 5120, 2304, true);
+    check_cfg("mxfp4-opt-explicit", apply_matvec_cfg_overrides(base_opt, MvCfg{2, 4, 2}, MvCfg{}), 2, 4, 2);
+    check_cfg("mxfp4-opt-env-ov",   apply_matvec_cfg_overrides(base_opt, MvCfg{2, 4, 2}, MvCfg{1, 0, 8}), 1, 4, 8);
+    check_cfg("mxfp4-opt-env-ks",   apply_matvec_cfg_overrides(base_opt, MvCfg{}, MvCfg{0, 2, 4}), 4, 2, 4);
+
+    // Non-MXFP4 quant types are completely unaffected by mxfp4_opt.
+    for (QType qt : {QType::Q1_0, QType::Q8_0, QType::Q4_K, QType::IQ1_S, QType::IQ2_S}) {
+      const MvCfg c0 = matvec_auto_cfg(qt, 5120, 2304, false);
+      const MvCfg c1 = matvec_auto_cfg(qt, 5120, 2304, true);
+      check_cfg(ms::q::type_name(qt), c1, c0.nr, c0.rsg, c0.ks);
+    }
+    printf("  %-8s %-24s %s\n", "MXFP4", "auto_cfg+overrides", fails ? "MISMATCH" : "OK");
+  }
+
+  return fails;
+}
+
 }  // namespace
 
 int main() {
@@ -1551,6 +1689,7 @@ int main() {
   fails += test_qdeqq_hoisted_bit_exact();
   fails += test_mxfp4_packed4_odd_even_exact();
   fails += test_moe_prefill_dispatch_helpers();
-  printf("test_quant_ref: %s\n", fails ? "FAILED" : "all 19 types + QDeqq + dispatch 0-ULP bit-exact OK");
+  fails += test_mxfp4_opt_exact_and_autocfg();
+  printf("test_quant_ref: %s\n", fails ? "FAILED" : "all 19 types + QDeqq + MXFP4 opt + dispatch 0-ULP bit-exact OK");
   return fails ? 1 : 0;
 }

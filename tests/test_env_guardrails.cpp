@@ -1,5 +1,6 @@
 // CPU guardrail tests for src/core/env.hpp and core roofline MACSEEK_* flags with scoped env restoration.
 #include "core/env.hpp"
+#include "kernels/quant.hpp"
 #include "kernels/quant_types.hpp"
 #include "store/engram.hpp"
 #include "store/memguard.hpp"
@@ -421,6 +422,24 @@ void test_core_roofline_flags() {
     CHECK(ms::env_int("MACSEEK_BATCH_LAYOUT_PROBES", 1) == 0, "MACSEEK_BATCH_LAYOUT_PROBES=0 rollback");
   }
 
+  // MACSEEK_MOE_GU_UM8 (quant_support.cpp: default 0 opt-in, explicit 1 enables MT=8 tile for nu>=5)
+  {
+    ScopedEnv g("MACSEEK_MOE_GU_UM8", nullptr);
+    CHECK(ms::q::moe_gu_um8_from_env() == false, "MACSEEK_MOE_GU_UM8 default 0 (opt-in)");
+    CHECK(ms::q::moe_verify_use_um8(8, ms::q::moe_gu_um8_from_env()) == false,
+          "MACSEEK_MOE_GU_UM8 unset keeps n=8 on MT=4");
+
+    ScopedEnv o1("MACSEEK_MOE_GU_UM8", "1");
+    CHECK(ms::q::moe_gu_um8_from_env() == true, "MACSEEK_MOE_GU_UM8=1 enables opt-in path");
+    CHECK(ms::q::moe_verify_use_um8(8, ms::q::moe_gu_um8_from_env()) == true,
+          "MACSEEK_MOE_GU_UM8=1 enables um8 dispatch at n=8");
+    CHECK(ms::q::moe_verify_use_um8(4, ms::q::moe_gu_um8_from_env()) == false,
+          "MACSEEK_MOE_GU_UM8=1 keeps n=4 on MT=4");
+
+    ScopedEnv o0("MACSEEK_MOE_GU_UM8", "0");
+    CHECK(ms::q::moe_gu_um8_from_env() == false, "MACSEEK_MOE_GU_UM8=0 disables opt-in path");
+  }
+
   // MACSEEK_QUANT_ALU_LUT (quant.mm: default 0 = baseline constant LUTs, 1 = opt-in branchless ALU)
   {
     ScopedEnv g("MACSEEK_QUANT_ALU_LUT", nullptr);
@@ -431,6 +450,25 @@ void test_core_roofline_flags() {
 
     ScopedEnv o0("MACSEEK_QUANT_ALU_LUT", "0");
     CHECK(ms::env_int("MACSEEK_QUANT_ALU_LUT", 0) == 0, "MACSEEK_QUANT_ALU_LUT=0 baseline");
+  }
+
+  // MACSEEK_MXFP4_OPT (quant_support.cpp / quant.mm: default 0 = baseline, 1 = opt-in RawHdr + LUT + ks=1 auto_cfg)
+  {
+    ScopedEnv g("MACSEEK_MXFP4_OPT", nullptr);
+    CHECK(ms::env_int("MACSEEK_MXFP4_OPT", 0) == 0, "MACSEEK_MXFP4_OPT default 0");
+    CHECK(!ms::q::detail::mxfp4_opt_env(), "mxfp4_opt_env() default false");
+
+    {
+      ScopedEnv o1("MACSEEK_MXFP4_OPT", "1");
+      CHECK(ms::env_int("MACSEEK_MXFP4_OPT", 0) != 0, "MACSEEK_MXFP4_OPT=1 opt-in");
+      CHECK(ms::q::detail::mxfp4_opt_env(), "mxfp4_opt_env() opt-in true");
+
+      ScopedEnv o0("MACSEEK_MXFP4_OPT", "0");
+      CHECK(ms::env_int("MACSEEK_MXFP4_OPT", 0) == 0, "MACSEEK_MXFP4_OPT=0 baseline");
+      CHECK(!ms::q::detail::mxfp4_opt_env(), "mxfp4_opt_env() explicit 0 false");
+    }
+    CHECK(ms::env_int("MACSEEK_MXFP4_OPT", 0) == 0, "MACSEEK_MXFP4_OPT restored to default 0");
+    CHECK(!ms::q::detail::mxfp4_opt_env(), "mxfp4_opt_env() restored to false");
   }
 }
 

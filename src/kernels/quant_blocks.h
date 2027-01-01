@@ -16,6 +16,19 @@ static inline bool q_use_alu_lut() {
   if (!is_function_constant_defined(q_quant_alu_lut)) return false;
   return q_quant_alu_lut != 0;
 }
+// Runtime pipeline specialization switch (controlled by MACSEEK_MXFP4_OPT; default 0 = baseline serial
+// scalar loads + fp4_val ALU, 1 = opt-in RawHdr hoisting, packed_uchar4 loads, quad-broadcast scale, and LUT).
+constant int q_mxfp4_opt [[function_constant(1)]];
+static inline bool q_use_mxfp4_opt() {
+  if (!is_function_constant_defined(q_mxfp4_opt)) return false;
+  return q_mxfp4_opt != 0;
+}
+struct QB_MXFP4;
+template <typename Q>
+static inline bool q_raw_hdr_enabled() {
+  if constexpr (is_same<Q, QB_MXFP4>::value) return q_use_mxfp4_opt();
+  else return true;
+}
 static inline uint4 q_iq2_signh_alu(uint s7) {
   const uint s8 = s7 | ((popcount(s7) & 1u) << 7);
   return uint4(((s8 & 1u) << 15) | ((s8 & 2u) << 30),
@@ -139,7 +152,7 @@ struct QB_Q4_0 {
 // ---------------- MXFP4: {uchar e; uchar qs[16]} 17 B (odd block size -> packed_uchar4 loads; split nibbles: lo=0..15, hi=16..31)
 struct QB_MXFP4 {
   static constexpr constant int QK = 32, BB = 17, LPB = 4, EPL = 8, X4 = 2;
-  static constexpr constant bool HAS_RAW_HDR = false;
+  static constexpr constant bool HAS_RAW_HDR = true;
   static constexpr constant bool EXACT_DOT_B = true;
   static inline ushort pos(ushort sub, ushort i) { return (i & 4) ? (16 + 4 * sub + (i & 3)) : (4 * sub + (i & 3)); }
   static inline void load_x(device const float* xb, ushort sub, thread float4* xr) {
@@ -157,10 +170,37 @@ struct QB_MXFP4 {
     return float((nib & 8u) ? -v : v);
   }
   static inline void fp4_8(device const uchar* p, thread float4& lo, thread float4& hi) {
-    const uchar4 b = *(device const packed_uchar4*)p;
-    const uint b0 = b.x, b1 = b.y, b2 = b.z, b3 = b.w;
+    const uchar4 q = uchar4(*(device const packed_uchar4*)p);
+    if (q_use_mxfp4_opt()) {
+      lo = float4(q_mxfp4_lut[q.x & 15u], q_mxfp4_lut[q.y & 15u], q_mxfp4_lut[q.z & 15u], q_mxfp4_lut[q.w & 15u]);
+      hi = float4(q_mxfp4_lut[q.x >> 4],  q_mxfp4_lut[q.y >> 4],  q_mxfp4_lut[q.z >> 4],  q_mxfp4_lut[q.w >> 4]);
+      return;
+    }
+    const uint b0 = q.x, b1 = q.y, b2 = q.z, b3 = q.w;
     lo = float4(fp4_val(b0 & 15u), fp4_val(b1 & 15u), fp4_val(b2 & 15u), fp4_val(b3 & 15u));
     hi = float4(fp4_val(b0 >> 4),  fp4_val(b1 >> 4),  fp4_val(b2 >> 4),  fp4_val(b3 >> 4));
+  }
+  struct RawHdr { uchar e; uchar4 q; };
+  static inline RawHdr load_raw(device const uchar* b, ushort sub) {
+    const uint e0 = (sub == 0) ? uint(b[0]) : 0u;
+    const uchar e = uchar(quad_broadcast(e0, ushort(0)));
+    const uchar4 q = uchar4(*(device const packed_uchar4*)(b + 1 + 4 * sub));
+    return RawHdr{e, q};
+  }
+  static inline float dot_raw(RawHdr h, ushort sub, thread const float4* xr) {
+    (void)sub;
+    float4 lo, hi;
+    if (q_use_mxfp4_opt()) {
+      lo = float4(q_mxfp4_lut[h.q.x & 15u], q_mxfp4_lut[h.q.y & 15u], q_mxfp4_lut[h.q.z & 15u], q_mxfp4_lut[h.q.w & 15u]);
+      hi = float4(q_mxfp4_lut[h.q.x >> 4],  q_mxfp4_lut[h.q.y >> 4],  q_mxfp4_lut[h.q.z >> 4],  q_mxfp4_lut[h.q.w >> 4]);
+    } else {
+      lo = float4(fp4_val(h.q.x & 15u), fp4_val(h.q.y & 15u), fp4_val(h.q.z & 15u), fp4_val(h.q.w & 15u));
+      hi = float4(fp4_val(h.q.x >> 4),  fp4_val(h.q.y >> 4),  fp4_val(h.q.z >> 4),  fp4_val(h.q.w >> 4));
+    }
+    {
+      #pragma clang fp reassociate(off)
+      return e8m0_half(h.e) * (metal::dot(lo, xr[0]) + metal::dot(hi, xr[1]));
+    }
   }
   static inline void deq(device const uchar* b, ushort sub, thread float4* w) {
     const float d = e8m0_half(b[0]);
