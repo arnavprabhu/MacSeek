@@ -3,7 +3,7 @@
 MacSeek reads `MACSEEK_*` environment variables through the helpers in `src/core/env.hpp` (`env_int`, `env_bool`, `env_f`, `env_str`) and a small number of direct `getenv()` lookups.
 
 - **Boolean flags**: parsed as integers (`0` = off, non-zero integer = on; unset or empty string uses the default). `MACSEEK_VERBOSE` uses `env_bool()` consistently across `src/model/ds41.mm` (default `true`), `src/app/main.cpp` (default `false`), and `src/store/experts.mm` (default `false`), so `MACSEEK_VERBOSE=0` disables verbose logs everywhere and `MACSEEK_VERBOSE=1` enables them everywhere.
-- **Scope**: this document covers all **233** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
+- **Scope**: this document covers all **237** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
   1. [Tier 1: User-facing runtime variables](#tier-1-user-facing-runtime-variables)
   2. [Tier 2: Advanced tuning variables](#tier-2-advanced-tuning-variables)
   3. [Tier 3: Internal debug, profiling, and test variables](#tier-3-internal-debug-profiling-and-test-variables)
@@ -84,6 +84,9 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_PARALLEL_ROUTER_INIT` | `1` | `src/model/ds41.mm` | Parallelize startup router BF16 validation/packing and predictor router quantization across layers (`0` = sequential). |
 | `MACSEEK_FUSED_ROUTER_INIT` | `1` | `src/model/ds41.mm` | Fuse startup router F32→BF16 validation/packing with predictor (`Q4_0`/`Q8_0`) quantization in a single pass (`0` = separate passes). |
 | `MACSEEK_ARENA_PREFAULT` | `1` | `src/store/experts.mm` | Prefault anonymous expert arena pages at allocation time. |
+| `MACSEEK_ARENA_PREFAULT_ASYNC` | `0` | `src/store/experts.mm`, `src/core/startup.cpp` | Opt-in async tail prefault: prefault only a bounded low-index prefix synchronously and fault remaining untouched free slots in background workers when `MACSEEK_ARENA_PREFAULT=1` and `MACSEEK_ARENA_MLOCK=0` (`0` = default legacy synchronous full-arena prefault; `1` = enable async tail prefault). |
+| `MACSEEK_ARENA_PREFAULT_SYNC_MB` | `512` | `src/store/experts.mm`, `src/core/startup.cpp` | Synchronous prefix prefault byte budget in MiB across size classes (subject to a 12-slot per-class floor) when `MACSEEK_ARENA_PREFAULT_ASYNC=1`. |
+| `MACSEEK_ARENA_PREFAULT_THREADS` | `2` | `src/store/experts.mm`, `src/core/startup.cpp` | Number of low-priority background prefault worker threads (clamped to `1..8`) when `MACSEEK_ARENA_PREFAULT_ASYNC=1`. |
 | `MACSEEK_ARENA_MLOCK` | `0` | `src/store/experts.mm` | Wire (`mlock`) the expert arena pages (`1` = on). |
 | `MACSEEK_CLASS_SLACK_PCT` | `9.0` | `src/store/experts.mm` | Per-size-class slot allocation slack percentage. |
 | `MACSEEK_POLICY` | `"lfu"` (or `"static"` if `MACSEEK_ROUTING_STATS` set) | `src/store/experts.mm` | Expert cache eviction policy: `lfu`, `lru`, or `static`. |
@@ -99,8 +102,9 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_IO_PF_GU2` | `0` | `src/store/io_pool.cpp` | Enable two-phase gate+up I/O splitting during prefill reads (`1` = enabled). |
 | `MACSEEK_IOPOOL_BATCH_SCOPE` | `0` | `src/store/io_pool.cpp` | Restrict demand-queue gate+up-first chunk reordering in `IoPool` to requests sharing the head request's `batch_id` (`0` = legacy cross-batch global lookahead, `1` = opt-in batch-scoped). |
 | `MACSEEK_PF_COLD` | `1` | `src/store/experts.mm` | Insert prefetched experts as cold candidates so unused prefetches evict first. |
-| `MACSEEK_PF_QDEPTH_CAP` | `0` (uncapped; `4` when `MACSEEK_PF_SLOT_AUTO=1` on large slots) | `src/store/prefetch_policy.hpp` | Maximum in-flight prefetch queue depth (`0` = no cap). |
-| `MACSEEK_PF_SLOT_AUTO` | `0` | `src/store/prefetch_policy.hpp` | Opt-in slot-size-aware decode/verify prefetch caps when slot size exceeds `MACSEEK_PF_LARGE_SLOT_MB` (`0` = legacy defaults; `1` = enable). |
+| `MACSEEK_PF_QDEPTH_CAP` | `0` (uncapped; `4` when `MACSEEK_PF_SLOT_AUTO=1` on large slots) | `src/store/prefetch_policy.hpp` | Maximum in-flight speculative prefetch queue depth (`0` = no cap). |
+| `MACSEEK_PF_BULK_QDEPTH_CAP` | `0` (uncapped) | `src/store/prefetch_policy.hpp` | Maximum in-flight bulk prefill lookahead queue depth (`0` = bypass decode `qdepth_cap`). |
+| `MACSEEK_PF_SLOT_AUTO` | `0` | `src/store/prefetch_policy.hpp` | Opt-in slot-size-aware decode/verify prefetch caps when slot size exceeds `MACSEEK_PF_LARGE_SLOT_MB` (`0` = legacy defaults; `1` = enable; model-level MXFP4-T4/IQ1_S benchmarks pending). |
 | `MACSEEK_PF_COUNT_INFLIGHT` | `0` | `src/store/prefetch_policy.hpp`, `src/store/experts.mm` | Opt-in tracking of both queued and active worker-executing prefetch requests against `qdepth_cap` (`0` = queued-only legacy count; `1` = include active in-flight requests). |
 | `MACSEEK_PF_LARGE_SLOT_MB` | `12.0` | `src/store/prefetch_policy.hpp` | Expert slot size threshold in MiB above which `MACSEEK_PF_SLOT_AUTO=1` enables large-slot prefetch caps. |
 | `MACSEEK_EMBD_RESIDENT` | `0` | `src/store/weights.cpp` | Keep `token_embd.weight` resident on GPU (`0` = `pread` on demand). |

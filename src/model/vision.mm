@@ -7,6 +7,7 @@
 #endif
 
 #include "model/vision.hpp"
+#include "model/vision_load.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -33,24 +34,8 @@ namespace {
 
 inline size_t align256(size_t v) { return (v + 255) & ~(size_t)255; }
 
-inline float f16_to_f32(uint16_t h) {
-  return static_cast<float>(std::bit_cast<_Float16>(h));
-}
-
-inline uint16_t f32_to_bf16_bits(float v) {
-  uint32_t u = std::bit_cast<uint32_t>(v);
-  if ((u & 0x7FFFFFFFu) <= 0x7F800000u) u += 0x7FFFu + ((u >> 16) & 1u);
-  return (uint16_t)(u >> 16);
-}
-
 inline float round_bf16_f32(float v) {
   return std::bit_cast<float>((uint32_t)f32_to_bf16_bits(v) << 16);
-}
-
-void bf16_to_f32_array(const uint16_t* src, float* dst, size_t n) {
-  for (size_t i = 0; i < n; i++) {
-    dst[i] = std::bit_cast<float>((uint32_t)src[i] << 16);
-  }
 }
 
 bool is_allowed_image_uti(CFStringRef uti) {
@@ -472,100 +457,6 @@ void resize_vert_rows(const uint8_t* __restrict__ horiz, uint8_t* __restrict__ d
   }
 }
 
-bool read_f32_into(const Gguf& g, const std::string& name, size_t expected_nel, float* dst, std::string* err) {
-  const TensorInfo* ti = g.find(name);
-  if (!ti) {
-    if (err) *err = "mmproj missing tensor: " + name;
-    return false;
-  }
-  if ((size_t)ti->nelements() != expected_nel) {
-    if (err) *err = "mmproj tensor size mismatch on " + name;
-    return false;
-  }
-  if (ti->type == GType::F32) {
-    if (pread_full(g.fd(ti->split), dst, expected_nel * 4, ti->offset) != (long long)(expected_nel * 4)) {
-      if (err) *err = "mmproj read failed on " + name;
-      return false;
-    }
-  } else if (ti->type == GType::BF16 || ti->type == GType::F16) {
-    std::vector<uint16_t> tmp(expected_nel);
-    if (pread_full(g.fd(ti->split), tmp.data(), expected_nel * 2, ti->offset) != (long long)(expected_nel * 2)) {
-      if (err) *err = "mmproj read failed on " + name;
-      return false;
-    }
-    if (ti->type == GType::BF16) bf16_to_f32_array(tmp.data(), dst, expected_nel);
-    else for (size_t i = 0; i < expected_nel; i++) dst[i] = f16_to_f32(tmp[i]);
-  } else {
-    if (err) *err = "mmproj unsupported tensor type on " + name;
-    return false;
-  }
-  return true;
-}
-
-bool read_bf16_into(const Gguf& g, const std::string& name, size_t expected_nel, uint16_t* dst, std::string* err) {
-  const TensorInfo* ti = g.find(name);
-  if (!ti) {
-    if (err) *err = "mmproj missing tensor: " + name;
-    return false;
-  }
-  if ((size_t)ti->nelements() != expected_nel) {
-    if (err) *err = "mmproj tensor size mismatch on " + name;
-    return false;
-  }
-  if (ti->type == GType::BF16) {
-    if (pread_full(g.fd(ti->split), dst, expected_nel * 2, ti->offset) != (long long)(expected_nel * 2)) {
-      if (err) *err = "mmproj read failed on " + name;
-      return false;
-    }
-  } else if (ti->type == GType::F32) {
-    constexpr size_t kChunkElems = 262144;  // 1 MiB temporary buffer
-    std::vector<float> tmp(std::min(expected_nel, kChunkElems));
-    size_t done = 0;
-    while (done < expected_nel) {
-      const size_t n = std::min(kChunkElems, expected_nel - done);
-      const size_t bytes = n * sizeof(float);
-      if (pread_full(g.fd(ti->split), tmp.data(), bytes, ti->offset + (uint64_t)done * sizeof(float)) !=
-          (long long)bytes) {
-        if (err) *err = "mmproj read failed on " + name;
-        return false;
-      }
-      for (size_t i = 0; i < n; i++) dst[done + i] = f32_to_bf16_bits(tmp[i]);
-      done += n;
-    }
-  } else if (ti->type == GType::F16) {
-    std::vector<uint16_t> tmp(expected_nel);
-    if (pread_full(g.fd(ti->split), tmp.data(), expected_nel * 2, ti->offset) != (long long)(expected_nel * 2)) {
-      if (err) *err = "mmproj read failed on " + name;
-      return false;
-    }
-    for (size_t i = 0; i < expected_nel; i++) dst[i] = f32_to_bf16_bits(f16_to_f32(tmp[i]));
-  } else if (ti->type == GType::Q8_0) {
-    // Q8_0: blocks of 32 elements, fp16 scale + 32 signed quants (34 bytes per block).
-    if (expected_nel % 32 != 0) {
-      if (err) *err = "mmproj Q8_0 tensor size not block-aligned on " + name;
-      return false;
-    }
-    const size_t nblocks = expected_nel / 32;
-    std::vector<uint8_t> tmp(nblocks * 34);
-    if (pread_full(g.fd(ti->split), tmp.data(), tmp.size(), ti->offset) != (long long)tmp.size()) {
-      if (err) *err = "mmproj read failed on " + name;
-      return false;
-    }
-    const uint8_t* p = tmp.data();
-    for (size_t b = 0; b < nblocks; b++, p += 34) {
-      uint16_t d_bits;
-      memcpy(&d_bits, p, 2);
-      const float d = f16_to_f32(d_bits);
-      const int8_t* qs = reinterpret_cast<const int8_t*>(p + 2);
-      for (int i = 0; i < 32; i++) dst[b * 32 + (size_t)i] = f32_to_bf16_bits(d * (float)qs[i]);
-    }
-  } else {
-    if (err) *err = "mmproj unsupported tensor type on " + name;
-    return false;
-  }
-  return true;
-}
-
 struct VisPso {
   void* gemm_f32 = nullptr;
   void* gemm_bf16 = nullptr;
@@ -803,27 +694,6 @@ std::unique_ptr<VisionEncoder> VisionEncoder::load(const std::string& mmproj_pat
   ve->img_end_     = sub(off_end, PD * 4);
   ve->img_newline_ = sub(off_nl, PD * 4);
 
-  {
-    std::vector<float> pw_raw(D * patch_dim);
-    if (!read_f32_into(g, "v.patch_embd.weight", D * patch_dim, pw_raw.data(), err)) return nullptr;
-    float* pw_dst = (float*)ve->patch_w_.cpu();
-    memset(pw_dst, 0, D * PC * sizeof(float));
-    for (size_t r = 0; r < D; r++) {
-      memcpy(pw_dst + r * PC, pw_raw.data() + r * patch_dim, patch_dim * sizeof(float));
-    }
-  }
-  if (!read_f32_into(g, "v.patch_embd.bias", D, (float*)ve->patch_b_.cpu(), err) ||
-      !read_f32_into(g, "v.post_ln.weight", D, (float*)ve->post_ln_w_.cpu(), err) ||
-      !read_bf16_into(g, "mm.1.weight", PD * (D * R * R), (uint16_t*)ve->mm1_w_.cpu(), err) ||
-      !read_f32_into(g, "mm.1.bias", PD, (float*)ve->mm1_b_.cpu(), err) ||
-      !read_bf16_into(g, "mm.2.weight", PD * PD, (uint16_t*)ve->mm2_w_.cpu(), err) ||
-      !read_f32_into(g, "mm.2.bias", PD, (float*)ve->mm2_b_.cpu(), err) ||
-      !read_f32_into(g, "v.token_embd.img_start", PD, (float*)ve->img_start_.cpu(), err) ||
-      !read_f32_into(g, "v.token_embd.img_end", PD, (float*)ve->img_end_.cpu(), err) ||
-      !read_f32_into(g, "v.image_newline", PD, (float*)ve->img_newline_.cpu(), err)) {
-    return nullptr;
-  }
-
   ve->blocks_.resize((size_t)ve->n_layers_);
   for (int l = 0; l < ve->n_layers_; l++) {
     auto& B = ve->blocks_[(size_t)l];
@@ -836,21 +706,64 @@ std::unique_ptr<VisionEncoder> VisionEncoder::load(const std::string& mmproj_pat
     B.ln2_w     = sub(o.ln2, D * 4);
     B.gate_up_w = sub(o.gu_w, 2 * I * D * 2);
     B.down_w    = sub(o.down_w, D * I * 2);
+  }
 
+  // Validate all tensor descriptors upfront on the main thread before spawning workers.
+  VisionTensorLoadDesc patch_w_desc;
+  if (!prepare_vision_tensor_desc(g, "v.patch_embd.weight", D * patch_dim, VisionTargetFormat::F32, nullptr,
+                                  patch_w_desc, err)) {
+    return nullptr;
+  }
+
+  std::vector<VisionTensorLoadDesc> descs;
+  descs.reserve(9 + (size_t)ve->n_layers_ * 9);
+  auto add_desc = [&](const std::string& name, size_t expected_nel, VisionTargetFormat target, void* dst) -> bool {
+    VisionTensorLoadDesc desc;
+    if (!prepare_vision_tensor_desc(g, name, expected_nel, target, dst, desc, err)) return false;
+    descs.push_back(std::move(desc));
+    return true;
+  };
+
+  if (!add_desc("v.patch_embd.bias", D, VisionTargetFormat::F32, ve->patch_b_.cpu()) ||
+      !add_desc("v.post_ln.weight", D, VisionTargetFormat::F32, ve->post_ln_w_.cpu()) ||
+      !add_desc("mm.1.weight", PD * (D * R * R), VisionTargetFormat::BF16, ve->mm1_w_.cpu()) ||
+      !add_desc("mm.1.bias", PD, VisionTargetFormat::F32, ve->mm1_b_.cpu()) ||
+      !add_desc("mm.2.weight", PD * PD, VisionTargetFormat::BF16, ve->mm2_w_.cpu()) ||
+      !add_desc("mm.2.bias", PD, VisionTargetFormat::F32, ve->mm2_b_.cpu()) ||
+      !add_desc("v.token_embd.img_start", PD, VisionTargetFormat::F32, ve->img_start_.cpu()) ||
+      !add_desc("v.token_embd.img_end", PD, VisionTargetFormat::F32, ve->img_end_.cpu()) ||
+      !add_desc("v.image_newline", PD, VisionTargetFormat::F32, ve->img_newline_.cpu())) {
+    return nullptr;
+  }
+
+  for (int l = 0; l < ve->n_layers_; l++) {
+    const auto& B = ve->blocks_[(size_t)l];
     const std::string pre = "v.blk." + std::to_string(l) + ".";
     uint16_t* gu = (uint16_t*)B.gate_up_w.cpu();
-    if (!read_f32_into(g, pre + "ln1.weight", D, (float*)B.ln1_w.cpu(), err) ||
-        !read_bf16_into(g, pre + "attn_qkv.weight", 3 * D * D, (uint16_t*)B.qkv_w.cpu(), err) ||
-        !read_f32_into(g, pre + "attn_qkv.bias", 3 * D, (float*)B.qkv_b.cpu(), err) ||
-        !read_bf16_into(g, pre + "attn_out.weight", D * D, (uint16_t*)B.out_w.cpu(), err) ||
-        !read_f32_into(g, pre + "attn_out.bias", D, (float*)B.out_b.cpu(), err) ||
-        !read_f32_into(g, pre + "ln2.weight", D, (float*)B.ln2_w.cpu(), err) ||
-        !read_bf16_into(g, pre + "ffn_gate.weight", I * D, gu, err) ||
-        !read_bf16_into(g, pre + "ffn_up.weight", I * D, gu + I * D, err) ||
-        !read_bf16_into(g, pre + "ffn_down.weight", D * I, (uint16_t*)B.down_w.cpu(), err)) {
+    if (!add_desc(pre + "ln1.weight", D, VisionTargetFormat::F32, B.ln1_w.cpu()) ||
+        !add_desc(pre + "attn_qkv.weight", 3 * D * D, VisionTargetFormat::BF16, B.qkv_w.cpu()) ||
+        !add_desc(pre + "attn_qkv.bias", 3 * D, VisionTargetFormat::F32, B.qkv_b.cpu()) ||
+        !add_desc(pre + "attn_out.weight", D * D, VisionTargetFormat::BF16, B.out_w.cpu()) ||
+        !add_desc(pre + "attn_out.bias", D, VisionTargetFormat::F32, B.out_b.cpu()) ||
+        !add_desc(pre + "ln2.weight", D, VisionTargetFormat::F32, B.ln2_w.cpu()) ||
+        !add_desc(pre + "ffn_gate.weight", I * D, VisionTargetFormat::BF16, gu) ||
+        !add_desc(pre + "ffn_up.weight", I * D, VisionTargetFormat::BF16, gu + I * D) ||
+        !add_desc(pre + "ffn_down.weight", D * I, VisionTargetFormat::BF16, B.down_w.cpu())) {
       return nullptr;
     }
   }
+
+  {
+    std::vector<float> pw_raw(D * patch_dim);
+    patch_w_desc.dst = pw_raw.data();
+    if (!load_vision_tensors_parallel({patch_w_desc}, err, 1)) return nullptr;
+    float* pw_dst = (float*)ve->patch_w_.cpu();
+    memset(pw_dst, 0, D * PC * sizeof(float));
+    for (size_t r = 0; r < D; r++) {
+      memcpy(pw_dst + r * PC, pw_raw.data() + r * patch_dim, patch_dim * sizeof(float));
+    }
+  }
+  if (!load_vision_tensors_parallel(descs, err)) return nullptr;
   ve->w_resident_ = dev.add_resident({ve->w_buf_});
   (void)VisPso::get();  // pre-warm vision Metal pipelines at startup
 
