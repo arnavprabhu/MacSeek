@@ -1,9 +1,16 @@
 // Portable CPU-side quantization capability predicates, tile-override parsers, and shared kernel-name lookup helpers.
+#include "core/env.hpp"
 #include "kernels/quant.hpp"
 #include "kernels/quant_support.hpp"
+#include "core/env.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <string_view>
+
+#include <cerrno>
+#include <cstdlib>
+#include <string>
 
 namespace ms::q {
 
@@ -124,6 +131,64 @@ const char* mm_moe_name(QType t) {
   }
 }
 
+int gpu_qk(QType t) { return block_elems(t) == 1 ? 256 : block_elems(t); }
+
+int gpu_lpb(QType t) {
+  switch (t) {
+    case QType::F32: case QType::F16: case QType::BF16: return 32;
+    case QType::Q4_0: case QType::Q8_0: case QType::MXFP4: case QType::Q1_0: return 4;
+    case QType::IQ2_S: case QType::IQ3_XXS: case QType::IQ3_S: return 8;
+    default: return 16;
+  }
+}
+
+bool mxfp4_opt_env() { return env_int("MACSEEK_MXFP4_OPT", 0) != 0; }
+
+MvCfg matvec_auto_cfg(QType t, int rows, int cols, bool mxfp4_opt) {
+  MvCfg c;
+  const int bpi = 32 / gpu_lpb(t);
+  const int iters = (cols / gpu_qk(t) + bpi - 1) / bpi;
+  if (t == QType::IQ2_S || t == QType::IQ3_XXS || t == QType::IQ3_S) {
+    c.nr = rows >= 8192 ? 4 : rows >= 1024 ? 2 : 1; c.ks = 1; c.rsg = 2;
+    return c;
+  }
+  if (t == QType::Q1_0) {
+    c.nr = rows >= 1024 ? 4 : 1; c.ks = 1; c.rsg = rows >= 8192 ? 2 : 1;
+    return c;
+  }
+  if (t == QType::MXFP4 && mxfp4_opt) {
+    c.nr = rows >= 1024 ? 4 : 1; c.ks = 1; c.rsg = rows >= 8192 ? 2 : 1;
+    return c;
+  }
+  if (t == QType::IQ1_S || t == QType::IQ1_M || t == QType::IQ2_XXS || t == QType::IQ2_XS) {  // ALU-bound decode
+    c.nr = rows >= 1024 ? 4 : 1; c.ks = iters >= 8 ? 2 : 1; c.rsg = 2;
+    return c;
+  }
+  if (t == QType::Q5_K || t == QType::Q4_K) {  // higher register pressure: fewer rows/sg keeps occupancy high (bench_qmatvec --sweep)
+    if (cols <= 1536 && rows >= 8192) { c.nr = 2; c.rsg = 2; c.ks = 1; return c; }
+    c.nr = 1;
+    if (rows >= 65536 || (cols <= 2560 && rows >= 4096)) { c.ks = 1; c.rsg = 4; return c; }
+    c.ks = iters >= 8 ? 4 : (iters >= 4 ? 2 : 1);
+    c.rsg = std::max(1, 4 / c.ks);
+    return c;
+  }
+  c.nr = rows >= 8192 ? 4 : rows >= 2048 ? 2 : 1;
+  c.ks = 1;
+  while (c.ks < 32 && c.ks * 2 <= iters && (c.ks < 8 || (long)rows / c.nr * c.ks < 4096)) c.ks *= 2;
+  c.rsg = std::max(1, 8 / c.ks);
+  return c;
+}
+
+MvCfg apply_matvec_cfg_overrides(MvCfg base, MvCfg explicit_cfg, MvCfg env_cfg) {
+  if (explicit_cfg.nr) base.nr = explicit_cfg.nr;
+  if (explicit_cfg.rsg) base.rsg = explicit_cfg.rsg;
+  if (explicit_cfg.ks) base.ks = explicit_cfg.ks;
+  if (env_cfg.nr) base.nr = env_cfg.nr;
+  if (env_cfg.rsg) base.rsg = env_cfg.rsg;
+  if (env_cfg.ks) base.ks = env_cfg.ks;
+  return base;
+}
+
 }  // namespace detail
 
 bool matvec_supported(QType t) { return detail::kname(t) != nullptr; }
@@ -142,5 +207,71 @@ bool matmul_supported(QType t) { return detail::kname(t) != nullptr && t != QTyp
 bool moe_routed_supported(QType t) { return detail::moe_routed_name(t) != nullptr && detail::mm_moe_name(t) != nullptr; }
 
 bool moe_shared_supported(QType t) { return detail::moe_shared_name(t) != nullptr && detail::mm_moe_name(t) != nullptr; }
+
+bool moe_prefill_deqq_opt_from_env() {
+  return env_int("MACSEEK_MOEP_DEQQ_OPT", 0) != 0;
+}
+
+MoeRKern moe_prefill_rk(QType t, bool down, int cls, bool deqq_opt) {
+  if (cls < 0 || cls >= kMoeTileCls) return MoeRKern{0, 0, 0, 0};
+  static const char* envs[2][kMoeTileCls] = {
+      {"MACSEEK_MOEP_RGU64", "MACSEEK_MOEP_RGU48", "MACSEEK_MOEP_RGU", "MACSEEK_MOEP_RGU16"},
+      {"MACSEEK_MOEP_RD64", "MACSEEK_MOEP_RD48", "MACSEEK_MOEP_RD", "MACSEEK_MOEP_RD16"}};
+  const bool is_1bit = (t == QType::IQ1_S || t == QType::IQ1_M || t == QType::Q1_0);
+  const int tk_gu = (is_1bit || (deqq_opt && t == QType::MXFP4)) ? 64 : 32;
+  const int tk_dn = (deqq_opt && (is_1bit || t == QType::MXFP4)) ? 64 : 32;
+  static const MoeRKern dg[kMoeTileCls] = {{64, 16, 0, 4}, {48, 16, 0, 4}, {32, 32, 0, 4}, {16, 32, 0, 4}};
+  static const MoeRKern dd[kMoeTileCls] = {{64, 32, 0, 4}, {48, 32, 0, 4}, {32, 64, 0, 4}, {16, 64, 0, 4}};
+  MoeRKern d = down ? dd[cls] : dg[cls];
+  if (d.tm) d.tk = down ? tk_dn : tk_gu;
+  std::string v = env_str(envs[down ? 1 : 0][cls], "");
+  if (v == "0") return MoeRKern{0, 0, 0, 0};
+  if (!v.empty()) parse_moe_rk(v, d);
+  return d;
+}
+
+bool moe_prefill_has_base(QType t) {
+  return t == QType::IQ2_S || t == QType::IQ3_XXS || t == QType::IQ3_S || t == QType::Q1_0 ||
+         t == QType::MXFP4 || t == QType::Q4_K || t == QType::Q3_K || t == QType::Q2_K;
+}
+
+size_t moe_prefill_tg_bytes(QType t, bool deqq_opt) {
+  if (t == QType::IQ3_XXS) return 2048;
+  if (t == QType::IQ2_S) return deqq_opt ? 2048 : 16;
+  if (t == QType::IQ2_XXS || t == QType::IQ3_S) return 4096;
+  if (t == QType::IQ2_XS) return 8192;
+  return 16;
+}
+
+std::string moe_prefill_rname(const char* kind, const char* kn, QType t, const MoeRKern& k, bool deqq_opt) {
+  std::string s = std::string(kind) + kn + "_" + std::to_string(k.tm) + "x" + std::to_string(k.tn) + "k" +
+                  std::to_string(k.tk) + "s" + std::to_string(k.nsg);
+  if (!deqq_opt && moe_prefill_has_base(t)) s += "_base";
+  return s;
+}
+
+bool moe_gu_um8_from_env(bool dflt) {
+  const char* v = std::getenv("MACSEEK_MOE_GU_UM8");
+  if (!v || !*v) return dflt;
+  errno = 0;
+  char* end = nullptr;
+  long parsed = std::strtol(v, &end, 10);
+  if (errno == ERANGE || end == v || *end != '\0') return dflt;
+  return parsed != 0;
+}
+
+bool moe_verify_use_um8(int n, bool um8_enabled) {
+  return um8_enabled && n >= 5;
+}
+
+bool moe_verify_use_um8_tile(int n, uint32_t nu, bool um8_enabled) {
+  return moe_verify_use_um8(n, um8_enabled) && nu >= 5u;
+}
+
+std::string moe_verify_um_kernel_name(QType t, bool mt8) {
+  const char* r_gu = detail::moe_routed_name(t);
+  if (!r_gu) return {};
+  return std::string(mt8 ? "q_moe_gu_t_r_uM8_" : "q_moe_gu_t_r_uM_") + r_gu + "_r1";
+}
 
 }  // namespace ms::q
