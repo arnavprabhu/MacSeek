@@ -4632,11 +4632,38 @@ test("@media (forced-colors: active) styles overflow budget bar, invalid banners
     /\.tools-bar\.invalid\s+button\s*\{[^}]*forced-color-adjust:\s*none;[^}]*background:\s*Highlight;[^}]*color:\s*HighlightText;[^}]*border-color:\s*HighlightText;/,
   );
 
+  // Active header buttons (expanded, pressed, confirm) must keep system colors on hover and focus.
+  assert.match(
+    fcBlock,
+    /header\s+\.acts\s+button\[data-confirm="true"\][\s\S]*?header\s+\.acts\s+button\[aria-expanded="true"\]:not\(:disabled\):hover[\s\S]*?header\s+\.acts\s+button\[aria-pressed="true"\]:not\(:disabled\):hover[\s\S]*?header\s+\.acts\s+button\[data-confirm="true"\]:not\(:disabled\):hover[\s\S]*?forced-color-adjust:\s*none;[^}]*background:\s*Highlight;[^}]*color:\s*HighlightText;/,
+  );
+  assert.match(
+    fcBlock,
+    /header\s+\.acts\s+button\[data-confirm="true"\]:focus-visible[\s\S]*?header\s+\.acts\s+button\[aria-expanded="true"\]:not\(:disabled\):hover:focus-visible[\s\S]*?header\s+\.acts\s+button\[aria-pressed="true"\]:not\(:disabled\):hover:focus-visible[\s\S]*?header\s+\.acts\s+button\[data-confirm="true"\]:not\(:disabled\):hover:focus-visible[\s\S]*?outline:\s*2px solid HighlightText;/,
+  );
+
+  // Composer error/notice banners and their dismiss buttons must use system colors.
+  assert.match(
+    fcBlock,
+    /#attach-err\s*,[\s\S]*?#text-attach-notice\s*,[\s\S]*?\.composer-err\s*,[\s\S]*?forced-color-adjust:\s*none;[^}]*background:\s*Highlight;[^}]*color:\s*HighlightText;[^}]*border-left:\s*4px solid Highlight;/,
+  );
+  assert.match(
+    fcBlock,
+    /#attach-err\s+button\s*,[\s\S]*?\.tools-bar\.invalid\s+button\s*\{[^}]*forced-color-adjust:\s*none;[^}]*background:\s*Highlight;[^}]*color:\s*HighlightText;[^}]*border-color:\s*HighlightText;/,
+  );
+  assert.match(
+    fcBlock,
+    /#attach-err\s+button:hover\s*,[\s\S]*?\.tools-bar\.invalid\s+button:hover\s*\{[^}]*forced-color-adjust:\s*none;[^}]*background:\s*Canvas;[^}]*color:\s*CanvasText;[^}]*border-color:\s*CanvasText;/,
+  );
+
   // Missing focus and focus-visible selectors must be present in forced-colors mode.
   assert.match(fcBlock, /\.tc-input:focus\s*\{[^}]*outline:\s*2px solid Highlight;/);
   assert.match(fcBlock, /\.tools-bar\s+button:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /\.tools-bar\.invalid\s+button:hover:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /#attach-err\s+button:hover:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
   assert.match(fcBlock, /\.tc-btn:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
   assert.match(fcBlock, /\.tc-input:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /#attach-err\s+button:focus-visible\s*,[\s\S]*?#text-attach-notice\s+button:focus-visible\s*,[\s\S]*?\.tools-bar\.invalid\s+button:focus-visible\s*\{[^}]*outline:\s*2px solid HighlightText;/);
   assert.match(fcBlock, /\.tools-bar\.invalid\s+button:focus-visible\s*\{[^}]*outline:\s*2px solid HighlightText;/);
 });
 
