@@ -96,7 +96,7 @@ default 8, 0 = never), `MACSEEK_MM_TILE` (e.g. `128x64_b2`), `MACSEEK_MM_PREDEQ_
 MoE prefill: `MACSEEK_MOEP_PATH` (1 = register-dequant kernels, default; 0 = previous threadgroup-tile kernels, with
 `MACSEEK_MOEP_TM` 64|128), `MACSEEK_MOEP_LAYOUT_CHECK` (1 = run one-time `q_moe_layout_check` startup probe and fall
 back to `path = 0` on mismatch, default; 0 = skip probe), `MACSEEK_MOEP_SHDENSE` (1 = shared expert via half pre-dequant + dense GEMMs, default; 0 =
-grouped kernels), `MACSEEK_MOEP_DEQQ_OPT` (0 = baseline register-path `QDeqq`, default; 1 = opt-in optimized `QDeqq` with 2 KB TG-staged 2-bit packed `IQ2_S` grid, vectorized loads, and `TK=64` down for `IQ1_S`/`IQ1_M`/`Q1_0`), launch shapes per token-tile class `MACSEEK_MOEP_RGU64/_RGU48/_RGU/_RGU16` (gate/up) and
+grouped kernels), `MACSEEK_MOEP_DEQQ_OPT` (0 = baseline register-path `QDeqq`, default; 1 = opt-in optimized `QDeqq` with 2 KB TG-staged 2-bit packed `IQ2_S` grid, vectorized loads, `TK=64` gate/up+down for `MXFP4`, and `TK=64` down for `IQ1_S`/`IQ1_M`/`Q1_0`), launch shapes per token-tile class `MACSEEK_MOEP_RGU64/_RGU48/_RGU/_RGU16` (gate/up) and
 `MACSEEK_MOEP_RD64/_RD48/_RD/_RD16` (down), format `TMxTNkTKsNSG` (instantiated set in quant_moe_prefill.metal; "0"
 turns a class off, except the 32-token one), `MACSEEK_MOEP_SKIP` (PROFILING ONLY, wrong output: bit mask 1 gather,
 2 routed gate/up, 4 shared gate/up, 8 routed down, 16 shared down, 32 reduce, 64 << c routed tile class c).
@@ -170,12 +170,14 @@ one diagnostic line and automatically falls back to the threadgroup-tile path (`
 consecutive weights of a row (`QDeqq`: IQ1_S / IQ1_M / IQ2_S read their grids from device memory to keep TG mem at 16 B,
 or with opt-in `MACSEEK_MOEP_DEQQ_OPT=1` stage a 2-bit packed 2 KB `IQ2_S` grid in threadgroup memory;
 IQ2_XXS / IQ2_XS / IQ3_XXS / IQ3_S copy their 2–8 KB grids into threadgroup memory; generic `Q::deq4` handles Q2_K–Q8_0,
-MXFP4, BF16). gate/up keeps two accumulators (gate, up) per simdgroup; the destination epilogue uses one 8-byte `half4` H
+MXFP4, BF16, while the opt-in `QDeqq` specializations for `MXFP4`/`Q4_K`/`Q3_K`/`Q2_K` use vectorized loads (including
+1-byte-aligned `packed_uchar4` loads for MXFP4's 17-byte blocks). gate/up keeps two accumulators (gate, up) per simdgroup; the destination epilogue uses one 8-byte `half4` H
 store when 4 valid consecutive rows of one token align, and falls back to bounds-checked scalar stores otherwise. Token
 tiles: an expert with m tokens gets ceil(m/64) tiles (one weight dequantization per tile):
 full 64-token tiles + the smallest of 64/48/32/16 that holds the remainder (padding 1.12x on the real distribution vs
-1.52x for fixed 64). Launch shapes (TMxTN, K step): gate/up 64x16, 48x16, 32x32, 16x32 (K 64 for IQ1_S, 32 for IQ2_XXS:
-registers); down 64x32, 48x32, 32x64, 16x64 (K 32 by default; opt-in `TK=64` for `IQ1_S`/`IQ1_M`/`Q1_0` when `MACSEEK_MOEP_DEQQ_OPT=1`); 4 simdgroups per threadgroup. The config space is flat (+-1%).
+1.52x for fixed 64). Launch shapes (TMxTN, K step): gate/up 64x16, 48x16, 32x32, 16x32 (K 64 for IQ1_S, 32 for IQ2_XXS;
+opt-in `TK=64` for `MXFP4` when `MACSEEK_MOEP_DEQQ_OPT=1`); down 64x32, 48x32, 32x64, 16x64 (K 32 by default; opt-in
+`TK=64` for `IQ1_S`/`IQ1_M`/`Q1_0` and `MXFP4` when `MACSEEK_MOEP_DEQQ_OPT=1`); 4 simdgroups per threadgroup. The config space is flat (+-1%).
 
 Shared expert (all n tokens, default): gate and up are dequantized to half into W16 slots 0–1 (concurrently with the
 gather), then `q_moe_dgu` (dense 64x64 x2 tiles from device memory + SwiGLU epilogue) runs concurrently with routed

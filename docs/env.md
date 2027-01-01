@@ -311,15 +311,15 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_MOEP_PATH` | `1` | `src/kernels/quant.mm` | Prefill MoE kernel family: `1` = register dequant (`q_moe_r*`), `0` = threadgroup dequant (`q_moe_mm_*`). |
 | `MACSEEK_MOEP_LAYOUT_CHECK` | `1` | `src/kernels/quant.mm` | Run a one-time startup GPU cooperative-tensor layout probe before using prefill MoE register path (`1` = probe and fall back to path `0` on mismatch; `0` = skip probe). |
 | `MACSEEK_MOEP_SHDENSE` | `1` | `src/kernels/quant.mm` | Run prefill shared expert via pre-dequantized F16 dense GEMMs (`0` = grouped kernels). |
-| `MACSEEK_MOEP_DEQQ_OPT` | `0` | `src/kernels/quant.mm` | Opt-in optimized prefill register-path `QDeqq` (2 KB TG-staged `IQ2_S`, vectorized loads, `MXFP4`/`Q4_K`/`Q3_K`/`Q2_K` specializations) and `TK=64` down-projection for `IQ1_S`/`IQ1_M`/`Q1_0` (`0` = baseline kernels and `TK=32` down shapes, `1` = optimized). |
-| `MACSEEK_MOEP_RGU64` | `64x16k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 64-token tile shape (`TMxTNkTKsNSG` or `0` to disable). |
-| `MACSEEK_MOEP_RGU48` | `48x16k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 48-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RGU` | `32x32k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 32-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RGU16` | `16x32k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed gate+up 16-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RD64` | `64x32k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed down 64-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RD48` | `48x32k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed down 48-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RD` | `32x64k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed down 32-token tile shape (`TMxTNkTKsNSG` or `0`). |
-| `MACSEEK_MOEP_RD16` | `16x64k{64\|32}s4` | `src/kernels/quant.mm` | Prefill register-path routed down 16-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_DEQQ_OPT` | `0` | `src/kernels/quant.mm`, `src/kernels/quant_support.cpp` | Opt-in optimized prefill register-path `QDeqq` (2 KB TG-staged `IQ2_S`, vectorized loads, `MXFP4`/`Q4_K`/`Q3_K`/`Q2_K` specializations), `TK=64` gate/up+down for `MXFP4`, and `TK=64` down-projection for `IQ1_S`/`IQ1_M`/`Q1_0` (`0` = baseline default kernels and `TK=32` shapes, `1` = optimized). |
+| `MACSEEK_MOEP_RGU64` | `64x16k{64\|32}s4` | `src/kernels/quant_support.cpp`, `src/kernels/quant.mm` | Prefill register-path routed gate+up 64-token tile shape (`TMxTNkTKsNSG` or `0` to disable). |
+| `MACSEEK_MOEP_RGU48` | `48x16k{64\|32}s4` | `src/kernels/quant_support.cpp`, `src/kernels/quant.mm` | Prefill register-path routed gate+up 48-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RGU` | `32x32k{64\|32}s4` | `src/kernels/quant_support.cpp`, `src/kernels/quant.mm` | Prefill register-path routed gate+up 32-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RGU16` | `16x32k{64\|32}s4` | `src/kernels/quant_support.cpp`, `src/kernels/quant.mm` | Prefill register-path routed gate+up 16-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RD64` | `64x32k{64\|32}s4` | `src/kernels/quant_support.cpp`, `src/kernels/quant.mm` | Prefill register-path routed down 64-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RD48` | `48x32k{64\|32}s4` | `src/kernels/quant_support.cpp`, `src/kernels/quant.mm` | Prefill register-path routed down 48-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RD` | `32x64k{64\|32}s4` | `src/kernels/quant_support.cpp`, `src/kernels/quant.mm` | Prefill register-path routed down 32-token tile shape (`TMxTNkTKsNSG` or `0`). |
+| `MACSEEK_MOEP_RD16` | `16x64k{64\|32}s4` | `src/kernels/quant_support.cpp`, `src/kernels/quant.mm` | Prefill register-path routed down 16-token tile shape (`TMxTNkTKsNSG` or `0`). |
 
 ---
 

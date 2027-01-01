@@ -2,6 +2,9 @@
 // Quant type ids and block geometry (plain C++, no Metal). Values match ggml_type ids so GGUF type fields map 1:1.
 #include <cstddef>
 #include <cstdint>
+#include <string>
+
+#include "kernels/quant_support.hpp"
 
 namespace ms::q {
 
@@ -57,5 +60,15 @@ inline const char* type_name(QType t) {
   }
   return "?";
 }
+
+// Prefill MoE register-path tile class count.
+constexpr int kMoeTileCls = 4;
+
+// Portable prefill MoE register-path dispatch helpers (implemented in quant_support.cpp).
+bool moe_prefill_deqq_opt_from_env();
+MoeRKern moe_prefill_rk(QType t, bool down, int cls, bool deqq_opt);
+bool moe_prefill_has_base(QType t);
+size_t moe_prefill_tg_bytes(QType t, bool deqq_opt);
+std::string moe_prefill_rname(const char* kind, const char* kn, QType t, const MoeRKern& k, bool deqq_opt);
 
 }  // namespace ms::q
