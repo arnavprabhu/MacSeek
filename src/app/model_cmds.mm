@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -19,8 +20,16 @@ namespace {
 std::vector<int32_t> read_ids(const std::string& path) {
   std::ifstream f(path, std::ios::binary | std::ios::ate);
   if (!f) { fprintf(stderr, "cannot read %s\n", path.c_str()); exit(1); }
-  size_t n = (size_t)f.tellg() / 4; f.seekg(0);
-  std::vector<int32_t> v(n); f.read((char*)v.data(), n * 4);
+  const std::streampos end_pos = f.tellg();
+  if (end_pos < 0) { fprintf(stderr, "cannot determine size of %s\n", path.c_str()); exit(1); }
+  const size_t n = static_cast<size_t>(end_pos) / 4;
+  f.seekg(0);
+  if (!f) { fprintf(stderr, "cannot seek %s\n", path.c_str()); exit(1); }
+  std::vector<int32_t> v(n);
+  if (n > 0) {
+    f.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(n * 4));
+    if (!f) { fprintf(stderr, "failed reading %s\n", path.c_str()); exit(1); }
+  }
   return v;
 }
 void write_logits(const std::string& path, const std::vector<int32_t>& toks, const float* rows, int n_pos, int V, int first_pos) {
@@ -41,6 +50,12 @@ static std::vector<std::string> split_csv(const std::string& s) {
 int cmd_logits(const ms::cli::ParsedArgs& a) {
   auto ins = split_csv(a.get("--ids")), outs = split_csv(a.get("--out"));
   if (ins.empty() || ins.size() != outs.size()) { fprintf(stderr, "logits: --ids and --out lists must match\n"); return 2; }
+  int dk = 0;
+  std::string parse_err;
+  if (!ms::cli::parse_opt_int(a, "--decode", 0, dk, 0, std::numeric_limits<int>::max(), &parse_err)) {
+    fprintf(stderr, "logits: %s\n", parse_err.c_str());
+    return 2;
+  }
   ms::ds41::Model m;
   const int V = m.config().vocab;
   for (size_t i = 0; i < ins.size(); i++) {
@@ -51,7 +66,6 @@ int cmd_logits(const ms::cli::ParsedArgs& a) {
     ms::Timer t;
     // --decode K: positions 0..K-1 by prefill, the rest token by token through decode() (teacher forcing). Checks the
     // decode kernels (hc step, router, decode attention, MoE table path) against the same oracle as prefill.
-    const int dk = std::stoi(a.get("--decode", "0"));
     if (dk > 0 && dk < n) {
       m.prefill(toks.data(), dk, lg.data());
       for (int p = dk; p < n; p++) m.decode(toks[p], lg.data() + (size_t)p * V);
@@ -67,8 +81,13 @@ int cmd_logits(const ms::cli::ParsedArgs& a) {
 
 // macseek snapshot --ids corpus.ids --save state.bin [--n N]
 int cmd_snapshot(const ms::cli::ParsedArgs& a) {
+  int n = 0;
+  std::string parse_err;
+  if (!ms::cli::parse_opt_int(a, "--n", 0, n, 0, std::numeric_limits<int>::max(), &parse_err)) {
+    fprintf(stderr, "snapshot: %s\n", parse_err.c_str());
+    return 2;
+  }
   auto toks = read_ids(a.get("--ids"));
-  int n = std::stoi(a.get("--n", "0"));
   if (n <= 0 || n > (int)toks.size()) n = (int)toks.size();
   ms::ds41::Model m;
   ms::Timer t;
@@ -93,9 +112,28 @@ int cmd_snapshot(const ms::cli::ParsedArgs& a) {
 // of real corpus tokens at that depth. Prints one JSON line.
 int cmd_bench(const ms::cli::ParsedArgs& a) {
   std::string st = a.get("--state");
-  int nd = std::stoi(a.get("--decode", "128"));
-  int np = std::stoi(a.get("--prefill", "2048"));
-  int warm = std::stoi(a.get("--warm", "8"));
+  int nd = 128;
+  int np = 2048;
+  int warm = 8;
+  int vex = 0;
+  int spk = 0;
+  int spec_bigram = 1;
+  int spec_byte = 1;
+  int warm_ctrl = 0;
+  int vk = 0;
+  std::string parse_err;
+  if (!ms::cli::parse_opt_int(a, "--decode", 128, nd, 0, std::numeric_limits<int>::max(), &parse_err) ||
+      !ms::cli::parse_opt_int(a, "--prefill", 2048, np, 0, std::numeric_limits<int>::max(), &parse_err) ||
+      !ms::cli::parse_opt_int(a, "--warm", 8, warm, 0, std::numeric_limits<int>::max(), &parse_err) ||
+      !ms::cli::parse_opt_int(a, "--verify-exact", 0, vex, 0, std::numeric_limits<int>::max(), &parse_err) ||
+      !ms::cli::parse_opt_int(a, "--spec", 0, spk, 0, std::numeric_limits<int>::max(), &parse_err) ||
+      !ms::cli::parse_opt_int(a, "--spec-bigram", 1, spec_bigram, 0, 1, &parse_err) ||
+      !ms::cli::parse_opt_int(a, "--spec-byte", 1, spec_byte, 0, 1, &parse_err) ||
+      !ms::cli::parse_opt_int(a, "--warm-ctrl", 0, warm_ctrl, 0, 1, &parse_err) ||
+      !ms::cli::parse_opt_int(a, "--verify", 0, vk, 0, std::numeric_limits<int>::max(), &parse_err)) {
+    fprintf(stderr, "bench: %s\n", parse_err.c_str());
+    return 2;
+  }
   auto corpus = read_ids(a.get("--ids"));
   ms::MemStatus m0 = ms::mem_status();
   ms::ds41::Model m;
@@ -133,7 +171,6 @@ int cmd_bench(const ms::cli::ParsedArgs& a) {
   auto& p = m.profile();
   ms::LayerStats es = m.experts().total_stats();
   // --verify-exact K: verify bit-exactness and wall-time of Model::verify_step(K) against ref_toks (both oracle & forced rollback)
-  const int vex = std::stoi(a.get("--verify-exact", "0"));
   if (vex >= 2 && vex <= 8 && !st.empty()) {
     m.warmup_verify(vex);
     for (int mode = 0; mode < 2; mode++) {  // mode 0 = oracle (100% hit), mode 1 = forced rollback at K/2
@@ -179,15 +216,14 @@ int cmd_bench(const ms::cli::ParsedArgs& a) {
     }
   }
   // --spec K: live end-to-end bit-exact speculative decoding with 6-tier PPM/occurrence/resync/byte SpecDrafter
-  const int spk = std::stoi(a.get("--spec", "0"));
   if (spk >= 2 && spk <= 8) {
     m.warmup_verify(spk);
     load();
     std::string tk_err;
     auto tk_obj = ms::tok::Tokenizer::load_from_gguf(ms::tok::default_gguf_path(), &tk_err);
     ms::ds41::SpecDrafter::Options so; so.max_k = spk;
-    so.use_bigram = std::stoi(a.get("--spec-bigram", "1")) != 0;
-    so.use_byte = std::stoi(a.get("--spec-byte", "1")) != 0;
+    so.use_bigram = spec_bigram != 0;
+    so.use_byte = spec_byte != 0;
     ms::ds41::SpecDrafter drafter(so, tk_obj.get());
     int idx_n = std::min((int)corpus.size(), depth);
     if (idx_n > 0) drafter.observe(corpus.data(), idx_n, false);
@@ -259,7 +295,7 @@ int cmd_bench(const ms::cli::ParsedArgs& a) {
             drafter.tier_hits(7), drafter.tier_props(7), drafter.tier_hits(8), drafter.tier_props(8),
             drafter.cost_ms(1), drafter.cost_ms(2), drafter.cost_ms(4), drafter.cost_ms(6));
     // Also run a warm n=1 bracket right after --spec so warm-cache comparison is 100% fair!
-    if (a.get("--warm-ctrl", "0") == "1") {
+    if (warm_ctrl != 0) {
       load();
       int32_t wtk = depth < (int)corpus.size() ? corpus[depth] : 1;
       for (int i = 0; i < warm; i++) wtk = m.decode(wtk);
@@ -272,7 +308,6 @@ int cmd_bench(const ms::cli::ParsedArgs& a) {
   }
   // --verify K: cost of K-token forward passes through the multi-token path right after decode (speculative-verify
   // cost model): 16 consecutive passes over the corpus continuation, warm expert cache. Printed to stderr.
-  const int vk = std::stoi(a.get("--verify", "0"));
   if (vk > 0) {
     int at = m.pos();
     std::vector<double> ts;
@@ -286,12 +321,13 @@ int cmd_bench(const ms::cli::ParsedArgs& a) {
   }
   // prefill chunk at depth
   double pf_s = 0;
-  if (np > 0) {
+  const int pf_n = np > 0 ? static_cast<int>(std::min<size_t>(static_cast<size_t>(np), corpus.size())) : 0;
+  if (pf_n > 0) {
     load();
-    int s0 = std::min((int)corpus.size() - np, depth);
-    if (s0 < 0) s0 = 0;
+    int s0 = static_cast<int>(std::min<size_t>(corpus.size() - static_cast<size_t>(pf_n),
+                                               static_cast<size_t>(std::max(0, depth))));
     ms::Timer tp;
-    m.prefill(corpus.data() + s0, np);
+    m.prefill(corpus.data() + s0, pf_n);
     pf_s = tp.ms() / 1e3;
   }
   ms::MemStatus m1 = ms::mem_status();
@@ -301,7 +337,7 @@ int cmd_bench(const ms::cli::ParsedArgs& a) {
          depth, nd, nd / dec_s, 1e3 * dec_s / nd, p.gpu_wait_ms / std::max(1, p.tokens), p.expert_ms / std::max(1, p.tokens),
          p.engram_ms / std::max(1, p.tokens), p.encode_ms / std::max(1, p.tokens), p.gpu_ms / std::max(1, p.tokens),
          p.io_stall_ms / std::max(1, p.tokens), es.hit_rate(),
-         es.bytes_read / 1e9 / std::max(1, nd), np, np > 0 ? np / pf_s : 0.0, load_s, ms::swap_grew(m0, m1) ? "true" : "false", (unsigned long long)th, first.c_str(),
+         es.bytes_read / 1e9 / std::max(1, nd), pf_n, pf_n > 0 ? pf_n / pf_s : 0.0, load_s, ms::swap_grew(m0, m1) ? "true" : "false", (unsigned long long)th, first.c_str(),
          (unsigned long long)es.prefetch_issued, (unsigned long long)es.prefetch_used, (unsigned long long)es.prefetch_wasted);
   std::string rpath = a.get("--save-routing");
   if (!rpath.empty()) m.experts().write_routing_stats(rpath);
@@ -311,6 +347,16 @@ int cmd_bench(const ms::cli::ParsedArgs& a) {
 
 // macseek gen -p "text" [-n 64] [--chat] [--temp T] [--ids file]
 int cmd_gen(const ms::cli::ParsedArgs& a) {
+  int n = 64;
+  float temp = 0.f;
+  int spec_k = static_cast<int>(ms::env_int("MACSEEK_SPEC", 8));
+  std::string parse_err;
+  if (!ms::cli::parse_opt_int(a, "-n", 64, n, 0, std::numeric_limits<int>::max(), &parse_err) ||
+      !ms::cli::parse_opt_float(a, "--temp", 0.f, temp, 0.f, std::numeric_limits<float>::max(), &parse_err) ||
+      !ms::cli::parse_opt_int(a, "--spec", spec_k, spec_k, 0, std::numeric_limits<int>::max(), &parse_err)) {
+    fprintf(stderr, "gen: %s\n", parse_err.c_str());
+    return 2;
+  }
   std::string err;
   auto tk = ms::tok::Tokenizer::load_from_gguf(ms::tok::default_gguf_path(), &err);
   if (!tk) { fprintf(stderr, "tokenizer: %s\n", err.c_str()); return 1; }
@@ -322,10 +368,7 @@ int cmd_gen(const ms::cli::ParsedArgs& a) {
     if (a.flag("--chat")) p = "<\xef\xbd\x9c" "begin\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c><\xef\xbd\x9cUser\xef\xbd\x9c>" + p + "<\xef\xbd\x9c" "Assistant\xef\xbd\x9c></think>";
     ids = tk->encode(p, true, false);
   }
-  int n = std::stoi(a.get("-n", "64"));
-  float temp = std::stof(a.get("--temp", "0"));
   bool ignore_eos = a.flag("--ignore-eos");
-  int spec_k = std::stoi(a.get("--spec", std::to_string((int)ms::env_int("MACSEEK_SPEC", 8))));
   if (temp > 0.f || spec_k < 2) spec_k = 0;
   if (spec_k > 8) spec_k = 8;
   ms::ds41::Model m;
@@ -333,7 +376,19 @@ int cmd_gen(const ms::cli::ParsedArgs& a) {
   // --state S: continue from a snapshot; the prompt is ids[pos..] (the snapshot holds ids[0..pos))
   std::string st = a.get("--state");
   size_t from = 0;
-  if (!st.empty()) { if (!m.load_state(st)) { fprintf(stderr, "load_state failed\n"); return 1; } from = (size_t)m.pos(); }
+  if (!st.empty()) {
+    if (!m.load_state(st)) { fprintf(stderr, "load_state failed\n"); return 1; }
+    const int pos = m.pos();
+    if (pos < 0 || static_cast<size_t>(pos) > ids.size()) {
+      fprintf(stderr, "gen: state position (%d) out of range for prompt length %zu\n", pos, ids.size());
+      return 2;
+    }
+    from = static_cast<size_t>(pos);
+  }
+  if (from >= ids.size()) {
+    fprintf(stderr, "gen: no prompt tokens remaining after position %zu (prompt length %zu)\n", from, ids.size());
+    return 2;
+  }
   ms::Timer t;
   int32_t tok = m.prefill(ids.data() + from, (int)(ids.size() - from));
   double pf = t.ms() / 1e3;
@@ -425,9 +480,15 @@ int cmd_gen(const ms::cli::ParsedArgs& a) {
 // macseek profile --ids corpus.ids [--n 8192] [--decode 64]: prefill n corpus tokens (MACSEEK_CHUNK sized chunks), then
 // decode; prints the prefill and decode time split (where does the time go).
 int cmd_profile(const ms::cli::ParsedArgs& a) {
+  int n = 8192;
+  int nd = 64;
+  std::string parse_err;
+  if (!ms::cli::parse_opt_int(a, "--n", 8192, n, 0, std::numeric_limits<int>::max(), &parse_err) ||
+      !ms::cli::parse_opt_int(a, "--decode", 64, nd, 0, std::numeric_limits<int>::max(), &parse_err)) {
+    fprintf(stderr, "profile: %s\n", parse_err.c_str());
+    return 2;
+  }
   auto toks = read_ids(a.get("--ids"));
-  int n = std::stoi(a.get("--n", "8192"));
-  int nd = std::stoi(a.get("--decode", "64"));
   if (n > (int)toks.size()) n = (int)toks.size();
   ms::MemStatus m0 = ms::mem_status();
   ms::ds41::Model m;

@@ -101,6 +101,50 @@ struct ScopedSend503Fault {
   }
 };
 
+std::atomic<int> g_accept_fault_errno{0};
+std::atomic<int> g_accept_fault_remaining{0};
+std::atomic<int> g_accept_fault_hits{0};
+
+using RealAcceptFn = int (*)(int, struct sockaddr*, socklen_t*);
+RealAcceptFn get_real_accept() {
+  static RealAcceptFn fn = reinterpret_cast<RealAcceptFn>(::dlsym(RTLD_NEXT, "accept"));
+  return fn;
+}
+
+struct ScopedAcceptFault {
+  ScopedAcceptFault(int err, int count) {
+    g_accept_fault_hits.store(0, std::memory_order_relaxed);
+    g_accept_fault_errno.store(err, std::memory_order_relaxed);
+    g_accept_fault_remaining.store(count, std::memory_order_release);
+  }
+  ~ScopedAcceptFault() {
+    g_accept_fault_remaining.store(0, std::memory_order_release);
+    g_accept_fault_errno.store(0, std::memory_order_relaxed);
+  }
+};
+
+std::atomic<int> g_poll_fault_errno{0};
+std::atomic<int> g_poll_fault_remaining{0};
+std::atomic<int> g_poll_fault_hits{0};
+
+using RealPollFn = int (*)(struct pollfd*, nfds_t, int);
+RealPollFn get_real_poll() {
+  static RealPollFn fn = reinterpret_cast<RealPollFn>(::dlsym(RTLD_NEXT, "poll"));
+  return fn;
+}
+
+struct ScopedPollFault {
+  ScopedPollFault(int err, int count) {
+    g_poll_fault_hits.store(0, std::memory_order_relaxed);
+    g_poll_fault_errno.store(err, std::memory_order_relaxed);
+    g_poll_fault_remaining.store(count, std::memory_order_release);
+  }
+  ~ScopedPollFault() {
+    g_poll_fault_remaining.store(0, std::memory_order_release);
+    g_poll_fault_errno.store(0, std::memory_order_relaxed);
+  }
+};
+
 int count_open_fds() {
 #if defined(__APPLE__)
   const char* dir_path = "/dev/fd";
@@ -420,7 +464,8 @@ void test_read_deadlines(const tok::Tokenizer& tk) {
     CHECK(fd >= 0);
     auto t0 = SteadyClock::now();
     const std::string partial =
-        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100\r\n\r\n{\"prompt\":";
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+        "Content-Length: 100\r\n\r\n{\"prompt\":";
     CHECK(server::send_all(fd, partial.data(), partial.size(), 1000));
     std::string buf;
     Resp r;
@@ -1029,7 +1074,7 @@ class VisionTestBackend : public server::Backend {
     c.max_image_edge = 4096;
     c.max_image_pixels = 4000000ull;
     c.max_request_pixels = 6000000ull;
-    c.max_image_bytes = 1048576ull;
+    c.max_image_bytes = max_image_bytes_;
     return c;
   }
 
@@ -1090,6 +1135,11 @@ class VisionTestBackend : public server::Backend {
 
   bool count_image_tokens(int width, int height, int& out_tokens,
                           std::string* err, int* http_status = nullptr) const override {
+    if (fail_count_image_tokens_) {
+      if (http_status) *http_status = count_image_tokens_status_;
+      if (err) *err = count_image_tokens_err_;
+      return false;
+    }
     if (http_status) *http_status = 400;
     if (width <= 0 || height <= 0) {
       if (err) *err = "image dimensions must be positive";
@@ -1136,6 +1186,10 @@ class VisionTestBackend : public server::Backend {
 
   int prepare_calls_ = 0;
   int last_prompt_tokens_ = 0;
+  uint64_t max_image_bytes_ = 1048576ull;
+  bool fail_count_image_tokens_ = false;
+  int count_image_tokens_status_ = 400;
+  std::string count_image_tokens_err_ = "injected count_image_tokens failure";
 
  private:
   const tok::Tokenizer& tk_;
@@ -1279,6 +1333,285 @@ void test_tokenize_vision_and_schema(const tok::Tokenizer& tk) {
       CHECK_EQ(r_bad.status, 400);
     }
 
+    srv.stop();
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 8b: /v1/tokenize image URL security, block formats, size caps, and multimodal budget/error guards (CPU)
+// ---------------------------------------------------------------------------------------------------------------
+void test_tokenize_image_security_and_budgets(const tok::Tokenizer& tk) {
+  // Minimal valid 64x64 PNG header (24 bytes) in base64.
+  const std::string png64_b64 = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABA";
+  const std::string png64_data_url = "data:image/png;base64," + png64_b64;
+
+  auto wrap_user_block = [](const std::string& block_json) {
+    return std::string(R"({"messages":[{"role":"user","content":[)") + block_json +
+           R"(,{"type":"text","text":"describe"}]}],"chat_template_kwargs":{"thinking_mode":"chat"}})";
+  };
+
+  // 1. Default VisionTestBackend: URL security rejections, block format parsing, and multimodal budget guards.
+  {
+    VisionTestBackend vbe(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    server::Server srv(tk, vbe, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    const int port = srv.port();
+
+    // 1a. Remote http:// and https:// URLs -> 400 (SSRF protection).
+    {
+      Resp r_http = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image_url","image_url":{"url":"http://example.com/a.png"}})"), 2000);
+      CHECK_EQ(r_http.status, 400);
+      CHECK(r_http.body.find("remote http(s)") != std::string::npos);
+
+      Resp r_https = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image_url","image_url":{"url":"https://example.com/a.png"}})"), 2000);
+      CHECK_EQ(r_https.status, 400);
+      CHECK(r_https.body.find("remote http(s)") != std::string::npos);
+    }
+
+    // 1b. Local file path -> 400.
+    {
+      Resp r_path = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image_url","image_url":{"url":"/etc/hosts"}})"), 2000);
+      CHECK_EQ(r_path.status, 400);
+      CHECK(r_path.body.find("local file image paths") != std::string::npos);
+    }
+
+    // 1c. Non-;base64 data: URL and missing-comma data: URL -> 400.
+    {
+      Resp r_non_b64 = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image_url","image_url":{"url":"data:image/png,notbase64"}})"), 2000);
+      CHECK_EQ(r_non_b64.status, 400);
+      CHECK(r_non_b64.body.find("unsupported data: image URL") != std::string::npos);
+
+      Resp r_no_comma = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image_url","image_url":{"url":"data:image/png;base64"}})"), 2000);
+      CHECK_EQ(r_no_comma.status, 400);
+      CHECK(r_no_comma.body.find("unsupported data: image URL") != std::string::npos);
+    }
+
+    // 1d. Invalid raw base64 in block["data"] -> 400.
+    {
+      Resp r_bad_raw = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image","data":"!!!invalid!!!"})"), 2000);
+      CHECK_EQ(r_bad_raw.status, 400);
+      CHECK(r_bad_raw.body.find("invalid base64 image data") != std::string::npos);
+    }
+
+    // 1e. Empty Anthropic source object -> 400.
+    {
+      Resp r_empty_src = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image","source":{}})"), 2000);
+      CHECK_EQ(r_empty_src.status, 400);
+      CHECK(r_empty_src.body.find("image.source missing data or url") != std::string::npos);
+    }
+
+    // 1f. Unrecognized image block format -> 400.
+    {
+      Resp r_unrec = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image"})"), 2000);
+      CHECK_EQ(r_unrec.status, 400);
+      CHECK(r_unrec.body.find("unrecognized image block format") != std::string::npos);
+    }
+
+    // 1g. All supported inline image block formats -> 200 with 184 image tokens.
+    const std::vector<std::string> valid_blocks = {
+        std::string(R"({"type":"image","data":")") + png64_b64 + R"("})",
+        std::string(R"({"type":"image","source":{"type":"base64","media_type":"image/png","data":")") +
+            png64_b64 + R"("}})",
+        std::string(R"({"type":"image","source":{"type":"url","url":")") + png64_data_url + R"("}})",
+        std::string(R"({"type":"image_url","image_url":")") + png64_data_url + R"("})",
+        std::string(R"({"type":"image","url":")") + png64_data_url + R"("})",
+    };
+    for (const auto& blk : valid_blocks) {
+      Resp r_ok = http_req(port, "POST", "/v1/tokenize", wrap_user_block(blk), 2000);
+      CHECK_EQ(r_ok.status, 200);
+      json::Value j_ok;
+      CHECK(json::parse(r_ok.body, j_ok));
+      CHECK_EQ(j_ok["image_tokens"].as_int(), 184);
+    }
+
+    // 1h. Exceeding max_images_per_request (5 > 4) -> 413.
+    {
+      const std::string five_imgs =
+          R"({"messages":[{"role":"user","content":[)"
+          R"({"type":"image_url","image_url":{"width":64,"height":64}},)"
+          R"({"type":"image_url","image_url":{"width":64,"height":64}},)"
+          R"({"type":"image_url","image_url":{"width":64,"height":64}},)"
+          R"({"type":"image_url","image_url":{"width":64,"height":64}},)"
+          R"({"type":"image_url","image_url":{"width":64,"height":64}})"
+          R"(]}]})";
+      Resp r_many = http_req(port, "POST", "/v1/tokenize", five_imgs, 2000);
+      CHECK_EQ(r_many.status, 413);
+      CHECK(r_many.body.find("too many images in request") != std::string::npos);
+    }
+
+    // 1i. Image placeholder count mismatch -> 400.
+    // Literal <｜deepseek_image｜> in user text alongside an image block is rejected with 400.
+    {
+      const std::string lit_ph =
+          R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"width":64,"height":64}},{"type":"text","text":"extra <｜deepseek_image｜>"}]}]})";
+      Resp r_lit = http_req(port, "POST", "/v1/tokenize", lit_ph, 2000);
+      CHECK_EQ(r_lit.status, 400);
+    }
+    // System message with both string content and content_blocks image is rejected early by
+    // chat::format() (hardened in #247) before reaching handle_tokenize().
+    {
+      const std::string mismatch_req =
+          R"({"messages":[{"role":"system","content":"sys","content_blocks":[{"type":"image_url","image_url":{"width":64,"height":64}}]},{"role":"user","content":"hi"}]})";
+      Resp r_mm = http_req(port, "POST", "/v1/tokenize", mismatch_req, 2000);
+      CHECK_EQ(r_mm.status, 400);
+      CHECK(r_mm.body.find("Message cannot specify both content and content_blocks") != std::string::npos);
+    }
+
+    // 1j. inspect_image_header failure propagation (valid base64 non-PNG bytes "hello" -> 400).
+    {
+      Resp r_hdr = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image","data":"aGVsbG8="})"), 2000);
+      CHECK_EQ(r_hdr.status, 400);
+      CHECK(r_hdr.body.find("unsupported or corrupted image header") != std::string::npos);
+    }
+
+    // 1k. Single-image max_image_pixels cap (2001x2000 = 4,002,000 > 4,000,000) -> 413.
+    {
+      Resp r_px = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image_url","image_url":{"width":2001,"height":2000}})"), 2000);
+      CHECK_EQ(r_px.status, 413);
+      CHECK(r_px.body.find("exceed vision budget") != std::string::npos);
+    }
+
+    // 1l. Aggregate max_request_pixels cap across multiple valid images (2 x 2000x2000 = 8M > 6M) -> 413.
+    {
+      const std::string agg_px =
+          R"({"messages":[{"role":"user","content":[)"
+          R"({"type":"image_url","image_url":{"width":2000,"height":2000}},)"
+          R"({"type":"image_url","image_url":{"width":2000,"height":2000}})"
+          R"(]}]})";
+      Resp r_agg = http_req(port, "POST", "/v1/tokenize", agg_px, 2000);
+      CHECK_EQ(r_agg.status, 413);
+      CHECK(r_agg.body.find("total image pixels in request exceed vision budget") != std::string::npos);
+    }
+
+    CHECK_EQ(vbe.prepare_calls_, 0);
+    srv.stop();
+  }
+
+  // 2. Small max_image_bytes_ (32 bytes): verify both streaming decode cap (b64_over) and
+  //    pre-decode char-length cap (max_b64_chars = (32/3 + 2)*4 + 4096 = 4144) for raw base64 and data: URLs.
+  {
+    VisionTestBackend vbe(tk);
+    vbe.max_image_bytes_ = 32ull;
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    server::Server srv(tk, vbe, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    const int port = srv.port();
+
+    // 24-byte PNG header still succeeds under 32-byte limit.
+    {
+      Resp r_ok = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(std::string(R"({"type":"image","data":")") + png64_b64 + R"("})"), 2000);
+      CHECK_EQ(r_ok.status, 200);
+    }
+
+    const std::string b64_stream_over(48, 'A');  // 48 chars <= 4144, decodes to 36 bytes > 32 -> b64_over
+    const std::string b64_char_over(4200, 'A');  // 4200 chars > 4144 -> pre-decode char-length cap
+
+    // Raw base64 streaming decode cap -> 413.
+    {
+      Resp r = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(std::string(R"({"type":"image","data":")") + b64_stream_over + R"("})"), 2000);
+      CHECK_EQ(r.status, 413);
+      CHECK(r.body.find("exceeds compressed size limit") != std::string::npos);
+    }
+
+    // Raw base64 pre-decode char-length cap -> 413.
+    {
+      Resp r = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(std::string(R"({"type":"image","data":")") + b64_char_over + R"("})"), 2000);
+      CHECK_EQ(r.status, 413);
+      CHECK(r.body.find("exceeds compressed size limit") != std::string::npos);
+    }
+
+    // data: URL streaming decode cap -> 413.
+    {
+      Resp r = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(std::string(R"({"type":"image_url","image_url":{"url":"data:image/png;base64,)") +
+                          b64_stream_over + R"("}})"),
+          2000);
+      CHECK_EQ(r.status, 413);
+      CHECK(r.body.find("exceeds compressed size limit") != std::string::npos);
+    }
+
+    // data: URL pre-decode char-length cap -> 413.
+    {
+      Resp r = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(std::string(R"({"type":"image_url","image_url":{"url":"data:image/png;base64,)") +
+                          b64_char_over + R"("}})"),
+          2000);
+      CHECK_EQ(r.status, 413);
+      CHECK(r.body.find("exceeds compressed size limit") != std::string::npos);
+    }
+
+    CHECK_EQ(vbe.prepare_calls_, 0);
+    srv.stop();
+  }
+
+  // 3. count_image_tokens error status propagation: 4xx preserved (422), non-4xx clamped to 400 (500 -> 400).
+  {
+    VisionTestBackend vbe(tk);
+    vbe.fail_count_image_tokens_ = true;
+    vbe.count_image_tokens_status_ = 422;
+    vbe.count_image_tokens_err_ = "unprocessable image grid";
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    server::Server srv(tk, vbe, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    Resp r_422 = http_req(
+        srv.port(), "POST", "/v1/tokenize",
+        wrap_user_block(R"({"type":"image_url","image_url":{"width":64,"height":64}})"), 2000);
+    CHECK_EQ(r_422.status, 422);
+    CHECK(r_422.body.find("unprocessable image grid") != std::string::npos);
+    CHECK_EQ(vbe.prepare_calls_, 0);
+    srv.stop();
+  }
+  {
+    VisionTestBackend vbe(tk);
+    vbe.fail_count_image_tokens_ = true;
+    vbe.count_image_tokens_status_ = 500;
+    vbe.count_image_tokens_err_ = "internal token counter error";
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    server::Server srv(tk, vbe, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    Resp r_500 = http_req(
+        srv.port(), "POST", "/v1/tokenize",
+        wrap_user_block(R"({"type":"image_url","image_url":{"width":64,"height":64}})"), 2000);
+    CHECK_EQ(r_500.status, 400);
+    CHECK(r_500.body.find("internal token counter error") != std::string::npos);
+    CHECK_EQ(vbe.prepare_calls_, 0);
     srv.stop();
   }
 }
@@ -2189,7 +2522,430 @@ void test_http_security_hardening(const tok::Tokenizer& tk) {
     cap_srv.stop();
   }
 }
+
+void test_invalid_port_rejection(const tok::Tokenizer& tk) {
+  server::EchoBackend be(tk);
+  for (int bad_port : {-1, -65536, 65536, 65616}) {
+    server::ServerConfig cfg;
+    cfg.port = bad_port;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(!srv.start(&err));
+    CHECK(err.find("invalid port") != std::string::npos);
+  }
+  // Ephemeral port 0 remains valid.
+  {
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    CHECK(srv.port() > 0);
+    srv.stop();
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 14: Pre-body POST Origin/Content-Type validation, duplicate headers, and RFC 9110 Connection tokens
+// ---------------------------------------------------------------------------------------------------------------
+void test_prebody_post_validation_and_rfc_connection(const tok::Tokenizer& tk) {
+  CountingBackend be(tk);
+  server::ServerConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  cfg.header_timeout_ms = 2000;
+  cfg.body_timeout_ms = 2000;
+  cfg.keep_alive_timeout_ms = 2000;
+  cfg.write_timeout_ms = 2000;
+  cfg.max_body_bytes = 64u << 20;
+
+  server::Server srv(tk, be, cfg);
+  std::string err;
+  CHECK(srv.start(&err));
+  const int port = srv.port();
+  CHECK(port > 0);
+
+  auto send_headers_only_expect_close = [&](const std::string& raw_headers, int expected_status) {
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    auto t0 = SteadyClock::now();
+    CHECK(server::send_all(fd, raw_headers.data(), raw_headers.size(), 1000));
+    std::string buf;
+    Resp r;
+    CHECK(read_resp_timeout(fd, buf, r, 1000));
+    double ms = elapsed_ms(t0);
+    CHECK_EQ(r.status, expected_status);
+    CHECK(r.headers.find("Connection: close") != std::string::npos);
+    // Must reject immediately before body_timeout_ms (2000 ms).
+    CHECK(ms < 1000.0);
+    CHECK(peer_closed_within(fd, 1000));
+    ::close(fd);
+  };
+
+  // 1. Pre-body 403 (disallowed Origin) and 415 (non-JSON / missing Content-Type) with unsent bodies
+  //    (both large Content-Length and Transfer-Encoding: chunked) across all ProtectedPost routes.
+  const char* post_paths[] = {"/v1/tokenize", "/v1/chat/completions", "/v1/completions"};
+  int calls_before = be.generate_calls.load();
+  for (const char* path : post_paths) {
+    const std::string p(path);
+    // Disallowed Origin with large unsent Content-Length -> immediate 403 + Connection: close.
+    send_headers_only_expect_close(
+        "POST " + p + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+            "\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\n"
+            "Content-Length: 1048576\r\n\r\n",
+        403);
+
+    // Disallowed Origin with unsent chunked body -> immediate 403 + Connection: close.
+    send_headers_only_expect_close(
+        "POST " + p + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+            "\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n",
+        403);
+
+    // Non-JSON Content-Type with large unsent Content-Length -> immediate 415 + Connection: close.
+    send_headers_only_expect_close(
+        "POST " + p + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+            "\r\nContent-Type: text/plain\r\nContent-Length: 1048576\r\n\r\n",
+        415);
+
+    // Missing Content-Type with unsent chunked body -> immediate 415 + Connection: close.
+    send_headers_only_expect_close(
+        "POST " + p + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+            "\r\nTransfer-Encoding: chunked\r\n\r\n",
+        415);
+  }
+
+  // 2. Precedence: cross-origin + non-JSON POST returns 403 before 415 (and closes on unread body).
+  send_headers_only_expect_close(
+      "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+          "\r\nOrigin: https://evil.example\r\nContent-Type: text/plain\r\n"
+          "Content-Length: 1048576\r\n\r\n",
+      403);
+  CHECK_EQ(be.generate_calls.load(), calls_before);
+
+  // 3. Keep-alive reuse is preserved on 403 and 415 when Content-Length: 0 (no unread body).
+  {
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    std::string buf;
+
+    const std::string bad_origin_cl0 =
+        "POST /v1/tokenize HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+        "\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n";
+    CHECK(server::send_all(fd, bad_origin_cl0.data(), bad_origin_cl0.size(), 1000));
+    Resp r1;
+    CHECK(read_resp_timeout(fd, buf, r1, 1000));
+    CHECK_EQ(r1.status, 403);
+    CHECK(r1.headers.find("Connection: keep-alive") != std::string::npos);
+
+    const std::string bad_ct_cl0 =
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+        "\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n";
+    CHECK(server::send_all(fd, bad_ct_cl0.data(), bad_ct_cl0.size(), 1000));
+    Resp r2;
+    CHECK(read_resp_timeout(fd, buf, r2, 1000));
+    CHECK_EQ(r2.status, 415);
+    CHECK(r2.headers.find("Connection: keep-alive") != std::string::npos);
+
+    const std::string ok_health =
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n";
+    CHECK(server::send_all(fd, ok_health.data(), ok_health.size(), 1000));
+    Resp r3;
+    CHECK(read_resp_timeout(fd, buf, r3, 1000));
+    CHECK_EQ(r3.status, 200);
+    CHECK(peer_closed_within(fd, 1000));
+    ::close(fd);
+  }
+
+  // 4. Duplicate Origin and Authorization headers are rejected with 400 Bad Request on live server.
+  {
+    Resp dup_origin = send_raw_http(
+        port, "POST /v1/tokenize HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                  "\r\nOrigin: http://127.0.0.1:" + std::to_string(port) +
+                  "\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\n"
+                  "Content-Length: 0\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(dup_origin.status, 400);
+
+    Resp dup_auth = send_raw_http(
+        port, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                  "\r\nAuthorization: Bearer one\r\nauthorization: Bearer two\r\n"
+                  "Connection: close\r\n\r\n");
+    CHECK_EQ(dup_auth.status, 400);
+  }
+
+  // 5. RFC 9110 §7.6.1 Connection token parsing (comma-separated, OWS, case-insensitive, multi-line).
+  auto expect_conn_close = [&](const std::string& raw_req) {
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    CHECK(server::send_all(fd, raw_req.data(), raw_req.size(), 1000));
+    std::string buf;
+    Resp r;
+    CHECK(read_resp_timeout(fd, buf, r, 1000));
+    CHECK_EQ(r.status, 200);
+    CHECK(r.headers.find("Connection: close") != std::string::npos);
+    CHECK(peer_closed_within(fd, 1000));
+    ::close(fd);
+  };
+
+  auto expect_conn_keepalive_reusable = [&](const std::string& first_req) {
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    std::string buf;
+    CHECK(server::send_all(fd, first_req.data(), first_req.size(), 1000));
+    Resp r1;
+    CHECK(read_resp_timeout(fd, buf, r1, 1000));
+    CHECK_EQ(r1.status, 200);
+    CHECK(r1.headers.find("Connection: keep-alive") != std::string::npos);
+
+    const std::string second_req =
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n";
+    CHECK(server::send_all(fd, second_req.data(), second_req.size(), 1000));
+    Resp r2;
+    CHECK(read_resp_timeout(fd, buf, r2, 1000));
+    CHECK_EQ(r2.status, 200);
+    CHECK(peer_closed_within(fd, 1000));
+    ::close(fd);
+  };
+
+  const std::string host_line = "Host: 127.0.0.1:" + std::to_string(port) + "\r\n";
+
+  // HTTP/1.1: close token anywhere (single-line, mixed case, or multi-line) forces close.
+  expect_conn_close("GET /health HTTP/1.1\r\n" + host_line + "Connection: keep-alive, close\r\n\r\n");
+  expect_conn_close("GET /health HTTP/1.1\r\n" + host_line + "Connection: upgrade, , Close \t\r\n\r\n");
+  expect_conn_close("GET /health HTTP/1.1\r\n" + host_line + "Connection: keep-alive\r\nConnection: close\r\n\r\n");
+
+  // HTTP/1.1: empty segments / other tokens without close keep connection alive.
+  expect_conn_keepalive_reusable("GET /health HTTP/1.1\r\n" + host_line + "Connection: , upgrade , \t ,\r\n\r\n");
+
+  // HTTP/1.0: keep-alive enabled only when keep-alive token is present without close.
+  expect_conn_keepalive_reusable("GET /health HTTP/1.0\r\n" + host_line + "Connection: , Keep-Alive , upgrade\r\n\r\n");
+  expect_conn_keepalive_reusable("GET /health HTTP/1.0\r\n" + host_line +
+                                 "Connection: upgrade\r\nConnection: keep-alive\r\n\r\n");
+  expect_conn_close("GET /health HTTP/1.0\r\n" + host_line + "Connection: keep-alive, close\r\n\r\n");
+  expect_conn_close("GET /health HTTP/1.0\r\n" + host_line + "Connection: upgrade\r\n\r\n");
+
+  srv.stop();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 15: accept_loop recovers from transient ::accept errors (EMFILE, ENFILE, ENOBUFS, ENOMEM)
+// ---------------------------------------------------------------------------------------------------------------
+void test_accept_transient_errors_recovery(const tok::Tokenizer& tk) {
+  const int fds_before = count_open_fds();
+  {
+    server::EchoBackend be(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_connections = 4;
+    cfg.worker_threads = 2;
+
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    const int port = srv.port();
+
+    const int transient_errnos[] = {EMFILE, ENFILE, ENOBUFS, ENOMEM};
+    for (int injected : transient_errnos) {
+      ScopedAcceptFault fault(injected, 2);
+      Resp r = http_req(port, "GET", "/health", "", 2000);
+      CHECK_EQ(r.status, 200);
+      CHECK_EQ(g_accept_fault_hits.load(std::memory_order_relaxed), 2);
+    }
+
+    srv.stop();
+  }
+  if (fds_before >= 0) {
+    const int fds_after = count_open_fds();
+    CHECK_EQ(fds_after, fds_before);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 16: EMFILE on ::accept immediately closes pending_rejects sockets and recovers without FD leaks
+// ---------------------------------------------------------------------------------------------------------------
+void test_accept_emfile_reclaims_pending_rejects(const tok::Tokenizer& tk) {
+  const int fds_before = count_open_fds();
+  {
+    server::EchoBackend be(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_connections = 2;
+    cfg.worker_threads = 2;
+    cfg.write_timeout_ms = 250;
+
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    const int port = srv.port();
+
+    std::vector<int> held;
+    for (int i = 0; i < cfg.max_connections; i++) {
+      int fd = connect_to(port);
+      CHECK(fd >= 0);
+      held.push_back(fd);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    std::vector<int> excess;
+    {
+      ScopedSend503Fault send_fault(Send503Fault::EagainAll);
+      for (int i = 0; i < cfg.max_connections; i++) {
+        int fd = connect_to(port);
+        CHECK(fd >= 0);
+        excess.push_back(fd);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      for (int fd : excess) {
+        CHECK(!peer_closed_within(fd, 0));
+      }
+
+      int trigger_fd = -1;
+      {
+        ScopedAcceptFault accept_fault(EMFILE, 1);
+        trigger_fd = connect_to(port);
+        CHECK(trigger_fd >= 0);
+
+        auto wait_deadline = SteadyClock::now() + std::chrono::milliseconds(200);
+        while (g_accept_fault_hits.load(std::memory_order_relaxed) < 1 && SteadyClock::now() < wait_deadline) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        CHECK_EQ(g_accept_fault_hits.load(std::memory_order_relaxed), 1);
+
+        // Both pending_rejects sockets must close immediately on EMFILE, well before the 250 ms reject_to.
+        for (int fd : excess) {
+          CHECK(peer_closed_within(fd, 80));
+        }
+      }
+      if (trigger_fd >= 0) ::close(trigger_fd);
+    }
+
+    for (int fd : excess) ::close(fd);
+    for (int fd : held) ::close(fd);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    // Server must resume accepting and serving healthy requests after EMFILE recovery.
+    Resp ok = http_req(port, "GET", "/health", "", 2000);
+    CHECK_EQ(ok.status, 200);
+
+    srv.stop();
+  }
+  if (fds_before >= 0) {
+    const int fds_after = count_open_fds();
+    CHECK_EQ(fds_after, fds_before);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 17: accept_loop recovers from transient ::poll errors (EAGAIN, ENOMEM)
+// ---------------------------------------------------------------------------------------------------------------
+void test_poll_transient_errors_recovery(const tok::Tokenizer& tk) {
+  const int fds_before = count_open_fds();
+  {
+    const int transient_errnos[] = {EAGAIN, ENOMEM};
+    for (int injected : transient_errnos) {
+      server::EchoBackend be(tk);
+      server::ServerConfig cfg;
+      cfg.port = 0;
+      cfg.max_connections = 4;
+      cfg.worker_threads = 2;
+
+      ScopedPollFault poll_fault(injected, 3);
+      server::Server srv(tk, be, cfg);
+      std::string err;
+      CHECK(srv.start(&err));
+      const int port = srv.port();
+
+      Resp r = http_req(port, "GET", "/health", "", 2000);
+      CHECK_EQ(r.status, 200);
+      CHECK_EQ(g_poll_fault_hits.load(std::memory_order_relaxed), 3);
+
+      srv.stop();
+    }
+  }
+  if (fds_before >= 0) {
+    const int fds_after = count_open_fds();
+    CHECK_EQ(fds_after, fds_before);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 18: Server::stop() wakes immediately (< 50 ms) during active ::accept backoff without busy-spinning
+// ---------------------------------------------------------------------------------------------------------------
+void test_stop_fast_during_accept_backoff(const tok::Tokenizer& tk) {
+  const int fds_before = count_open_fds();
+  {
+    server::EchoBackend be(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_connections = 4;
+    cfg.worker_threads = 2;
+
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    const int port = srv.port();
+
+    int client_fd = -1;
+    {
+      ScopedAcceptFault accept_fault(EMFILE, 100);
+      client_fd = connect_to(port);
+      CHECK(client_fd >= 0);
+
+      // Wait for 5 consecutive EMFILEs (backoffs: 10, 20, 40, 80 -> 5th sets 160 ms backoff).
+      auto wait_deadline = SteadyClock::now() + std::chrono::milliseconds(1000);
+      while (g_accept_fault_hits.load(std::memory_order_relaxed) < 5 && SteadyClock::now() < wait_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      CHECK(g_accept_fault_hits.load(std::memory_order_relaxed) >= 5);
+
+      // Sleep 30 ms inside the 160 ms backoff window and confirm accept_loop is not busy-spinning.
+      const int hits_at_backoff = g_accept_fault_hits.load(std::memory_order_relaxed);
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      CHECK_EQ(g_accept_fault_hits.load(std::memory_order_relaxed), hits_at_backoff);
+
+      // Stop must wake accept_loop immediately via wake_pipe_ rather than waiting for the remaining ~130 ms.
+      auto t0 = SteadyClock::now();
+      srv.stop();
+      double stop_ms = elapsed_ms(t0);
+      CHECK(stop_ms < 50.0);
+    }
+
+    if (client_fd >= 0) ::close(client_fd);
+  }
+  if (fds_before >= 0) {
+    const int fds_after = count_open_fds();
+    CHECK_EQ(fds_after, fds_before);
+  }
+}
 }  // namespace
+
+extern "C" int accept(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
+  int rem = g_accept_fault_remaining.load(std::memory_order_acquire);
+  while (rem > 0) {
+    if (g_accept_fault_remaining.compare_exchange_weak(rem, rem - 1, std::memory_order_acq_rel,
+                                                       std::memory_order_acquire)) {
+      g_accept_fault_hits.fetch_add(1, std::memory_order_relaxed);
+      errno = g_accept_fault_errno.load(std::memory_order_relaxed);
+      return -1;
+    }
+  }
+  return get_real_accept()(sockfd, addr, addrlen);
+}
+
+extern "C" int poll(struct pollfd* fds, nfds_t nfds, int timeout) {
+  if (nfds >= 2) {
+    int rem = g_poll_fault_remaining.load(std::memory_order_acquire);
+    while (rem > 0) {
+      if (g_poll_fault_remaining.compare_exchange_weak(rem, rem - 1, std::memory_order_acq_rel,
+                                                         std::memory_order_acquire)) {
+        g_poll_fault_hits.fetch_add(1, std::memory_order_relaxed);
+        errno = g_poll_fault_errno.load(std::memory_order_relaxed);
+        return -1;
+      }
+    }
+  }
+  return get_real_poll()(fds, nfds, timeout);
+}
 
 extern "C" ssize_t send(int fd, const void* buf, size_t len, int flags) {
   const int mode = g_send_503_fault.load(std::memory_order_acquire);
@@ -2226,6 +2982,7 @@ int main() {
   test_healthy_latency(*tk);
   test_keep_alive_no_starvation(*tk);
   test_tokenize_vision_and_schema(*tk);
+  test_tokenize_image_security_and_budgets(*tk);
   test_skip_prefill_on_shutdown(*tk);
   test_skip_prefill_on_sse_disconnect(*tk);
   test_nonblocking_503_stalled_peers(*tk);
@@ -2236,6 +2993,12 @@ int main() {
   test_stop_fast_during_503_backpressure(*tk);
   test_tokenize_limits_and_serialization(*tk);
   test_http_security_hardening(*tk);
+  test_prebody_post_validation_and_rfc_connection(*tk);
+  test_invalid_port_rejection(*tk);
+  test_accept_transient_errors_recovery(*tk);
+  test_accept_emfile_reclaims_pending_rejects(*tk);
+  test_poll_transient_errors_recovery(*tk);
+  test_stop_fast_during_accept_backoff(*tk);
 
   fprintf(stderr, "test_http_server: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
