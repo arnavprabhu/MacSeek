@@ -5611,3 +5611,29 @@ test("mobile Escape closes the settings drawer and focuses #togglesettings while
   await genPromise;
   assert.equal(aborted, true, "Escape with no dialog/drawer open should abort generation");
 });
+
+test("@media (prefers-reduced-motion: reduce) uses var(--mute) for .progress.indet i and forced-colors matches specificity", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+
+  const rmMatch = styleBlock.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(rmMatch, "Expected @media (prefers-reduced-motion: reduce) block in web/index.html");
+  const rmBlock = rmMatch[1];
+
+  const indetRule = rmBlock.match(/\.progress\.indet\s+i\s*\{([^}]*background:[^}]*)\}/);
+  assert.ok(indetRule, "Expected .progress.indet i background rule inside @media (prefers-reduced-motion: reduce)");
+  assert.match(indetRule[1], /left:\s*0;/);
+  assert.match(indetRule[1], /width:\s*100%;/);
+  assert.match(indetRule[1], /background:\s*var\(--mute\);/);
+  assert.doesNotMatch(rmBlock, /\.progress\.indet\s+i\s*\{[^}]*opacity:/, "Must not dim .progress.indet i via opacity");
+
+  const fcStart = styleBlock.indexOf("@media (forced-colors: active)");
+  assert.notEqual(fcStart, -1, "Expected @media (forced-colors: active) block in web/index.html");
+  const fcBlock = styleBlock.slice(fcStart);
+  assert.match(
+    fcBlock,
+    /\.progress\s+i\s*,\s*\.progress\.indet\s+i\s*,[\s\S]*?\{\s*forced-color-adjust:\s*none;\s*background:\s*Highlight;\s*\}/,
+    "Expected .progress.indet i in forced-colors Highlight rule to match (0,2,1) specificity",
+  );
+});
+
