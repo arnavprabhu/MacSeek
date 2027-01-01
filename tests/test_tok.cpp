@@ -379,6 +379,121 @@ static void test_json() {
     CHECK_EQ(v.str(), std::string("😀"));
   }
 
+  // SWAR + lookup-table string scanning & dump_string span-copy edge cases
+  {
+    // 1. Plain strings across 8-byte word boundaries (lengths 0..33)
+    for (size_t len = 0; len <= 33; ++len) {
+      std::string raw(len, 'a');
+      for (size_t i = 0; i < len; ++i) raw[i] = static_cast<char>(' ' + (i % 90));
+      // avoid '"' and '\\' in plain test
+      for (char& ch : raw) {
+        if (ch == '"' || ch == '\\') ch = '_';
+      }
+      std::string quoted = "\"" + raw + "\"";
+      CHECK(json::parse(quoted, v, &err));
+      CHECK_EQ(v.str(), raw);
+      CHECK_EQ(v.dump(), quoted);
+    }
+
+    // 2. Special bytes ('"', '\\', control chars) at every offset 0..16 within aligned/unaligned 8-byte words
+    for (size_t pos = 0; pos <= 16; ++pos) {
+      std::string prefix(pos, 'x');
+      std::string suffix(17 - pos, 'y');
+
+      // Quote escape and round-trip
+      {
+        std::string raw = prefix + "\"" + suffix;
+        std::string dumped = json::Value(raw).dump();
+        CHECK_EQ(dumped, "\"" + prefix + "\\\"" + suffix + "\"");
+        CHECK(json::parse(dumped, v, &err));
+        CHECK_EQ(v.str(), raw);
+      }
+      // Backslash escape and round-trip
+      {
+        std::string raw = prefix + "\\" + suffix;
+        std::string dumped = json::Value(raw).dump();
+        CHECK_EQ(dumped, "\"" + prefix + "\\\\" + suffix + "\"");
+        CHECK(json::parse(dumped, v, &err));
+        CHECK_EQ(v.str(), raw);
+      }
+      // Unescaped control byte rejected at exact byte offset (opening '"' is at offset 0, so control byte is at pos + 1)
+      {
+        std::string bad = "\"" + prefix + std::string(1, '\x07') + suffix + "\"";
+        err.clear();
+        CHECK(!json::parse(bad, v, &err));
+        CHECK(err.find("at offset " + std::to_string(pos + 1)) != std::string::npos);
+      }
+    }
+
+    // 3. Exhaustive control bytes 0x00..0x1F: rejected unescaped, escaped via hex/short table, round-trip clean
+    for (int c = 0; c < 0x20; ++c) {
+      std::string bad = std::string("\"0123456789") + static_cast<char>(c) + "abcdef\"";
+      err.clear();
+      CHECK(!json::parse(bad, v, &err));
+      CHECK(err.find("at offset 11") != std::string::npos);
+
+      std::string raw = std::string("prefix_01234567_") + static_cast<char>(c) + "_suffix_89abcdef";
+      std::string dumped = json::Value(raw).dump();
+      if (c == '\b') CHECK(dumped.find("\\b") != std::string::npos);
+      else if (c == '\f') CHECK(dumped.find("\\f") != std::string::npos);
+      else if (c == '\n') CHECK(dumped.find("\\n") != std::string::npos);
+      else if (c == '\r') CHECK(dumped.find("\\r") != std::string::npos);
+      else if (c == '\t') CHECK(dumped.find("\\t") != std::string::npos);
+      else {
+        char expected[8];
+        snprintf(expected, sizeof(expected), "\\u%04x", c);
+        CHECK(dumped.find(expected) != std::string::npos);
+      }
+      CHECK(json::parse(dumped, v, &err));
+      CHECK_EQ(v.str(), raw);
+    }
+
+    // 4. Multi-byte UTF-8 (>= 0x80, including 0x80..0x9F and 0xA0..0xFF bytes) across 8-byte boundaries
+    {
+      const std::string utf8 =
+          "é"            // C3 A9
+          "€"            // E2 82 AC (contains 0x82 in 0x80..0x9F)
+          "日本語テスト"  // 3-byte CJK
+          "😀🚀𐍈"       // 4-byte supplementary plane (contains 0x80..0x9F and 0xF0)
+          "ÿ"            // C3 BF (contains 0xBF)
+          "ascii_tail_0123456789";
+      for (size_t pad = 0; pad < 8; ++pad) {
+        std::string s = std::string(pad, 'z') + utf8 + "\n" + utf8;
+        std::string dumped = json::Value(s).dump();
+        CHECK(json::parse(dumped, v, &err));
+        CHECK_EQ(v.str(), s);
+        CHECK_EQ(v.dump(), dumped);
+      }
+    }
+
+    // 5. Lone surrogates after long SWAR-scanned prefix
+    {
+      std::string long_prefix(25, 'a');
+      CHECK(!json::parse("\"" + long_prefix + "\\ud800\"", v, &err));
+      CHECK(!json::parse("\"" + long_prefix + "\\udc00\"", v, &err));
+      CHECK(!json::parse("\"" + long_prefix + "\\ud800\\u0041\"", v, &err));
+      CHECK(json::parse("\"" + long_prefix + "\\ud83d\\ude00" + long_prefix + "\"", v, &err));
+      CHECK_EQ(v.str(), long_prefix + "😀" + long_prefix);
+    }
+
+    // 6. dump_string on empty vs non-empty output buffers & empty/nested containers in Value::dump
+    {
+      std::string buf;
+      json::dump_string(buf, "hello\tworld");
+      CHECK_EQ(buf, std::string("\"hello\\tworld\""));
+      buf += ", ";
+      json::dump_string(buf, "second\n\"line\"\\end");
+      CHECK_EQ(buf, std::string("\"hello\\tworld\", \"second\\n\\\"line\\\"\\\\end\""));
+
+      CHECK_EQ(json::Value::array().dump(), std::string("[]"));
+      CHECK_EQ(json::Value::object().dump(), std::string("{}"));
+      std::string deep(128, '[');
+      deep.append(128, ']');
+      CHECK(json::parse(deep, v, &err));
+      CHECK_EQ(v.dump(), deep);
+    }
+  }
+
   // Strict RFC 8259 numbers: reject leading zeros, trailing decimal, empty exponent, NaN/Infinity by default
   {
     CHECK(!json::parse("01", v, &err));
