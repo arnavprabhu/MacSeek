@@ -75,6 +75,9 @@ class Tokenizer {
   bool add_bos() const;
   const std::string& chat_template() const;
   const std::string& pre() const;
+  // Stable fingerprint of the loaded vocabulary, token types, merges, special ids, and template metadata.
+  // Used to bind persisted prefix snapshots to the exact tokenizer identity.
+  uint64_t fingerprint() const;
 
   // Pre-tokenizer only (for tests): split raw text (no special tokens) into pieces.
   std::vector<std::string> pretokenize(std::string_view text) const;
