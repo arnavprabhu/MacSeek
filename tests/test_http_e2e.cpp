@@ -2170,11 +2170,24 @@ void test_completions_validation(const tok::Tokenizer& tk) {
   CHECK_EQ(http_req(port, "POST", "/v1/completions", "{bad json").status, 400);
   CHECK_EQ(http_req(port, "POST", "/v1/completions", "[1,2,3]").status, 400);
 
-  // Invalid prompt shapes -> 400
+  // Invalid prompt shapes -> 400 (no backend calls)
+  const int calls_before_invalid = be.call_count;
   CHECK_EQ(http_req(port, "POST", "/v1/completions", "{}").status, 400);
   CHECK_EQ(http_req(port, "POST", "/v1/completions", R"({"prompt":[]})").status, 400);
   CHECK_EQ(http_req(port, "POST", "/v1/completions", R"({"prompt":{"a":1}})").status, 400);
-  CHECK_EQ(http_req(port, "POST", "/v1/completions", R"({"prompt":["a","b"]})").status, 400);
+  CHECK_EQ(http_req(port, "POST", "/v1/completions", R"({"prompt":[[]]})").status, 400);
+  CHECK_EQ(http_req(port, "POST", "/v1/completions", R"({"prompt":[[67],[]]})").status, 400);
+  CHECK_EQ(http_req(port, "POST", "/v1/completions", R"({"prompt":["a",1]})").status, 400);
+  CHECK_EQ(http_req(port, "POST", "/v1/completions", R"({"prompt":[1,"a"]})").status, 400);
+  CHECK_EQ(http_req(port, "POST", "/v1/completions", R"({"prompt":[[67],"a"]})").status, 400);
+  CHECK_EQ(http_req(port, "POST", "/v1/completions", R"({"prompt":["a",[67]]})").status, 400);
+  CHECK_EQ(http_req(port, "POST", "/v1/completions", R"({"prompt":[[67],68]})").status, 400);
+  CHECK_EQ(http_req(port, "POST", "/v1/completions", R"({"prompt":[[[67]]]})").status, 400);
+  CHECK_EQ(http_req(port, "POST", "/v1/completions", R"({"prompt":[-1]})").status, 400);
+  CHECK_EQ(http_req(port, "POST", "/v1/completions", R"({"prompt":[[67],[999999]]})").status, 400);
+  CHECK_EQ(http_req(port, "POST", "/v1/completions", R"({"prompt":[[67,1.5]]})").status, 400);
+  CHECK_EQ(http_req(port, "POST", "/v1/completions", R"({"prompt":["hi",""]})").status, 400);
+  CHECK_EQ(be.call_count, calls_before_invalid);
 
   // Token-ID array prompt -> 200 and exact token IDs forwarded to backend
   {
@@ -2182,6 +2195,8 @@ void test_completions_validation(const tok::Tokenizer& tk) {
     CHECK_EQ(r.status, 200);
     json::Value j = json::parse_or_null(r.body);
     CHECK_EQ(j["object"].str(), std::string("text_completion"));
+    CHECK_EQ(j["choices"].size(), (size_t)1);
+    CHECK_EQ(j["choices"][0]["index"].as_int(), 0);
     CHECK_EQ(j["choices"][0]["text"].str(), std::string("completed text"));
     CHECK_EQ(j["usage"]["prompt_tokens"].as_int(), 4);
     std::vector<int32_t> expected = {0, 67, 68, 69};
@@ -2194,6 +2209,113 @@ void test_completions_validation(const tok::Tokenizer& tk) {
     CHECK_EQ(r.status, 200);
     std::vector<int32_t> expected = tk.encode("hello", true, false);
     CHECK(be.last_prompt == expected);
+  }
+
+  // Multi-prompt string[] -> 200 with indexed choices, aggregated usage, and accumulated timings
+  {
+    std::vector<std::vector<int32_t>> seen_prompts;
+    const std::vector<std::string> replies = {"out-0", "out-12"};
+    be.custom_gen = [&](const std::vector<int32_t>& prompt, const server::GenParams&,
+                        const std::function<bool(int32_t)>& emit) -> server::Finish {
+      size_t idx = seen_prompts.size();
+      seen_prompts.push_back(prompt);
+      const std::string rep = idx < replies.size() ? replies[idx] : "extra";
+      auto toks = tk.encode(rep, true, false);
+      be.stats = {};
+      be.stats.prompt_n = (int)prompt.size();
+      be.stats.cached_n = (int)idx;
+      be.stats.prompt_ms = 10.0 + (double)idx * 5.0;
+      be.stats.predicted_n = (int)toks.size();
+      be.stats.predicted_ms = 20.0 + (double)idx * 10.0;
+      for (int32_t t : toks) {
+        if (!emit(t)) return server::Finish::Cancelled;
+      }
+      emit(tk.eos());
+      return server::Finish::Stop;
+    };
+    Resp r = http_req(port, "POST", "/v1/completions", R"({"prompt":["alpha","beta"]})");
+    CHECK_EQ(r.status, 200);
+    json::Value j = json::parse_or_null(r.body);
+    CHECK_EQ(j["object"].str(), std::string("text_completion"));
+    CHECK_EQ(j["choices"].size(), (size_t)2);
+    CHECK_EQ(j["choices"][0]["index"].as_int(), 0);
+    CHECK_EQ(j["choices"][0]["text"].str(), std::string("out-0"));
+    CHECK_EQ(j["choices"][0]["finish_reason"].str(), std::string("stop"));
+    CHECK_EQ(j["choices"][1]["index"].as_int(), 1);
+    CHECK_EQ(j["choices"][1]["text"].str(), std::string("out-12"));
+    CHECK_EQ(j["choices"][1]["finish_reason"].str(), std::string("stop"));
+    const auto enc_a = tk.encode("alpha", true, false);
+    const auto enc_b = tk.encode("beta", true, false);
+    const auto enc_r0 = tk.encode("out-0", true, false);
+    const auto enc_r1 = tk.encode("out-12", true, false);
+    CHECK_EQ(seen_prompts.size(), (size_t)2);
+    CHECK(seen_prompts[0] == enc_a);
+    CHECK(seen_prompts[1] == enc_b);
+    const int exp_prompt_toks = (int)(enc_a.size() + enc_b.size());
+    const int exp_comp_toks = (int)(enc_r0.size() + enc_r1.size());
+    CHECK_EQ(j["usage"]["prompt_tokens"].as_int(), exp_prompt_toks);
+    CHECK_EQ(j["usage"]["completion_tokens"].as_int(), exp_comp_toks);
+    CHECK_EQ(j["usage"]["total_tokens"].as_int(), exp_prompt_toks + exp_comp_toks);
+    CHECK_EQ(j["timings"]["prompt_n"].as_int(), exp_prompt_toks);
+    CHECK_EQ(j["timings"]["cache_n"].as_int(), 1);
+    CHECK_NEAR(j["timings"]["prompt_ms"].as_double(), 25.0, 1e-6);
+    CHECK_EQ(j["timings"]["predicted_n"].as_int(), exp_comp_toks);
+    CHECK_NEAR(j["timings"]["predicted_ms"].as_double(), 50.0, 1e-6);
+    be.set_reply_text("completed text");
+  }
+
+  // Single-element and multi-element nested number[][] prompts -> 200
+  {
+    std::vector<std::vector<int32_t>> seen_prompts;
+    be.custom_gen = [&](const std::vector<int32_t>& prompt, const server::GenParams&,
+                        const std::function<bool(int32_t)>& emit) -> server::Finish {
+      size_t idx = seen_prompts.size();
+      seen_prompts.push_back(prompt);
+      auto toks = tk.encode("tok-" + std::to_string(idx), true, false);
+      for (int32_t t : toks) {
+        if (!emit(t)) return server::Finish::Cancelled;
+      }
+      emit(tk.eos());
+      return server::Finish::Stop;
+    };
+
+    Resp r1 = http_req(port, "POST", "/v1/completions", R"({"prompt":[[67,68]]})");
+    CHECK_EQ(r1.status, 200);
+    json::Value j1 = json::parse_or_null(r1.body);
+    CHECK_EQ(j1["choices"].size(), (size_t)1);
+    CHECK_EQ(j1["choices"][0]["index"].as_int(), 0);
+    CHECK_EQ(j1["choices"][0]["text"].str(), std::string("tok-0"));
+    CHECK_EQ(j1["usage"]["prompt_tokens"].as_int(), 2);
+    CHECK(seen_prompts.size() == 1 && seen_prompts[0] == std::vector<int32_t>({67, 68}));
+
+    seen_prompts.clear();
+    Resp r2 = http_req(port, "POST", "/v1/completions", R"({"prompt":[[0,67,68],[69,70]]})");
+    CHECK_EQ(r2.status, 200);
+    json::Value j2 = json::parse_or_null(r2.body);
+    CHECK_EQ(j2["choices"].size(), (size_t)2);
+    CHECK_EQ(j2["choices"][0]["index"].as_int(), 0);
+    CHECK_EQ(j2["choices"][0]["text"].str(), std::string("tok-0"));
+    CHECK_EQ(j2["choices"][1]["index"].as_int(), 1);
+    CHECK_EQ(j2["choices"][1]["text"].str(), std::string("tok-1"));
+    CHECK_EQ(j2["usage"]["prompt_tokens"].as_int(), 5);
+    CHECK_EQ(seen_prompts.size(), (size_t)2);
+    CHECK(seen_prompts[0] == std::vector<int32_t>({0, 67, 68}));
+    CHECK(seen_prompts[1] == std::vector<int32_t>({69, 70}));
+    be.set_reply_text("completed text");
+  }
+
+  // Multi-prompt batch with stop string uses a fresh TextStream per prompt
+  {
+    be.set_reply_text("abcSTOPxyz");
+    Resp r = http_req(port, "POST", "/v1/completions", R"({"prompt":["p0","p1"],"stop":"STOP"})");
+    CHECK_EQ(r.status, 200);
+    json::Value j = json::parse_or_null(r.body);
+    CHECK_EQ(j["choices"].size(), (size_t)2);
+    CHECK_EQ(j["choices"][0]["text"].str(), std::string("abc"));
+    CHECK_EQ(j["choices"][0]["finish_reason"].str(), std::string("stop"));
+    CHECK_EQ(j["choices"][1]["text"].str(), std::string("abc"));
+    CHECK_EQ(j["choices"][1]["finish_reason"].str(), std::string("stop"));
+    be.set_reply_text("completed text");
   }
 
   // Streaming /v1/completions with max_tokens -> finish_reason: "length"
@@ -2212,7 +2334,137 @@ void test_completions_validation(const tok::Tokenizer& tk) {
     CHECK_EQ(fin, std::string("length"));
   }
 
+  // Streaming multi-prompt string[] and number[][] emit ordered index chunks and end with [DONE]
+  for (const std::string& req_body : {
+           std::string(R"({"prompt":["p0","p1"],"stream":true})"),
+           std::string(R"({"prompt":[[67,68],[69,70]],"stream":true})"),
+       }) {
+    int idx_counter = 0;
+    be.custom_gen = [&](const std::vector<int32_t>&, const server::GenParams&,
+                        const std::function<bool(int32_t)>& emit) -> server::Finish {
+      const std::string rep = (idx_counter++ == 0) ? "first" : "second";
+      for (int32_t t : tk.encode(rep, true, false)) {
+        if (!emit(t)) return server::Finish::Cancelled;
+      }
+      emit(tk.eos());
+      return server::Finish::Stop;
+    };
+    Resp r = http_req(port, "POST", "/v1/completions", req_body);
+    CHECK_EQ(r.status, 200);
+    bool done = false;
+    auto ev = parse_sse(r.body, &done);
+    CHECK(done);
+    std::string text0, text1, fin0, fin1;
+    bool seen_fin0 = false;
+    bool seen_idx1_before_fin0 = false;
+    for (const auto& e : ev) {
+      const int idx = e["choices"][0]["index"].as_int(-1);
+      const std::string t = e["choices"][0]["text"].as_string();
+      const bool has_fin = e["choices"][0]["finish_reason"].is_string();
+      if (idx == 0) {
+        text0 += t;
+        if (has_fin) {
+          fin0 = e["choices"][0]["finish_reason"].str();
+          seen_fin0 = true;
+        }
+      } else if (idx == 1) {
+        if (!seen_fin0) seen_idx1_before_fin0 = true;
+        text1 += t;
+        if (has_fin) fin1 = e["choices"][0]["finish_reason"].str();
+      } else {
+        CHECK(false);
+      }
+    }
+    CHECK(!seen_idx1_before_fin0);
+    CHECK_EQ(text0, std::string("first"));
+    CHECK_EQ(text1, std::string("second"));
+    CHECK_EQ(fin0, std::string("stop"));
+    CHECK_EQ(fin1, std::string("stop"));
+  }
+
+  // Mid-batch Finish::Error aborts remaining prompts immediately (non-streaming and streaming)
+  {
+    int calls = 0;
+    be.custom_gen = [&](const std::vector<int32_t>&, const server::GenParams&,
+                        const std::function<bool(int32_t)>& emit) -> server::Finish {
+      int cur = calls++;
+      if (cur == 0) {
+        for (int32_t t : tk.encode("ok", true, false)) emit(t);
+        emit(tk.eos());
+        return server::Finish::Stop;
+      }
+      return server::Finish::Error;
+    };
+    Resp r_nonstream = http_req(port, "POST", "/v1/completions", R"({"prompt":["a","b","c"]})");
+    CHECK_EQ(r_nonstream.status, 500);
+    CHECK_EQ(calls, 2);
+
+    calls = 0;
+    Resp r_stream = http_req(port, "POST", "/v1/completions", R"({"prompt":["a","b","c"],"stream":true})");
+    CHECK_EQ(r_stream.status, 200);
+    CHECK_EQ(calls, 2);
+    bool done = false;
+    auto ev = parse_sse(r_stream.body, &done);
+    CHECK(done);
+    bool saw_error = false;
+    for (const auto& e : ev) {
+      if (e["error"].is_object()) saw_error = true;
+    }
+    CHECK(saw_error);
+    be.set_reply_text("completed text");
+  }
+
   srv.stop();
+
+  // Bounded batch cap, context_length_exceeded, and prompt_byte_limit (413) validation before generation
+  {
+    MockBackend lbe(tk);
+    lbe.set_reply_text("ok");
+    lbe.ctx = 4;  // prompt_byte_limit() = 4 * 32 = 128 bytes
+    server::ServerConfig lcfg;
+    lcfg.host = "127.0.0.1";
+    lcfg.port = 0;
+    lcfg.max_completion_batch = 2;
+    server::Server lsrv(tk, lbe, lcfg);
+    CHECK(lsrv.start());
+    int lport = lsrv.port();
+
+    // Batch size above cap -> 400 before backend call
+    CHECK_EQ(http_req(lport, "POST", "/v1/completions", R"({"prompt":["a","b","c"]})").status, 400);
+    CHECK_EQ(http_req(lport, "POST", "/v1/completions", R"({"prompt":[[67],[68],[69]]})").status, 400);
+    CHECK_EQ(lbe.call_count, 0);
+
+    // Context length exceeded on second prompt -> 400 with context_length_exceeded before backend call
+    {
+      Resp r = http_req(lport, "POST", "/v1/completions", R"({"prompt":["a","abcd"]})");
+      CHECK_EQ(r.status, 400);
+      CHECK(r.body.find("context_length_exceeded") != std::string::npos);
+      CHECK_EQ(lbe.call_count, 0);
+    }
+    {
+      Resp r = http_req(lport, "POST", "/v1/completions", R"({"prompt":[[67],[67,68,69,70]]})");
+      CHECK_EQ(r.status, 400);
+      CHECK(r.body.find("context_length_exceeded") != std::string::npos);
+      CHECK_EQ(lbe.call_count, 0);
+    }
+
+    // Oversized string prompt in batch exceeding prompt_byte_limit() -> 413 before backend call
+    {
+      std::string big(200, 'a');
+      Resp r = http_req(lport, "POST", "/v1/completions", std::string(R"({"prompt":["ok",")") + big + R"("]})");
+      CHECK_EQ(r.status, 413);
+      CHECK_EQ(lbe.call_count, 0);
+    }
+
+    // Batch at exact cap and within context limit -> 200
+    {
+      Resp r = http_req(lport, "POST", "/v1/completions", R"({"prompt":["a","b"]})");
+      CHECK_EQ(r.status, 200);
+      CHECK_EQ(lbe.call_count, 2);
+    }
+
+    lsrv.stop();
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------

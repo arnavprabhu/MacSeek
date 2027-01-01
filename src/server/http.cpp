@@ -3036,39 +3036,89 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
   if (!json::parse(rq.body, body, &err, http_json_parse_options(completion_json_max_nodes(be_.max_context()))) ||
       !body.is_object())
     return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive, cors_hdrs, wto);
-  std::vector<int32_t> ids;
+  std::vector<std::vector<int32_t>> prompts;
   const Value& pr = body["prompt"];
   const int32_t n_vocab = tok_.n_vocab();
+  const size_t max_prompt = prompt_byte_limit();
+  auto parse_token_array = [&](const Value& arr, std::vector<int32_t>& out, std::string& msg) -> bool {
+    if (!arr.is_array() || arr.arr().empty()) {
+      msg = "prompt must not be empty";
+      return false;
+    }
+    out.clear();
+    out.reserve(arr.size());
+    for (const Value& v : arr.arr()) {
+      int32_t tid = 0;
+      if (n_vocab <= 0 || !v.try_as_int<int32_t>(tid, 0, n_vocab - 1)) {
+        msg = "prompt token id must be an integer in [0, " + std::to_string(n_vocab) + ")";
+        return false;
+      }
+      out.push_back(tid);
+    }
+    return true;
+  };
   if (pr.is_string()) {
-    const size_t max_prompt = prompt_byte_limit();
     if (pr.str().size() > max_prompt) {
       return send_response(fd, 413,
                            error_json("prompt too large (" + std::to_string(pr.str().size()) +
                                       " bytes > max " + std::to_string(max_prompt) + ")"),
                            keep_alive, cors_hdrs, wto);
     }
-    ids = tok_.encode(pr.str(), true, false);
-  } else if (pr.is_array() && pr.size() > 0 && pr[0].is_number()) {
-    ids.reserve(pr.size());
-    for (const Value& v : pr.arr()) {
-      int32_t tid = 0;
-      if (n_vocab <= 0 || !v.try_as_int<int32_t>(tid, 0, n_vocab - 1))
-        return send_response(fd, 400,
-                             error_json("prompt token id must be an integer in [0, " + std::to_string(n_vocab) + ")"),
-                             keep_alive, cors_hdrs, wto);
-      ids.push_back(tid);
-    }
-  } else if (pr.is_array() && pr.size() == 1 && pr[0].is_string()) {
-    const size_t max_prompt = prompt_byte_limit();
-    if (pr[0].str().size() > max_prompt) {
-      return send_response(fd, 413,
-                           error_json("prompt too large (" + std::to_string(pr[0].str().size()) +
-                                      " bytes > max " + std::to_string(max_prompt) + ")"),
+    prompts.push_back(tok_.encode(pr.str(), true, false));
+  } else if (pr.is_array() && !pr.arr().empty() && pr[0].is_number()) {
+    std::vector<int32_t> ids;
+    std::string tok_err;
+    if (!parse_token_array(pr, ids, tok_err))
+      return send_response(fd, 400, error_json(tok_err), keep_alive, cors_hdrs, wto);
+    prompts.push_back(std::move(ids));
+  } else if (pr.is_array() && !pr.arr().empty() && pr[0].is_string()) {
+    if (cfg_.max_completion_batch > 0 && pr.size() > cfg_.max_completion_batch) {
+      return send_response(fd, 400,
+                           error_json("prompt batch size (" + std::to_string(pr.size()) +
+                                      ") exceeds maximum (" + std::to_string(cfg_.max_completion_batch) + ")"),
                            keep_alive, cors_hdrs, wto);
     }
-    ids = tok_.encode(pr[0].str(), true, false);
+    for (const Value& item : pr.arr()) {
+      if (!item.is_string()) {
+        return send_response(fd, 400, error_json("prompt array elements must all be strings"),
+                             keep_alive, cors_hdrs, wto);
+      }
+    }
+    prompts.reserve(pr.size());
+    for (const Value& item : pr.arr()) {
+      if (item.str().size() > max_prompt) {
+        return send_response(fd, 413,
+                             error_json("prompt too large (" + std::to_string(item.str().size()) +
+                                        " bytes > max " + std::to_string(max_prompt) + ")"),
+                             keep_alive, cors_hdrs, wto);
+      }
+      prompts.push_back(tok_.encode(item.str(), true, false));
+    }
+  } else if (pr.is_array() && !pr.arr().empty() && pr[0].is_array()) {
+    if (cfg_.max_completion_batch > 0 && pr.size() > cfg_.max_completion_batch) {
+      return send_response(fd, 400,
+                           error_json("prompt batch size (" + std::to_string(pr.size()) +
+                                      ") exceeds maximum (" + std::to_string(cfg_.max_completion_batch) + ")"),
+                           keep_alive, cors_hdrs, wto);
+    }
+    for (const Value& item : pr.arr()) {
+      if (!item.is_array()) {
+        return send_response(fd, 400, error_json("prompt array elements must all be token-id arrays"),
+                             keep_alive, cors_hdrs, wto);
+      }
+    }
+    prompts.reserve(pr.size());
+    for (const Value& item : pr.arr()) {
+      std::vector<int32_t> ids;
+      std::string tok_err;
+      if (!parse_token_array(item, ids, tok_err))
+        return send_response(fd, 400, error_json(tok_err), keep_alive, cors_hdrs, wto);
+      prompts.push_back(std::move(ids));
+    }
   } else {
-    return send_response(fd, 400, error_json("prompt must be a string or an array of token ids"), keep_alive, cors_hdrs, wto);
+    return send_response(fd, 400,
+                         error_json("prompt must be a string, an array of strings, an array of token ids, or an array of token-id arrays"),
+                         keep_alive, cors_hdrs, wto);
   }
   GenParams gp;
   if (!parse_params(body, cfg_.default_max_tokens, n_vocab, gp, &err))
@@ -3076,30 +3126,33 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
   std::vector<std::string> stops;
   if (!parse_stop(body, stops, &err))
     return send_response(fd, 400, error_json(err), keep_alive, cors_hdrs, wto);
-  if (ids.empty())
-    return send_response(fd, 400, error_json("prompt must not be empty"), keep_alive, cors_hdrs, wto);
   const int max_ctx = be_.max_context();
-  if (max_ctx > 0 && ids.size() >= (size_t)max_ctx)
-    return send_response(fd, 400,
-                         error_json("prompt of " + std::to_string(ids.size()) + " tokens exceeds maximum context length (" +
-                                    std::to_string(max_ctx) + ")",
-                                    "invalid_request_error", "context_length_exceeded"),
-                         keep_alive, cors_hdrs, wto);
+  for (const auto& ids : prompts) {
+    if (ids.empty())
+      return send_response(fd, 400, error_json("prompt must not be empty"), keep_alive, cors_hdrs, wto);
+    if (max_ctx > 0 && ids.size() >= (size_t)max_ctx)
+      return send_response(fd, 400,
+                           error_json("prompt of " + std::to_string(ids.size()) + " tokens exceeds maximum context length (" +
+                                      std::to_string(max_ctx) + ")",
+                                      "invalid_request_error", "context_length_exceeded"),
+                           keep_alive, cors_hdrs, wto);
+  }
   const bool stream = body["stream"].as_bool(false);
   const std::string id = "cmpl-" + next_request_suffix();
   const long long created = (long long)time(nullptr);
-  TextStream ts(tok_, std::move(stops));
-  int n_gen = 0;
   SseWriter sse(fd, cfg_.sse_max_queued_chunks, cfg_.sse_max_queued_bytes, effective_sse_timeout_ms(cfg_),
                 cfg_.sse_keepalive_ms);
-  auto chunk_json = [&](const std::string& text, const Value& finish) {
+  auto make_choice = [](long long index, const std::string& text, const Value& finish) {
     Value c = Value::object();
-    c.set("index", Value(0));
+    c.set("index", Value(index));
     c.set("text", Value(text));
     c.set("logprobs", Value());
     c.set("finish_reason", finish);
+    return c;
+  };
+  auto chunk_json = [&](long long index, const std::string& text, const Value& finish) {
     Value choices = Value::array();
-    choices.push_back(std::move(c));
+    choices.push_back(make_choice(index, text, finish));
     Value r = Value::object();
     r.set("id", Value(id));
     r.set("object", Value("text_completion"));
@@ -3108,31 +3161,44 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
     r.set("choices", std::move(choices));
     return r;
   };
-  auto pump = [&](bool final) {
-    size_t end = ts.safe_end(final);
-    if (end > ts.emitted) {
-      sse.event(chunk_json(ts.text.substr(ts.emitted, end - ts.emitted), Value()).dump());
-      ts.emitted = end;
-    }
-  };
   if (stream) {
     const bool chunked = (rq.version == "HTTP/1.1");
     if (!chunked) keep_alive = false;
     if (!sse.begin(keep_alive, cors_hdrs, chunked)) return false;
   }
-  bool skipped = false;
-  Finish fin = Finish::Cancelled;
-  GenStats stats;
+  struct PromptResult {
+    std::string text;
+    Finish fin = Finish::Cancelled;
+  };
+  std::vector<PromptResult> results;
+  if (!stream) results.reserve(prompts.size());
+  bool aborted = false;
+  bool has_error = false;
+  GenStats total_stats;
   GenError gen_err;
+  long long total_prompt_tokens = 0;
+  long long total_completion_tokens = 0;
   {
     std::lock_guard<std::mutex> lk(gen_mu_);
-    if (stopping_.load(std::memory_order_relaxed) || (stream && !sse.ok())) {
-      skipped = true;
-    } else {
-      fin = be_.generate(ids, gp, [&](int32_t tok) {
+    for (size_t i = 0; i < prompts.size(); ++i) {
+      if (stopping_.load(std::memory_order_relaxed) || (stream && !sse.ok())) {
+        aborted = true;
+        break;
+      }
+      const auto& ids = prompts[i];
+      total_prompt_tokens += (long long)ids.size();
+      TextStream ts(tok_, stops);
+      auto pump = [&](bool final) {
+        size_t end = ts.safe_end(final);
+        if (end > ts.emitted) {
+          sse.event(chunk_json((long long)i, ts.text.substr(ts.emitted, end - ts.emitted), Value()).dump());
+          ts.emitted = end;
+        }
+      };
+      Finish fin = be_.generate(ids, gp, [&](int32_t tok) {
         if (stopping_.load(std::memory_order_relaxed)) return false;
         if (tok_.is_eog(tok)) return true;
-        n_gen++;
+        total_completion_tokens++;
         bool go = ts.push(tok);
         if (stream) {
           pump(false);
@@ -3140,12 +3206,44 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
         }
         return go;
       });
-      stats = be_.last_stats();
-      if (fin == Finish::Error) gen_err = be_.last_error();
+      const GenStats st = be_.last_stats();
+      total_stats.prompt_n += st.prompt_n;
+      total_stats.cached_n += st.cached_n;
+      total_stats.prompt_ms += st.prompt_ms;
+      total_stats.predicted_n += st.predicted_n;
+      total_stats.predicted_ms += st.predicted_ms;
+      if (fin == Finish::Error) {
+        gen_err = be_.last_error();
+        has_error = true;
+        break;
+      }
+      if (stream && !sse.ok()) {
+        aborted = true;
+        break;
+      }
+      ts.finish();
+      if (ts.stopped && fin == Finish::Cancelled) fin = Finish::Stop;
+      if (stream) {
+        pump(true);
+        if (!sse.ok()) {
+          aborted = true;
+          break;
+        }
+        sse.event(chunk_json((long long)i, "", Value(finish_str(fin, false))).dump());
+        if (!sse.ok()) {
+          aborted = true;
+          break;
+        }
+      } else {
+        results.push_back({std::move(ts.text), fin});
+      }
+      if (stopping_.load(std::memory_order_relaxed)) {
+        if (i + 1 < prompts.size()) aborted = true;
+        break;
+      }
     }
   }
-  if (skipped) return stream ? sse.end() : false;
-  if (fin == Finish::Error) {
+  if (has_error) {
     int status = 500;
     std::string payload = format_gen_error(gen_err, status);
     if (stream) {
@@ -3154,22 +3252,24 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
     }
     return send_response(fd, status, payload, keep_alive, cors_hdrs, wto);
   }
-  if (stream && !sse.ok()) return sse.end();
-  ts.finish();
-  if (ts.stopped && fin == Finish::Cancelled) fin = Finish::Stop;
-  if (stream) {
-    if (!sse.ok()) return sse.end();
-    pump(true);
-    sse.event(chunk_json("", Value(finish_str(fin, false))).dump());
-    return sse.end();
+  if (aborted) return stream ? sse.end() : false;
+  if (stream) return sse.end();
+  Value choices = Value::array();
+  for (size_t i = 0; i < results.size(); ++i) {
+    choices.push_back(make_choice((long long)i, results[i].text, Value(finish_str(results[i].fin, false))));
   }
-  Value r = chunk_json(ts.text, Value(finish_str(fin, false)));
+  Value r = Value::object();
+  r.set("id", Value(id));
+  r.set("object", Value("text_completion"));
+  r.set("created", Value(created));
+  r.set("model", Value(cfg_.model_name));
+  r.set("choices", std::move(choices));
   Value u = Value::object();
-  u.set("prompt_tokens", Value((long long)ids.size()));
-  u.set("completion_tokens", Value(n_gen));
-  u.set("total_tokens", Value((long long)ids.size() + n_gen));
+  u.set("prompt_tokens", Value(total_prompt_tokens));
+  u.set("completion_tokens", Value(total_completion_tokens));
+  u.set("total_tokens", Value(total_prompt_tokens + total_completion_tokens));
   r.set("usage", std::move(u));
-  r.set("timings", timings_json(stats));
+  r.set("timings", timings_json(total_stats));
   return send_response(fd, 200, r.dump(), keep_alive, cors_hdrs, wto);
 }
 
