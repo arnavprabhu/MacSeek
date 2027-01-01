@@ -39,6 +39,7 @@ static void fill_random_state(A::State& st, const std::vector<int>& layers, int 
 int main() {
   const std::vector<int> layers = {0, 2, 3, 20, 21, 24};
   A::Options o; o.max_pos = 262144; o.max_chunk = 4;
+  o.dec_sparse_packed = A::Options::from_env().dec_sparse_packed;
   A::State st; A::init(st, o);
   std::vector<GpuLayer> gl;
   for (int L : layers) gl.emplace_back(L, 4);
@@ -90,6 +91,7 @@ int main() {
   {
     printf("ACTQ=0 (no quant simulation): 300 tokens from 0, prefill 250 + 50 decode vs reference\n");
     A::Options o2; o2.max_pos = 4096; o2.max_chunk = 256; o2.actq = false;
+    o2.dec_sparse_packed = A::Options::from_env().dec_sparse_packed;
     A::State s2; A::init(s2, o2);
     std::vector<GpuLayer> g2;
     for (int L : layers) g2.emplace_back(L, 256);

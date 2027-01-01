@@ -484,4 +484,292 @@ std::vector<std::string> warmup_verify_pipelines(const ExpertLayout& layout, int
   return out;
 }
 
+// ---- Async slot-guarded arena prefault helpers ----
+
+ArenaPrefaultPlan plan_arena_prefault(const std::vector<ExpertClassInfo>& classes, const ArenaPrefaultConfig& cfg) {
+  ArenaPrefaultPlan plan;
+  const size_t C = classes.size();
+  plan.sync_slots_per_class.assign(C, 0);
+  plan.async_slots_per_class.assign(C, 0);
+
+  if (!cfg.prefault || cfg.dry_io || cfg.wired || C == 0) {
+    plan.mode = ArenaPrefaultMode::Disabled;
+    return plan;
+  }
+
+  if (!cfg.async) {
+    plan.mode = ArenaPrefaultMode::SyncFull;
+    for (size_t c = 0; c < C; c++) {
+      const int n = std::max(0, classes[c].n_slots);
+      plan.sync_slots_per_class[c] = n;
+      plan.sync_bytes += (uint64_t)n * classes[c].slot_bytes;
+      plan.total_sync_slots += (size_t)n;
+    }
+    return plan;
+  }
+
+  plan.mode = ArenaPrefaultMode::SyncPrefixAsyncTail;
+  const int floor_slots = std::max(0, cfg.min_slots_per_class);
+  uint64_t used_bytes = 0;
+  uint64_t tail_bytes = 0;
+  for (size_t c = 0; c < C; c++) {
+    const int n = std::max(0, classes[c].n_slots);
+    const int s = std::min(n, floor_slots);
+    plan.sync_slots_per_class[c] = s;
+    used_bytes += (uint64_t)s * classes[c].slot_bytes;
+    tail_bytes += (uint64_t)(n - s) * classes[c].slot_bytes;
+  }
+
+  uint64_t rem = cfg.sync_budget_bytes > used_bytes ? (cfg.sync_budget_bytes - used_bytes) : 0;
+  if (rem > 0 && tail_bytes > 0) {
+    if (rem >= tail_bytes) {
+      for (size_t c = 0; c < C; c++) {
+        plan.sync_slots_per_class[c] = std::max(0, classes[c].n_slots);
+      }
+      rem = 0;
+    } else {
+      // Proportional initial pass weighted by each class's remaining tail bytes.
+      const uint64_t initial_rem = rem;
+      for (size_t c = 0; c < C; c++) {
+        const int n = std::max(0, classes[c].n_slots);
+        const int tail = n - plan.sync_slots_per_class[c];
+        const uint64_t sb = classes[c].slot_bytes;
+        if (tail <= 0 || sb == 0) continue;
+        const uint64_t c_tail_bytes = (uint64_t)tail * sb;
+        const uint64_t share_bytes = (uint64_t)((double)initial_rem * ((double)c_tail_bytes / (double)tail_bytes));
+        const uint64_t add = std::min<uint64_t>((uint64_t)tail, std::min(share_bytes, rem) / sb);
+        plan.sync_slots_per_class[c] += (int)add;
+        rem -= add * sb;
+      }
+      // Greedy cleanup pass: assign leftover budget 1 slot at a time to lowest fill-ratio eligible class.
+      while (rem > 0) {
+        int best = -1;
+        for (size_t c = 0; c < C; c++) {
+          const int n = std::max(0, classes[c].n_slots);
+          const uint64_t sb = classes[c].slot_bytes;
+          if (plan.sync_slots_per_class[c] >= n || sb == 0 || sb > rem) continue;
+          if (best < 0) {
+            best = (int)c;
+          } else {
+            const uint64_t lhs = (uint64_t)plan.sync_slots_per_class[c] * (uint64_t)std::max(1, classes[best].n_slots);
+            const uint64_t rhs = (uint64_t)plan.sync_slots_per_class[best] * (uint64_t)std::max(1, n);
+            if (lhs < rhs) best = (int)c;
+          }
+        }
+        if (best < 0) break;
+        plan.sync_slots_per_class[best]++;
+        rem -= classes[best].slot_bytes;
+      }
+    }
+  }
+
+  for (size_t c = 0; c < C; c++) {
+    const int n = std::max(0, classes[c].n_slots);
+    const int s = std::clamp(plan.sync_slots_per_class[c], 0, n);
+    const int a = n - s;
+    plan.sync_slots_per_class[c] = s;
+    plan.async_slots_per_class[c] = a;
+    plan.sync_bytes += (uint64_t)s * classes[c].slot_bytes;
+    plan.async_bytes += (uint64_t)a * classes[c].slot_bytes;
+    plan.total_sync_slots += (size_t)s;
+    plan.total_async_slots += (size_t)a;
+  }
+
+  if (plan.total_async_slots > 0) {
+    const int clamped_threads = std::clamp(cfg.bg_threads, 1, 8);
+    plan.bg_threads = (int)std::min<size_t>((size_t)clamped_threads, plan.total_async_slots);
+  }
+  return plan;
+}
+
+PrefaultStopReason check_prefault_memory_pressure(const MemStatus& baseline, const MemStatus& current,
+                                                  uint64_t headroom_bytes, uint64_t swap_slack_bytes) {
+  if (current.swap_used > baseline.swap_used && (current.swap_used - baseline.swap_used) > swap_slack_bytes) {
+    return PrefaultStopReason::SwapGrew;
+  }
+  if (headroom_bytes > 0 && current.available < headroom_bytes) {
+    return PrefaultStopReason::LowAvailableMemory;
+  }
+  return PrefaultStopReason::None;
+}
+
+bool prefault_touch_pages(char* base, size_t bytes, size_t page_bytes, const std::atomic<bool>& cancel_flag,
+                          size_t cancel_check_pages) {
+  if (!base || bytes == 0 || page_bytes == 0) return !cancel_flag.load(std::memory_order_acquire);
+  volatile char* p = base;
+  const size_t check_every = cancel_check_pages > 0 ? cancel_check_pages : 64;
+  size_t pages_since_check = 0;
+  for (size_t off = 0; off < bytes; off += page_bytes) {
+    if (pages_since_check >= check_every) {
+      if (cancel_flag.load(std::memory_order_acquire)) return false;
+      pages_since_check = 0;
+    }
+    p[off] = 0;
+    pages_since_check++;
+  }
+  return !cancel_flag.load(std::memory_order_acquire);
+}
+
+void ArenaPrefaultScheduler::init(const std::vector<ExpertClassInfo>& classes, const ArenaPrefaultPlan& plan) {
+  n_classes_ = (int)classes.size();
+  next_class_ = 0;
+  in_progress_ = 0;
+  halted_ = false;
+  cancelled_.store(false, std::memory_order_release);
+  stats_ = ArenaPrefaultStats{};
+
+  size_t total_slots = 0;
+  for (const auto& ci : classes) total_slots += (size_t)std::max(0, ci.n_slots);
+  slot_state_.assign(total_slots, SlotPrefaultState::Untouched);
+
+  size_t base = 0;
+  size_t sync_total = 0;
+  size_t async_total = 0;
+  for (size_t c = 0; c < classes.size(); c++) {
+    const size_t n = (size_t)std::max(0, classes[c].n_slots);
+    const size_t sync_n =
+        c < plan.sync_slots_per_class.size() ? std::min<size_t>(n, (size_t)std::max(0, plan.sync_slots_per_class[c])) : 0;
+    for (size_t i = 0; i < sync_n; i++) {
+      slot_state_[base + i] = SlotPrefaultState::Touched;
+    }
+    sync_total += sync_n;
+    async_total += (n - sync_n);
+    base += n;
+  }
+  remaining_untouched_ = async_total;
+  stats_.sync_slots_touched = sync_total;
+  if (remaining_untouched_ == 0) {
+    halted_ = true;
+    stats_.stop_reason = PrefaultStopReason::Completed;
+  }
+}
+
+bool ArenaPrefaultScheduler::claim_next_locked(std::vector<std::vector<int>>& free_lists, int& out_class,
+                                               int& out_slot) {
+  if (cancelled_.load(std::memory_order_acquire)) {
+    if (stats_.stop_reason == PrefaultStopReason::None) stats_.stop_reason = PrefaultStopReason::Cancelled;
+    return false;
+  }
+  if (halted_ || remaining_untouched_ == 0 || n_classes_ <= 0) {
+    if (stats_.stop_reason == PrefaultStopReason::None) stats_.stop_reason = PrefaultStopReason::Completed;
+    return false;
+  }
+
+  const int C = std::min(n_classes_, (int)free_lists.size());
+  for (int step = 0; step < C; step++) {
+    const int c = (next_class_ + step) % C;
+    auto& fl = free_lists[(size_t)c];
+    // Scan from the high-index end (index 0 forward); take_slot_locked pops from back() (low-index end).
+    for (size_t i = 0; i < fl.size(); i++) {
+      const int s = fl[i];
+      if (s < 0 || (size_t)s >= slot_state_.size()) continue;
+      if (slot_state_[(size_t)s] != SlotPrefaultState::Untouched) continue;
+      fl.erase(fl.begin() + (ptrdiff_t)i);
+      slot_state_[(size_t)s] = SlotPrefaultState::Claimed;
+      in_progress_++;
+      stats_.async_slots_claimed++;
+      next_class_ = (c + 1) % C;
+      out_class = c;
+      out_slot = s;
+      return true;
+    }
+  }
+
+  // No untouched slots remain in free_lists: remaining untouched slot IDs are either in progress or were consumed
+  // by demand/static preloads and are absent from free_lists. Finalize cleanly once no worker owns a slot.
+  if (in_progress_ == 0) {
+    remaining_untouched_ = 0;
+    halted_ = true;
+    if (stats_.stop_reason == PrefaultStopReason::None) stats_.stop_reason = PrefaultStopReason::Completed;
+  }
+  return false;
+}
+
+void ArenaPrefaultScheduler::release_slot_locked(std::vector<std::vector<int>>& free_lists, int cls, int slot,
+                                                 bool completed) {
+  if (in_progress_ > 0) in_progress_--;
+  if (slot >= 0 && (size_t)slot < slot_state_.size()) {
+    if (completed) {
+      slot_state_[(size_t)slot] = SlotPrefaultState::Touched;
+      if (remaining_untouched_ > 0) remaining_untouched_--;
+      stats_.async_slots_completed++;
+    } else {
+      slot_state_[(size_t)slot] = SlotPrefaultState::Untouched;
+    }
+  }
+  if (cls >= 0 && (size_t)cls < free_lists.size()) {
+    // Push to back() so take_slot_locked prefers freshly prefaulted slots.
+    free_lists[(size_t)cls].push_back(slot);
+  }
+}
+
+bool ArenaPrefaultScheduler::check_and_record_pressure_locked(const MemStatus& baseline, const MemStatus& current,
+                                                              uint64_t headroom_bytes, uint64_t swap_slack_bytes) {
+  stats_.pressure_checks++;
+  const PrefaultStopReason reason =
+      check_prefault_memory_pressure(baseline, current, headroom_bytes, swap_slack_bytes);
+  if (reason != PrefaultStopReason::None) {
+    halted_ = true;
+    if (stats_.stop_reason == PrefaultStopReason::None) stats_.stop_reason = reason;
+    return false;
+  }
+  return true;
+}
+
+void ArenaPrefaultScheduler::finalize_locked() {
+  if (stats_.stop_reason != PrefaultStopReason::None) return;
+  if (cancelled_.load(std::memory_order_acquire)) {
+    stats_.stop_reason = PrefaultStopReason::Cancelled;
+  } else if (halted_ || in_progress_ == 0) {
+    stats_.stop_reason = PrefaultStopReason::Completed;
+  }
+}
+
+void run_arena_prefault_worker(
+    ArenaPrefaultScheduler& sched, std::mutex& mu, std::condition_variable& cv,
+    std::vector<std::vector<int>>& free_lists,
+    const std::function<bool(int cls, int slot, const std::atomic<bool>& cancel_flag)>& touch_slot_fn,
+    const MemStatus& baseline_mem, const std::function<MemStatus()>& mem_probe_fn, uint64_t headroom_bytes,
+    uint64_t swap_slack_bytes, int pressure_check_interval) {
+  int local_done = 0;
+  for (;;) {
+    int cls = -1;
+    int slot = -1;
+    {
+      std::lock_guard<std::mutex> g(mu);
+      if (!sched.claim_next_locked(free_lists, cls, slot)) {
+        sched.finalize_locked();
+        return;
+      }
+    }
+
+    const bool completed = touch_slot_fn ? touch_slot_fn(cls, slot, sched.cancel_flag()) : !sched.is_cancelled();
+
+    bool do_pressure_check = false;
+    {
+      std::lock_guard<std::mutex> g(mu);
+      sched.release_slot_locked(free_lists, cls, slot, completed);
+      cv.notify_all();
+      if (!completed || sched.is_cancelled()) {
+        sched.finalize_locked();
+        return;
+      }
+      local_done++;
+      if (mem_probe_fn && pressure_check_interval > 0 && (local_done % pressure_check_interval == 0)) {
+        do_pressure_check = true;
+      }
+    }
+
+    if (do_pressure_check) {
+      const MemStatus current = mem_probe_fn();
+      std::lock_guard<std::mutex> g(mu);
+      if (!sched.check_and_record_pressure_locked(baseline_mem, current, headroom_bytes, swap_slack_bytes)) {
+        sched.finalize_locked();
+        cv.notify_all();
+        return;
+      }
+    }
+  }
+}
+
 }  // namespace ms

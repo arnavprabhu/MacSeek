@@ -86,6 +86,7 @@ static void test_topk() {
 static void test_sparse() {
   printf("sparse attention (decode split-K and prefill-shaped) vs CPU reference\n");
   A::Options o; o.max_pos = 8192; o.max_chunk = 64;
+  o.dec_sparse_packed = A::Options::from_env().dec_sparse_packed;
   A::State st; A::init(st, o);
   auto& d = Device::get();
   const int L = 3;  // ratio 2 layer (source 2)
@@ -214,6 +215,7 @@ static void test_sparse_verify_vs_decode() {
   Rng r(29);
   for (int L : {0, 3, 20, 24}) {
     A::Options o; o.max_pos = 8192; o.max_chunk = 64;
+    o.dec_sparse_packed = A::Options::from_env().dec_sparse_packed;
     A::State st; A::init(st, o);
     uint16_t* ring = (uint16_t*)st.win[L].cpu();
     for (int i = 0; i < 128 * 512; i++) ring[i] = R::f32_to_f16(r.normal(1));
@@ -246,6 +248,71 @@ static void test_sparse_verify_vs_decode() {
            okf ? "ok" : "FAIL");
     check(okf, "verify sparse token0 vs decode (fused combine)");
     for (Buffer* b : {&q, &sinks, &out_dec, &out_ver, &ck}) d.release(*b);
+  }
+}
+
+// Packed 8-row staged SRAM sparse attention (MACSEEK_ATTN_DEC_PACKED=1) must be 0-ULP bit-identical to the 16-row
+// baseline schedule for decode (split-K / fused combine) and batched verify (lc / lc_n) across mixed half-chunks.
+static void test_sparse_packed_bit_exact() {
+  printf("packed 8-row SRAM sparse attention 0-ULP parity vs 16-row baseline\n");
+  auto& d = Device::get();
+  Rng r(43);
+  const int nver = 4, start = 1000, crow = 3000;
+  for (int L : {0, 3, 20}) {
+    A::Options o; o.max_pos = 8192; o.max_chunk = 64;
+    o.dec_heads_tg = 8;
+    A::State st; A::init(st, o);
+    uint16_t* ring = (uint16_t*)st.win[L].cpu();
+    for (int i = 0; i < 128 * 512; i++) ring[i] = R::f32_to_f16(r.normal(1));
+    const int ntop = A::ratio_of(L) > 0 ? A::kTopk : 0;
+    if (ntop > 0) {
+      const int rk = A::src_slot(A::kv_source_of(L));
+      uint16_t* ckv = (uint16_t*)st.ckv[rk].cpu();
+      for (int i = 0; i < crow * 512; i++) ckv[i] = R::f32_to_f16(r.normal(1));
+      int* tk = (int*)st.topk.cpu();
+      for (int t = 0; t < nver; t++) {
+        for (int i = 0; i < ntop; i++) {
+          const int chunk = i / 16, in_chunk = i % 16;
+          int id = (int)r.uni(0, crow - 1);
+          // Mix full chunks with rt=0-only, rt=1-only, empty, and single-row partial halves.
+          if ((chunk + t) % 5 == 0) id = -1;
+          else if ((chunk + t) % 5 == 1 && in_chunk >= 8) id = -1;
+          else if ((chunk + t) % 5 == 2 && in_chunk < 8) id = -1;
+          else if ((chunk + t) % 7 == 6 && in_chunk != 3 && in_chunk != 11) id = -1;
+          tk[(size_t)t * ntop + i] = id;
+        }
+      }
+    }
+    Buffer q = d.alloc((size_t)nver * 64 * 512 * 4), sinks = d.alloc(64 * 4);
+    Buffer out_base = d.alloc(64 * 512 * 4), out_pack = d.alloc(64 * 512 * 4);
+    Buffer out_base_n = d.alloc((size_t)nver * 64 * 512 * 4), out_pack_n = d.alloc((size_t)nver * 64 * 512 * 4);
+    Buffer ck = d.alloc((size_t)nver * 512 * 2);
+    for (int i = 0; i < nver * 64 * 512; i++) ((float*)q.cpu())[i] = r.normal(0.1f);
+    for (int i = 0; i < 64; i++) ((float*)sinks.cpu())[i] = r.normal(1);
+    uint16_t* ckp = (uint16_t*)ck.cpu();
+    for (int i = 0; i < nver * 512; i++) ckp[i] = R::f32_to_f16(r.normal(1));
+    memcpy(ring + (size_t)(start % 128) * 512, ckp, 512 * 2);  // decode path writes the current token KV into the ring
+    for (int rps : {64, 32}) {
+      st.opt.dec_rows_split = rps;
+      for (int fused = 0; fused <= 1; fused++) {
+        const bool fc = fused != 0;
+        st.opt.dec_sparse_packed = false;
+        { Enc e; A::encode_sparse(e, st, L, q, sinks, out_base, start, 1, fc); e.wait(); }
+        st.opt.dec_sparse_packed = true;
+        { Enc e; A::encode_sparse(e, st, L, q, sinks, out_pack, start, 1, fc); e.wait(); }
+        char msg[160];
+        snprintf(msg, sizeof msg, "decode L=%d rps=%d fused=%d: packed bit-identical to baseline", L, rps, fused);
+        check(memcmp(out_base.cpu(), out_pack.cpu(), 64 * 512 * 4) == 0, msg);
+
+        st.opt.dec_sparse_packed = false;
+        { Enc e; A::encode_sparse_verify(e, st, L, q, ck, sinks, out_base_n, start, nver, fc); e.wait(); }
+        st.opt.dec_sparse_packed = true;
+        { Enc e; A::encode_sparse_verify(e, st, L, q, ck, sinks, out_pack_n, start, nver, fc); e.wait(); }
+        snprintf(msg, sizeof msg, "verify L=%d rps=%d fused=%d: packed bit-identical to baseline", L, rps, fused);
+        check(memcmp(out_base_n.cpu(), out_pack_n.cpu(), (size_t)nver * 64 * 512 * 4) == 0, msg);
+      }
+    }
+    for (Buffer* b : {&q, &sinks, &out_base, &out_pack, &out_base_n, &out_pack_n, &ck}) d.release(*b);
   }
 }
 
@@ -339,6 +406,7 @@ int main() {
   test_index_decode();
   test_sparse();
   test_sparse_verify_vs_decode();
+  test_sparse_packed_bit_exact();
   test_index_verify_vs_decode();
   test_compress_verify_vs_decode();
   printf(g_fail ? "FAILED (%d)\n" : "all passed\n", g_fail);

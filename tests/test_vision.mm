@@ -117,6 +117,30 @@ SynthTensor make_tensor(const std::string& name, std::vector<uint64_t> ne, bool 
   return t;
 }
 
+enum class SynthWeightMode { BF16, Q8_0, F16, F32 };
+
+SynthTensor make_tensor_f16(const std::string& name, std::vector<uint64_t> ne, uint64_t& seed, float scale) {
+  SynthTensor t;
+  t.name = name;
+  t.ne = ne;
+  t.gtype = 1u;  // GGML_TYPE_F16
+  size_t nel = 1;
+  for (uint64_t d : ne) nel *= (size_t)d;
+  t.raw.resize(nel * 2);
+  t.f32.resize(nel);
+  for (size_t i = 0; i < nel; i++) {
+    seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+    float v = ((float)(int32_t)(seed >> 32) / 2147483648.0f) * scale;
+    const _Float16 h = (_Float16)v;
+    uint16_t h_bits;
+    memcpy(&h_bits, &h, 2);
+    memcpy(t.raw.data() + i * 2, &h_bits, 2);
+    // VisionEncoder::load stores linear weights as BF16; mirror that in the CPU reference.
+    t.f32[i] = bf16_to_f32(f32_to_bf16((float)h));
+  }
+  return t;
+}
+
 SynthTensor make_tensor_q8_0(const std::string& name, std::vector<uint64_t> ne, uint64_t& seed, float scale) {
   SynthTensor t;
   t.name = name;
@@ -286,6 +310,84 @@ std::vector<uint8_t> make_png_header_bomb(uint32_t w, uint32_t h) {
   const uint8_t idat_min[] = {0x78, 0x9C, 0x63, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01};
   append_png_chunk(b, "IDAT", idat_min, sizeof(idat_min));
   append_png_chunk(b, "IEND", nullptr, 0);
+  return b;
+}
+
+// Valid 4x4 lossless WebP (VP8L) with odd chunk size + RIFF even-padding byte.
+std::vector<uint8_t> make_test_webp_4x4() {
+  return {
+      'R', 'I', 'F', 'F', 30, 0, 0, 0, 'W', 'E', 'B', 'P',
+      'V', 'P', '8', 'L', 17, 0, 0, 0,
+      0x2F, 0x03, 0xC0, 0x00, 0x00, 0x07, 0x50, 0x8A, 0x2A,
+      0xD4, 0xA3, 0xFF, 0x81, 0x88, 0xE8, 0x7F, 0x00, 0x00,
+  };
+}
+
+// Minimal JPEG header bomb with an APP1 segment containing an embedded fake 16x16 SOF0 before the real SOF0.
+std::vector<uint8_t> make_jpeg_header_bomb(uint16_t w, uint16_t h) {
+  std::vector<uint8_t> b = {0xFF, 0xD8};
+  // APP1 segment (length = 17: 2 len bytes + "Exif\0\0" + fake FF C0 00 0B 08 00 10 00 10)
+  const uint8_t app1[] = {
+      0xFF, 0xE1, 0x00, 0x11,
+      'E', 'x', 'i', 'f', 0x00, 0x00,
+      0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x00, 0x10,
+  };
+  b.insert(b.end(), app1, app1 + sizeof(app1));
+  // Real SOF0 segment advertising (w x h)
+  const uint8_t sof0[] = {
+      0xFF, 0xC0, 0x00, 0x0B, 0x08,
+      (uint8_t)(h >> 8), (uint8_t)(h & 0xFFu),
+      (uint8_t)(w >> 8), (uint8_t)(w & 0xFFu),
+      0x01, 0x01, 0x11, 0x00,
+  };
+  b.insert(b.end(), sof0, sof0 + sizeof(sof0));
+  b.push_back(0xFF);
+  b.push_back(0xD9);
+  return b;
+}
+
+// Minimal 30-byte extended WebP (VP8X) header bomb advertising arbitrary 24-bit canvas dimensions.
+std::vector<uint8_t> make_webp_vp8x_header_bomb(uint32_t w, uint32_t h) {
+  const uint32_t wm1 = w - 1;
+  const uint32_t hm1 = h - 1;
+  return {
+      'R', 'I', 'F', 'F', 22, 0, 0, 0, 'W', 'E', 'B', 'P',
+      'V', 'P', '8', 'X', 10, 0, 0, 0,
+      0x02, 0x00, 0x00, 0x00,  // flags (e.g. animation)
+      (uint8_t)(wm1 & 0xFFu), (uint8_t)((wm1 >> 8) & 0xFFu), (uint8_t)((wm1 >> 16) & 0xFFu),
+      (uint8_t)(hm1 & 0xFFu), (uint8_t)((hm1 >> 8) & 0xFFu), (uint8_t)((hm1 >> 16) & 0xFFu),
+  };
+}
+
+// Minimal 54-byte BITMAPINFOHEADER BMP header advertising (w x h_signed), supporting top-down negative height.
+std::vector<uint8_t> make_bmp_header_bomb(int32_t w, int32_t h_signed) {
+  std::vector<uint8_t> b(54, 0);
+  b[0] = 'B';
+  b[1] = 'M';
+  const uint32_t bf_size = 54;
+  const uint32_t bf_off = 54;
+  const uint32_t dib_size = 40;
+  const uint16_t planes = 1;
+  const uint16_t bpp = 24;
+  memcpy(b.data() + 2, &bf_size, 4);
+  memcpy(b.data() + 10, &bf_off, 4);
+  memcpy(b.data() + 14, &dib_size, 4);
+  memcpy(b.data() + 18, &w, 4);
+  memcpy(b.data() + 22, &h_signed, 4);
+  memcpy(b.data() + 26, &planes, 2);
+  memcpy(b.data() + 28, &bpp, 2);
+  return b;
+}
+
+// Valid small top-down (negative biHeight) 24-bit RGB BMP.
+std::vector<uint8_t> make_valid_top_down_bmp(int w, int h) {
+  const uint32_t row_stride = (uint32_t)(((w * 3) + 3) & ~3);
+  const uint32_t px_bytes = row_stride * (uint32_t)h;
+  const uint32_t bf_size = 54 + px_bytes;
+  std::vector<uint8_t> b = make_bmp_header_bomb((int32_t)w, -(int32_t)h);
+  memcpy(b.data() + 2, &bf_size, 4);
+  memcpy(b.data() + 34, &px_bytes, 4);
+  b.resize(bf_size, 0x40);
   return b;
 }
 
@@ -496,15 +598,22 @@ struct SynthTensors {
 // Build a self-contained synthetic mmproj GGUF with NL ViT layers, a 3x3 pixel-unshuffle Aligner and delimiters, and
 // write it to a temp file. Returns the path (caller unlinks); S.ts holds dequantized weights, S.bi the layer indices.
 std::string write_synthetic_mmproj(int NL, int D, int H, int I, int P, int R, int PD, SynthTensors& S,
-                                   bool q8_0_weights = false) {
+                                   SynthWeightMode weight_mode = SynthWeightMode::BF16) {
   uint64_t seed = 42;
   auto& ts = S.ts;
   auto& bi = S.bi;
   ts.clear();
   bi.clear();
   auto add = [&](const std::string& n, std::vector<uint64_t> ne, bool bf16, float sc) -> size_t {
-    if (q8_0_weights && bf16) {
+    if (bf16 && weight_mode == SynthWeightMode::Q8_0) {
       ts.push_back(make_tensor_q8_0(n, ne, seed, sc));
+    } else if (bf16 && weight_mode == SynthWeightMode::F16) {
+      ts.push_back(make_tensor_f16(n, ne, seed, sc));
+    } else if (bf16 && weight_mode == SynthWeightMode::F32) {
+      SynthTensor t = make_tensor(n, ne, /*as_bf16=*/false, seed, sc);
+      // Parallel mmproj loader converts F32 tensors to BF16 in chunks; mirror that rounding in the CPU reference.
+      for (float& v : t.f32) v = bf16_to_f32(f32_to_bf16(v));
+      ts.push_back(std::move(t));
     } else {
       ts.push_back(make_tensor(n, ne, bf16, seed, sc));
     }
@@ -592,11 +701,12 @@ std::string write_synthetic_mmproj(int NL, int D, int H, int I, int P, int R, in
 // Self-contained Metal 4 ViT + 3x3 Aligner parity check for an NL-layer synthetic mmproj vs an independent CPU FP64
 // reference. When explicit_vh/explicit_vw > 0, uses deterministic synthetic patches of that exact grid size so partial
 // K-tile and Q-tile boundaries (N % 64 in 1..32, 33..63, and 0) are directly exercised; otherwise decodes a 120x80 PNG.
-void run_synthetic_parity(int NL, int explicit_vh = 0, int explicit_vw = 0, bool q8_0_weights = false) {
+void run_synthetic_parity(int NL, int explicit_vh = 0, int explicit_vw = 0,
+                          SynthWeightMode weight_mode = SynthWeightMode::BF16) {
   constexpr int D = 128, H = 2, HD = 64, RD = 32, I = 256, P = 14, R = 3, PD = 256;
   constexpr int kPatchDim = 3 * P * P;
   SynthTensors S;
-  const std::string tmp_gguf = write_synthetic_mmproj(NL, D, H, I, P, R, PD, S, q8_0_weights);
+  const std::string tmp_gguf = write_synthetic_mmproj(NL, D, H, I, P, R, PD, S, weight_mode);
   const auto& ts = S.ts;
   const auto& bi = S.bi;
   const size_t i_pw = S.i_pw, i_pb = S.i_pb, i_pl = S.i_pl, i_m1w = S.i_m1w, i_m1b = S.i_m1b, i_m2w = S.i_m2w,
@@ -963,9 +1073,12 @@ int main() {
   run_synthetic_parity(2, 8, 10);
   run_synthetic_parity(2, 10, 11);
   run_synthetic_parity(2, 8, 16);
-  // Q8_0 mmproj linear weights, matching the ISTA-DASLab Q8_0 projector.
-  run_synthetic_parity(2, 0, 0, true);
-  run_synthetic_parity(32, 0, 0, true);
+  // Q8_0, F16, and F32 mmproj linear weights, matching quantized, FP16, and FP32 projectors.
+  run_synthetic_parity(2, 0, 0, SynthWeightMode::Q8_0);
+  run_synthetic_parity(32, 0, 0, SynthWeightMode::Q8_0);
+  run_synthetic_parity(2, 0, 0, SynthWeightMode::F16);
+  // F32 mmproj linear weights (mm.1.weight has 294,912 elements, exercising chunked F32->BF16 streaming).
+  run_synthetic_parity(2, 0, 0, SynthWeightMode::F32);
 
   // 2a. Synthetic 2-layer encoder reused by the grid/LRU/security/HTTP-guard tests below
   {
@@ -1100,7 +1213,7 @@ int main() {
       err.clear();
       CHECK(!ds41::validate_vl_spans(nullptr, -1, 0, 8, PD, &err) && !err.empty());
 
-      // (3) Pre-decode decompression-bomb rejection (20000x20000 = 400 MP IHDR header rejected before pixel allocation)
+      // (3) Pre-decode decompression-bomb rejection (PNG/JPEG/WebP/BMP oversized headers rejected before pixel allocation)
       const auto bomb_png = make_png_header_bomb(20000, 20000);
       CHECK(bomb_png.size() < 128);
       int hdr_w = 0, hdr_h = 0;
@@ -1116,6 +1229,73 @@ int main() {
       CHECK(!ve->decode_to_patches(bomb_png.data(), bomb_png.size(), bomb_patches, bvh, bvw, blh, blw, &err,
                                    &over_budget));
       CHECK(over_budget && bomb_patches.empty() && !err.empty());
+
+      {
+        const std::vector<std::vector<uint8_t>> extra_bombs = {
+            make_jpeg_header_bomb(20000, 20000),
+            make_webp_vp8x_header_bomb(20000, 20000),
+            make_bmp_header_bomb(20000, 20000),
+            make_bmp_header_bomb(20000, -20000),
+            make_bmp_header_bomb(100, INT32_MIN),
+        };
+        for (const auto& bomb : extra_bombs) {
+          hdr_w = 0;
+          hdr_h = 0;
+          over_budget = false;
+          err.clear();
+          CHECK(!ve->inspect_image_header(bomb.data(), bomb.size(), hdr_w, hdr_h, &err, &over_budget));
+          CHECK(over_budget && !err.empty());
+          bomb_patches.clear();
+          over_budget = false;
+          err.clear();
+          CHECK(!ve->decode_to_patches(bomb.data(), bomb.size(), bomb_patches, bvh, bvw, blh, blw, &err, &over_budget));
+          CHECK(over_budget && bomb_patches.empty() && !err.empty());
+        }
+
+        // Valid top-down BMP (negative biHeight) and valid 4x4 WebP must remain accepted.
+        const auto td_bmp = make_valid_top_down_bmp(8, 6);
+        over_budget = false;
+        err.clear();
+        CHECK(ve->inspect_image_header(td_bmp.data(), td_bmp.size(), hdr_w, hdr_h, &err, &over_budget));
+        CHECK(!over_budget && hdr_w == 8 && hdr_h == 6);
+        CHECK(ve->decode_to_patches(td_bmp.data(), td_bmp.size(), bomb_patches, bvh, bvw, blh, blw, &err, &over_budget));
+        CHECK(!over_budget && !bomb_patches.empty());
+
+        const auto webp_ok = make_test_webp_4x4();
+        over_budget = false;
+        err.clear();
+        CHECK(ve->inspect_image_header(webp_ok.data(), webp_ok.size(), hdr_w, hdr_h, &err, &over_budget));
+        CHECK(!over_budget && hdr_w == 4 && hdr_h == 4);
+        CHECK(ve->decode_to_patches(webp_ok.data(), webp_ok.size(), bomb_patches, bvh, bvw, blh, blw, &err, &over_budget));
+        CHECK(!over_budget && !bomb_patches.empty());
+      }
+
+      // VisionLimits::from_env() must clamp int64_t values to [min, INT_MAX] before narrowing to int.
+      {
+        const char* prev_imgs = getenv("MACSEEK_VISION_MAX_IMAGES");
+        const char* prev_edge = getenv("MACSEEK_VISION_MAX_EDGE");
+        const std::string saved_imgs = prev_imgs ? prev_imgs : "";
+        const std::string saved_edge = prev_edge ? prev_edge : "";
+        const bool had_imgs = prev_imgs != nullptr;
+        const bool had_edge = prev_edge != nullptr;
+
+        setenv("MACSEEK_VISION_MAX_IMAGES", "4294967296", 1);
+        setenv("MACSEEK_VISION_MAX_EDGE", "9223372036854775807", 1);
+        const ds41::VisionLimits clamped_hi = ds41::VisionLimits::from_env();
+        CHECK(clamped_hi.max_images_per_request == INT_MAX);
+        CHECK(clamped_hi.max_image_edge == INT_MAX);
+
+        setenv("MACSEEK_VISION_MAX_IMAGES", "0", 1);
+        setenv("MACSEEK_VISION_MAX_EDGE", "-100", 1);
+        const ds41::VisionLimits clamped_lo = ds41::VisionLimits::from_env();
+        CHECK(clamped_lo.max_images_per_request == 1);
+        CHECK(clamped_lo.max_image_edge == 64);
+
+        if (had_imgs) setenv("MACSEEK_VISION_MAX_IMAGES", saved_imgs.c_str(), 1);
+        else unsetenv("MACSEEK_VISION_MAX_IMAGES");
+        if (had_edge) setenv("MACSEEK_VISION_MAX_EDGE", saved_edge.c_str(), 1);
+        else unsetenv("MACSEEK_VISION_MAX_EDGE");
+      }
 
       // (4) Real loopback HTTP server POST /v1/chat/completions 200 / 400 / 413 checks
       const ds41::VisionLimits orig_limits = ve->limits();
@@ -1276,6 +1456,21 @@ int main() {
               jpg_320x240[jpg_320x240.size() - 1] == 0xD9);
         const std::vector<uint8_t> jpg_no_eoi(jpg_320x240.begin(), jpg_320x240.end() - 2);
 
+        // (d) WebP truncated before RIFF size completes
+        const auto webp_4x4 = make_test_webp_4x4();
+        CHECK(webp_4x4.size() > 20);
+        const std::vector<uint8_t> webp_trunc(webp_4x4.begin(), webp_4x4.end() - 2);
+
+        // (e) GIF missing trailing 0x3B trailer byte
+        const auto gif_32 = make_test_gif(32, 32);
+        CHECK(gif_32.size() > 14 && gif_32.back() == 0x3B);
+        const std::vector<uint8_t> gif_no_trailer(gif_32.begin(), gif_32.end() - 1);
+
+        // (f) BMP truncated inside pixel data
+        const auto bmp_32 = make_test_bmp(32, 32);
+        CHECK(bmp_32.size() > 70);
+        const std::vector<uint8_t> bmp_trunc(bmp_32.begin(), bmp_32.end() - 16);
+
         struct TruncCase {
           const std::vector<uint8_t>* data;
           const char* mime;
@@ -1284,6 +1479,9 @@ int main() {
             {&png_no_iend, "image/png"},
             {&png_mid_idat, "image/png"},
             {&jpg_no_eoi, "image/jpeg"},
+            {&webp_trunc, "image/webp"},
+            {&gif_no_trailer, "image/gif"},
+            {&bmp_trunc, "image/bmp"},
         };
         for (const auto& tc : trunc_cases) {
           std::vector<float> tmp_patches;
@@ -1468,6 +1666,24 @@ int main() {
           auto ve_trunc = ds41::VisionEncoder::load(p_trunc, &err, false);
           unlink(p_trunc.c_str());
           CHECK(!ve_trunc && !err.empty());
+
+          // Valid GGUF header with truncated tensor payload must fail cleanly without aborting
+          SynthTensors S_trunc;
+          const std::string full_gguf = write_synthetic_mmproj(2, 128, 2, 256, P, 3, PD, S_trunc, SynthWeightMode::F16);
+          std::ifstream fin(full_gguf, std::ios::binary | std::ios::ate);
+          CHECK(fin.good());
+          const std::streamsize full_sz = fin.tellg();
+          CHECK(full_sz > 128);
+          std::vector<uint8_t> trunc_bytes((size_t)(full_sz - 64));
+          fin.seekg(0);
+          fin.read((char*)trunc_bytes.data(), (std::streamsize)trunc_bytes.size());
+          fin.close();
+          unlink(full_gguf.c_str());
+          const std::string p_trunc_payload = write_raw_temp_file(trunc_bytes.data(), trunc_bytes.size());
+          err.clear();
+          auto ve_trunc_payload = ds41::VisionEncoder::load(p_trunc_payload, &err, false);
+          unlink(p_trunc_payload.c_str());
+          CHECK(!ve_trunc_payload && !err.empty());
         }
 
         // Oversized combined-dimension mmproj (passes individual bounds, exceeds total Metal weight cap)

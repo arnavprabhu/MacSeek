@@ -1,14 +1,14 @@
 // Prefill matmul probes / plain F16 GEMM (peak reference) using the Metal 4 tensor API (MetalPerformancePrimitives).
 #include "quant_tile.h"
 
-// C[n x m] = A[n x k] . B[m x k]^T  (A = activations half, B = weights half, both k-contiguous; C float m-contiguous)
+// C[n x m] = A[n x k] . B[m x k]^T  (A = activations AT, B = weights half, both k-contiguous; C float m-contiguous)
 // Threadgroup tile TM (tokens) x TN (weight rows), NSG simdgroups, K loop in chunks of TK.
-template <int TM, int TN, int TK, int NSG>
-kernel void q_gemm_f16(device const half* A [[buffer(0)]], device const half* B [[buffer(1)]], device float* C [[buffer(2)]],
-                       constant uint4& dims [[buffer(3)]],  // n, m, k
-                       uint2 tg [[threadgroup_position_in_grid]]) {
+template <typename AT, int TM, int TN, int TK, int NSG>
+kernel void q_gemm(device const AT* A [[buffer(0)]], device const half* B [[buffer(1)]], device float* C [[buffer(2)]],
+                   constant uint4& dims [[buffer(3)]],  // n, m, k
+                   uint2 tg [[threadgroup_position_in_grid]]) {
   const int n = dims.x, m = dims.y, k = dims.z;
-  tensor<device half, dextents<int32_t, 2>, tensor_inline> tA((device half*)A, dextents<int32_t, 2>(k, n));
+  tensor<device AT, dextents<int32_t, 2>, tensor_inline> tA((device AT*)A, dextents<int32_t, 2>(k, n));
   tensor<device half, dextents<int32_t, 2>, tensor_inline> tB((device half*)B, dextents<int32_t, 2>(k, m));
   tensor<device float, dextents<int32_t, 2>, tensor_inline> tC(C, dextents<int32_t, 2>(m, n));
   constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -25,45 +25,23 @@ kernel void q_gemm_f16(device const half* A [[buffer(0)]], device const half* B 
   cT.store(c);
 }
 
-template [[host_name("q_gemm_f16_64x64")]] kernel void q_gemm_f16<64, 64, 32, 4>(device const half*, device const half*,
+template [[host_name("q_gemm_f16_64x64")]] kernel void q_gemm<half, 64, 64, 32, 4>(device const half*, device const half*,
     device float*, constant uint4&, uint2);
-template [[host_name("q_gemm_f16_64x128")]] kernel void q_gemm_f16<64, 128, 32, 4>(device const half*, device const half*,
+template [[host_name("q_gemm_f16_64x128")]] kernel void q_gemm<half, 64, 128, 32, 4>(device const half*, device const half*,
     device float*, constant uint4&, uint2);
-template [[host_name("q_gemm_f16_128x64")]] kernel void q_gemm_f16<128, 64, 32, 4>(device const half*, device const half*,
+template [[host_name("q_gemm_f16_128x64")]] kernel void q_gemm<half, 128, 64, 32, 4>(device const half*, device const half*,
     device float*, constant uint4&, uint2);
-template [[host_name("q_gemm_f16_128x128")]] kernel void q_gemm_f16<128, 128, 32, 8>(device const half*, device const half*,
+template [[host_name("q_gemm_f16_128x128")]] kernel void q_gemm<half, 128, 128, 32, 8>(device const half*, device const half*,
     device float*, constant uint4&, uint2);
-template [[host_name("q_gemm_f16_32x64")]] kernel void q_gemm_f16<32, 64, 32, 4>(device const half*, device const half*,
+template [[host_name("q_gemm_f16_32x64")]] kernel void q_gemm<half, 32, 64, 32, 4>(device const half*, device const half*,
     device float*, constant uint4&, uint2);
-
-// same with F32 activations (left operand float x right half)
-template <int TM, int TN, int TK, int NSG>
-kernel void q_gemm_f32a(device const float* A [[buffer(0)]], device const half* B [[buffer(1)]], device float* C [[buffer(2)]],
-                        constant uint4& dims [[buffer(3)]], uint2 tg [[threadgroup_position_in_grid]]) {
-  const int n = dims.x, m = dims.y, k = dims.z;
-  tensor<device float, dextents<int32_t, 2>, tensor_inline> tA((device float*)A, dextents<int32_t, 2>(k, n));
-  tensor<device half, dextents<int32_t, 2>, tensor_inline> tB((device half*)B, dextents<int32_t, 2>(k, m));
-  tensor<device float, dextents<int32_t, 2>, tensor_inline> tC(C, dextents<int32_t, 2>(m, n));
-  constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<desc, execution_simdgroups<NSG>> op;
-  auto cT = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
-  for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;
-  const int r0 = tg.x * TN, t0 = tg.y * TM;
-  for (int k0 = 0; k0 < k; k0 += TK) {
-    auto a = tA.slice(k0, t0);
-    auto b = tB.slice(k0, r0);
-    op.run(a, b, cT);
-  }
-  auto c = tC.slice(r0, t0);
-  cT.store(c);
-}
-template [[host_name("q_gemm_f32a_64x128")]] kernel void q_gemm_f32a<64, 128, 32, 4>(device const float*, device const half*,
+template [[host_name("q_gemm_f32a_64x128")]] kernel void q_gemm<float, 64, 128, 32, 4>(device const float*, device const half*,
     device float*, constant uint4&, uint2);
-template [[host_name("q_gemm_f16_64x128_k64")]] kernel void q_gemm_f16<64, 128, 64, 4>(device const half*, device const half*,
+template [[host_name("q_gemm_f16_64x128_k64")]] kernel void q_gemm<half, 64, 128, 64, 4>(device const half*, device const half*,
     device float*, constant uint4&, uint2);
-template [[host_name("q_gemm_f16_64x128_k128")]] kernel void q_gemm_f16<64, 128, 128, 4>(device const half*, device const half*,
+template [[host_name("q_gemm_f16_64x128_k128")]] kernel void q_gemm<half, 64, 128, 128, 4>(device const half*, device const half*,
     device float*, constant uint4&, uint2);
-template [[host_name("q_gemm_f16_64x256")]] kernel void q_gemm_f16<64, 256, 32, 8>(device const half*, device const half*,
+template [[host_name("q_gemm_f16_64x256")]] kernel void q_gemm<half, 64, 256, 32, 8>(device const half*, device const half*,
     device float*, constant uint4&, uint2);
 
 // ======================================================================================================== prefill
@@ -84,19 +62,8 @@ kernel void q_f32_to_f16(device const float4* x [[buffer(0)]], device half4* y [
   if (i < n4) y[i] = half4(x[i]);
 }
 
-// Y[n x rows] (+)= X16[n x cols] . dequant(W)^T. TG tile: TM tokens x TN weight rows, K step 128, NBUF tile buffers.
-template <typename Q, int TM, int TN, int NSG, int NBUF>
-kernel void q_mm(device const uchar* W [[buffer(0)]], device const half* X [[buffer(1)]], device float* Y [[buffer(2)]],
-                 constant QMmArgs& a [[buffer(3)]], threadgroup half* tiles [[threadgroup(0)]],
-                 uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
-  constexpr int TK = 128, TKP = 128;
-  const uint r0 = tg.x * TN, t0 = tg.y * TM;
-  tensor<device half, dextents<int32_t, 2>, tensor_inline> tX((device half*)X, dextents<int32_t, 2>(a.cols, a.n),
-                                                              array<int32_t, 2>{1, (int32_t)a.x_stride});
-  constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<desc, execution_simdgroups<NSG>> op;
-  tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tW0(tiles, dextents<int32_t, 2>(TK, TN));
-  auto cT = op.template get_destination_cooperative_tensor<decltype(tX), decltype(tW0), float>();
+template <typename CT>
+static inline void q_mm_init_acc(thread CT& cT, device float* Y, constant QMmArgs& a, uint r0, uint t0) {
   if (a.accumulate) {
     if (a.y_f16) {
       device const half* yh = (device const half*)Y;
@@ -115,16 +82,10 @@ kernel void q_mm(device const uchar* W [[buffer(0)]], device const half* X [[buf
   } else {
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;
   }
-  uint it = 0;
-  for (uint k0 = 0; k0 < a.cols; k0 += TK, it++) {
-    threadgroup half* tile = tiles + (NBUF > 1 ? (it & 1) : 0) * (TN * TKP);
-    q_tile_deq<Q, TN, TKP, 32 * NSG>(W, a.row_bytes, a.rows, r0, k0, tile, tid);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tW(tile, dextents<int32_t, 2>(TK, TN));
-    auto xs = tX.slice(k0, t0);
-    op.run(xs, tW, cT);
-    if (NBUF == 1) threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
+}
+
+template <typename CT>
+static inline void q_mm_store_out(thread CT& cT, device float* Y, constant QMmArgs& a, uint r0, uint t0) {
   if (a.y_f16) {
     device half* yh = (device half*)Y;
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
@@ -141,6 +102,33 @@ kernel void q_mm(device const uchar* W [[buffer(0)]], device const half* X [[buf
   }
 }
 
+// Y[n x rows] (+)= X16[n x cols] . dequant(W)^T. TG tile: TM tokens x TN weight rows, K step 128, NBUF tile buffers.
+template <typename Q, int TM, int TN, int NSG, int NBUF>
+kernel void q_mm(device const uchar* W [[buffer(0)]], device const half* X [[buffer(1)]], device float* Y [[buffer(2)]],
+                 constant QMmArgs& a [[buffer(3)]], threadgroup half* tiles [[threadgroup(0)]],
+                 uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+  constexpr int TK = 128, TKP = 128;
+  const uint r0 = tg.x * TN, t0 = tg.y * TM;
+  tensor<device half, dextents<int32_t, 2>, tensor_inline> tX((device half*)X, dextents<int32_t, 2>(a.cols, a.n),
+                                                              array<int32_t, 2>{1, (int32_t)a.x_stride});
+  constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, execution_simdgroups<NSG>> op;
+  tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tW0(tiles, dextents<int32_t, 2>(TK, TN));
+  auto cT = op.template get_destination_cooperative_tensor<decltype(tX), decltype(tW0), float>();
+  q_mm_init_acc(cT, Y, a, r0, t0);
+  uint it = 0;
+  for (uint k0 = 0; k0 < a.cols; k0 += TK, it++) {
+    threadgroup half* tile = tiles + (NBUF > 1 ? (it & 1) : 0) * (TN * TKP);
+    q_tile_deq<Q, TN, TKP, 32 * NSG>(W, a.row_bytes, a.rows, r0, k0, tile, tid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tW(tile, dextents<int32_t, 2>(TK, TN));
+    auto xs = tX.slice(k0, t0);
+    op.run(xs, tW, cT);
+    if (NBUF == 1) threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  q_mm_store_out(cT, Y, a, r0, t0);
+}
+
 // dense weights (F16 / BF16 / F32): right operand straight from device memory
 template <typename WT, int TM, int TN, int NSG>
 kernel void q_mm_dense(device const WT* W [[buffer(0)]], device const half* X [[buffer(1)]], device float* Y [[buffer(2)]],
@@ -152,43 +140,13 @@ kernel void q_mm_dense(device const WT* W [[buffer(0)]], device const half* X [[
   constexpr auto desc = matmul2d_descriptor(TM, TN, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, execution_simdgroups<NSG>> op;
   auto cT = op.template get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>();
-  if (a.accumulate) {
-    if (a.y_f16) {
-      device const half* yh = (device const half*)Y;
-      for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-        if (!cT.is_valid_element(i)) continue;
-        auto idx = cT.get_multidimensional_index(i);
-        const uint r = r0 + idx[0], t = t0 + idx[1];
-        cT[i] = (r < a.rows && t < a.n) ? float(yh[(ulong)t * a.y_stride + r]) : 0.0f;
-      }
-    } else {
-      tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(Y, dextents<int32_t, 2>(a.rows, a.n),
-                                                                   array<int32_t, 2>{1, (int32_t)a.y_stride});
-      auto ty = tY.slice(r0, t0);
-      cT.load(ty);
-    }
-  } else {
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0;
-  }
+  q_mm_init_acc(cT, Y, a, r0, t0);
   for (uint k0 = 0; k0 < a.cols; k0 += 64) {
     auto xs = tX.slice(k0, t0);
     auto ws = tW.slice(k0, r0);
     op.run(xs, ws, cT);
   }
-  if (a.y_f16) {
-    device half* yh = (device half*)Y;
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-      if (!cT.is_valid_element(i)) continue;
-      auto idx = cT.get_multidimensional_index(i);
-      const uint r = r0 + idx[0], t = t0 + idx[1];
-      if (r < a.rows && t < a.n) yh[(ulong)t * a.y_stride + r] = half(cT[i]);
-    }
-  } else {
-    tensor<device float, dextents<int32_t, 2>, tensor_inline> tY(Y, dextents<int32_t, 2>(a.rows, a.n),
-                                                                 array<int32_t, 2>{1, (int32_t)a.y_stride});
-    auto ty = tY.slice(r0, t0);
-    cT.store(ty);
-  }
+  q_mm_store_out(cT, Y, a, r0, t0);
 }
 
 // Whole-matrix dequantization to half (prefill with large n: dequant once, then the dense tensor-API GEMM).

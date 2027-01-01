@@ -133,6 +133,7 @@ int main() {
   {
     printf("from position 0: N=600 tokens\n");
     A::Options o; o.max_pos = 4096; o.max_chunk = 600; o.key_chunk = 256;  // small key chunk: exercises merging
+    o.dec_sparse_packed = A::Options::from_env().dec_sparse_packed;
     A::State st; A::init(st, o);
     std::vector<GpuLayer> gl;
     for (int L : layers) gl.emplace_back(L, 600);
@@ -161,6 +162,7 @@ int main() {
     const int S0 = 40001, N = 96;
     printf("at depth: S0=%d, chunk of %d (key_chunk 16384 -> 3 key chunks; candidate masking active)\n", S0, N);
     A::Options o; o.max_pos = 65536; o.max_chunk = 128;
+    o.dec_sparse_packed = A::Options::from_env().dec_sparse_packed;
     A::State st; A::init(st, o);
     fill_random_state(st, layers, S0, 77);
     std::vector<GpuLayer> gl;

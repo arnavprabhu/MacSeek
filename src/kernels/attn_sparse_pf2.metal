@@ -237,10 +237,10 @@ kernel void attn_pf2_scores_packed(device half* Qh [[buffer(0)]], device const h
 // grid (8, nq), 128 threads: out[q][h][d0..d0+63] for d0 = 64*tg.x.
 // When Packed == true, stages per-head (M, inv) and tile validity bitmask through Vt[1] (AttnPf2PvTg, 16,384 B exact)
 // into per-thread registers for the 4 owned heads, and hoists topk lookup once per row via attn_pf2_rowp_shared.
-template <bool Packed>
+template <bool Packed, bool OutF16 = false, typename OutT = float>
 inline void attn_pf2_pv_impl(device half* P, device const half* ring, device const half* chunk,
                              device const half* ckv, device const int* topk, device const float2* tab,
-                             device float* out, device const float2* ML, device const float* sinks,
+                             device OutT* out, device const float2* ML, device const float* sinks,
                              constant AttnPf2Args& a, uint2 tg, ushort t, ushort sg, ushort l,
                              threadgroup half (&Vt)[2][64 * 64], threadgroup float* al, threadgroup int* tv,
                              threadgroup float2* mi, threadgroup uint* tv_mask_tg) {
@@ -343,7 +343,7 @@ inline void attn_pf2_pv_impl(device half* P, device const half* ring, device con
   }
   const int C0 = attn_pf2_c(sg, l);
   const int p = a.start + qb;
-  device float* oq = out + (size_t)(a.q0 + qb) * ATTN_H * ATTN_D;
+  device OutT* oq = out + (size_t)(a.q0 + qb) * ATTN_H * ATTN_D;
   #pragma unroll
   for (int g = 0; g < 8; g++) {  // groups of 4 consecutive dims: i = 4g .. 4g+3
     const int i = 4 * g, h = R0 + attn_pf2_ri(i), d = d0 + C0 + attn_pf2_ci(i);
@@ -353,7 +353,11 @@ inline void attn_pf2_pv_impl(device half* P, device const half* ring, device con
       v.xy = attn_rot_inv(v.xy, tab[(size_t)p * 32 + pi]);
       v.zw = attn_rot_inv(v.zw, tab[(size_t)p * 32 + pi + 1]);
     }
-    *(device float4*)(oq + (size_t)h * ATTN_D + d) = v;
+    if constexpr (OutF16) {
+      *(device half4*)(oq + (size_t)h * ATTN_D + d) = half4(v);
+    } else {
+      *(device float4*)(oq + (size_t)h * ATTN_D + d) = v;
+    }
   }
 }
 
@@ -366,8 +370,8 @@ kernel void attn_pf2_pv_packed(device half* P [[buffer(0)]], device const half* 
                                uint2 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
                                ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   threadgroup AttnPf2PvTg tg_mem;
-  attn_pf2_pv_impl<true>(P, ring, chunk, ckv, topk, tab, out, ML, sinks, a, tg, t, sg, l, tg_mem.Vt, nullptr, nullptr,
-                         tg_mem.init.mi, &tg_mem.init.tv_mask);
+  attn_pf2_pv_impl<true, false>(P, ring, chunk, ckv, topk, tab, out, ML, sinks, a, tg, t, sg, l, tg_mem.Vt, nullptr,
+                                nullptr, tg_mem.init.mi, &tg_mem.init.tv_mask);
 }
 
 kernel void attn_pf2_pv(device half* P [[buffer(0)]], device const half* ring [[buffer(1)]],
@@ -380,8 +384,36 @@ kernel void attn_pf2_pv(device half* P [[buffer(0)]], device const half* ring [[
   threadgroup half Vt[2][64 * 64];
   threadgroup float al[10][64];  // alpha[tile][head] (R <= 640)
   threadgroup int tv[10];        // tile has a valid row
-  attn_pf2_pv_impl<false>(P, ring, chunk, ckv, topk, tab, out, ML, sinks, a, tg, t, sg, l, Vt, &al[0][0], tv, nullptr,
-                          nullptr);
+  attn_pf2_pv_impl<false, false>(P, ring, chunk, ckv, topk, tab, out, ML, sinks, a, tg, t, sg, l, Vt, &al[0][0], tv,
+                                 nullptr, nullptr);
+}
+
+// Direct-F16 output variant of attn_pf2_pv_packed (<= 16 KiB TG SRAM; FP32 accumulate + FP32 inverse RoPE -> half4).
+kernel void attn_pf2_pv_packed_f16(device half* P [[buffer(0)]], device const half* ring [[buffer(1)]],
+                                   device const half* chunk [[buffer(2)]], device const half* ckv [[buffer(3)]],
+                                   device const int* topk [[buffer(4)]], device const float2* tab [[buffer(5)]],
+                                   device half* out [[buffer(6)]], device const float2* ML [[buffer(7)]],
+                                   device const float* sinks [[buffer(8)]], constant AttnPf2Args& a [[buffer(9)]],
+                                   uint2 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
+                                   ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
+  threadgroup AttnPf2PvTg tg_mem;
+  attn_pf2_pv_impl<true, true>(P, ring, chunk, ckv, topk, tab, out, ML, sinks, a, tg, t, sg, l, tg_mem.Vt, nullptr,
+                               nullptr, tg_mem.init.mi, &tg_mem.init.tv_mask);
+}
+
+// Direct-F16 output variant of attn_pf2_pv (FP32 accumulate + FP32 inverse RoPE -> half4).
+kernel void attn_pf2_pv_f16(device half* P [[buffer(0)]], device const half* ring [[buffer(1)]],
+                            device const half* chunk [[buffer(2)]], device const half* ckv [[buffer(3)]],
+                            device const int* topk [[buffer(4)]], device const float2* tab [[buffer(5)]],
+                            device half* out [[buffer(6)]], device const float2* ML [[buffer(7)]],
+                            device const float* sinks [[buffer(8)]], constant AttnPf2Args& a [[buffer(9)]],
+                            uint2 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
+                            ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
+  threadgroup half Vt[2][64 * 64];
+  threadgroup float al[10][64];  // alpha[tile][head] (R <= 640)
+  threadgroup int tv[10];        // tile has a valid row
+  attn_pf2_pv_impl<false, true>(P, ring, chunk, ckv, topk, tab, out, ML, sinks, a, tg, t, sg, l, Vt, &al[0][0], tv,
+                                nullptr, nullptr);
 }
 
 // Layout check for the pf2 kernels: out[t] = elements of the (64,64,64) NT multiply-accumulate and NN multiply

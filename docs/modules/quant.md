@@ -5,7 +5,7 @@ Branch `mod/quant`. Files:
 | file | content |
 |---|---|
 | `src/kernels/quant_types.hpp` | `ms::q::QType` (= ggml type ids), block geometry helpers (plain C++) |
-| `src/kernels/quant.hpp`, `quant.mm`, `src/kernels/quant_support.cpp` | host encode functions (`ms::q::encode_*`), launch heuristics, env overrides, and portable CPU capability predicates / kernel-name lookup helpers (`macseek_core`) |
+| `src/kernels/quant.hpp`, `quant.mm`, `src/kernels/quant_support.{hpp,cpp}` | host encode functions (`ms::q::encode_*`), launch heuristics, env overrides, and portable CPU capability predicates / kernel-name lookup / tile-override parsers (`macseek_core`) |
 | `src/kernels/quant_grids.h` | GENERATED (`tools/gen_quant_grids.py <ggml-common.h> out`): IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / Q1_0 grid VALUES + derived GPU tables |
 | `src/kernels/quant_common.h` | constant tables, unaligned-safe loads, `QMvArgs` |
 | `src/kernels/quant_blocks.h` | per-type block decoders `QB_*` (one static interface, all kernels are templates over it) |
@@ -13,7 +13,7 @@ Branch `mod/quant`. Files:
 | `src/kernels/quant_mv.metal` | `q_mv_*` decode matvec, `q_mvn_*` small-n matvec, `q_mv_b_*` 0-ULP virtual-`ks` F32-staged verify matvec |
 | `src/kernels/quant_moe.metal` | `q_moe_gu_*`, `q_moe_down_*` fused MoE decode (with 4-row `RawHdr` hoisting); `q_moe_gu_t_r_{u1,u2,uM}_*` 3-way indirect verify gate+up, `q_moe_down_t_r_b_*` verify down, `q_moe_{gu,down}_s_b_*` shared verify |
 | `src/kernels/quant_mm.metal` | `q_mm_*` prefill matmul (fused dequant tiles), `q_mm_{f16,bf16,f32}_64x128` dense, `q_deq_f16_*`, `q_f32_to_f16`, `q_gemm_f16_*` peak probe |
-| `src/kernels/quant_moe_prefill.metal` | `q_moe_gather`, `q_moe_rgu_*` / `q_moe_rdown_*` (register-dequant grouped GEMM, default), `q_moe_dgu` (dense shared expert), `q_moe_mm_gu_*` / `q_moe_mm_down_*` (threadgroup-tile fallback path), `q_moe_layout_check` (runtime layout probe), `q_moe_reduce` |
+| `src/kernels/quant_moe_prefill.metal` | `q_moe_gather`, `q_moe_gather_f16` (F16 `X` copy path), `q_moe_rgu_*` / `q_moe_rdown_*` (register-dequant grouped GEMM, default), `q_moe_dgu` (dense shared expert), `q_moe_mm_gu_*` / `q_moe_mm_down_*` (threadgroup-tile fallback path), `q_moe_layout_check` (runtime layout probe), `q_moe_reduce` |
 | `src/kernels/quant_bench.metal` | `q_bw_*` bandwidth probes |
 | `tests/ref/dequant.{hpp,cpp}` | CPU reference dequant for all GPU quant types + `IQ4_NL`, `matvec_ref`, `random_blocks` |
 | `tests/test_quant_{ref,matvec,matvec_n,matmul,moe,moe_prefill}.mm`, `tests/test_quant_ref_cpu.cpp`, `tests/test_model_types.cpp`, `tests/test_spec_drafter_portability.cpp`, `tests/quant_test_util.hpp` | ctests |
@@ -50,7 +50,8 @@ bool moe_routed_supported(QType); bool moe_shared_supported(QType);
 // One-time GPU layout probe for register-path MoE prefill (call outside an open Enc to warm).
 bool moe_prefill_layout_ok();
 // MoE prefill: MoePrefillArgs{types, n_tokens, n_exp, slots[n_exp] (host), offs[n_exp+1] (host), tok/wt (device,
-//   expert-sorted), slot_of[n*k] (device), shared, X, Y (accumulated), scratch >= moe_prefill_scratch_bytes(total,n,n_exp),
+//   expert-sorted), slot_of[n*k] (device), shared, X (F32 or F16 with x_f16=true), Y (accumulated),
+//   scratch >= moe_prefill_scratch_bytes(total,n,n_exp),
 //   path = -1 (env; 1 register kernels with auto-fallback to 0 if layout differs, 0 tile kernels), shared_dense = -1 (env; 1 dense shared expert)}
 // scratch = header | Xg | H | Z | W16 (67.5 MiB / 71 MB: the shared expert's gate|up|down weights as half for the dense GEMMs)
 void encode_moe_prefill(Enc&, const MoePrefillArgs&);

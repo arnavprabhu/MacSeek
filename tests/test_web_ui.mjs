@@ -330,17 +330,33 @@ class MockElement extends MockNode {
 function makeMockIndexedDB(opts = {}) {
   const stores = new Map();
   const pendingOpenResolvers = [];
+  const txLog = [];
   let putError = opts.putError || null;
   let openError = opts.openError || null;
   let maxPutBytes = opts.maxPutBytes || 0;
   const deferOpen = Boolean(opts.deferOpen);
-  if (opts.initialData !== undefined) {
+  if (opts.initialData !== undefined || opts.initialEntries !== undefined) {
     const m = new Map();
-    m.set("active", opts.initialData);
+    if (opts.initialData !== undefined) m.set("active", opts.initialData);
+    if (opts.initialEntries) {
+      for (const [k, v] of Object.entries(opts.initialEntries)) m.set(k, v);
+    }
     stores.set("transcripts", m);
   }
   const api = {
     stores,
+    txLog,
+    getPutStats() {
+      const puts = [];
+      const deletes = [];
+      let totalPutBytes = 0;
+      for (const t of txLog) {
+        for (const p of t.puts) { puts.push(p); totalPutBytes += p.bytes; }
+        for (const d of t.deletes) deletes.push(d);
+      }
+      return { txCount: txLog.length, putCount: puts.length, puts, deletes, totalPutBytes };
+    },
+    resetPutStats() { txLog.length = 0; },
     setPutError(err) { putError = err; },
     setMaxPutBytes(n) { maxPutBytes = n; },
     setOpenError(err) { openError = err; },
@@ -359,41 +375,98 @@ function makeMockIndexedDB(opts = {}) {
           const db = {
             objectStoreNames: { contains: (n) => stores.has(n) },
             createObjectStore: (n) => { if (!stores.has(n)) stores.set(n, new Map()); },
-            transaction: (storeName) => {
+            transaction: (storeName, mode = "readonly") => {
               const map = stores.get(storeName) || new Map();
               stores.set(storeName, map);
+              const isWrite = mode === "readwrite";
+              const staged = isWrite ? new Map(map) : null;
+              const txRecord = isWrite ? { puts: [], deletes: [], totalPutBytes: 0 } : null;
+              let pendingOps = 0;
+              let failed = false;
+              let finalized = false;
               const tx = { oncomplete: null, onerror: null, onabort: null, error: null };
+              const finalizeIfDone = () => {
+                if (finalized || failed || pendingOps > 0) return;
+                finalized = true;
+                if (isWrite) {
+                  if (maxPutBytes > 0) {
+                    let totalBytes = 0;
+                    for (const v of staged.values()) totalBytes += JSON.stringify(v).length;
+                    if (totalBytes > maxPutBytes) {
+                      const qErr = new Error("QuotaExceededError");
+                      qErr.name = "QuotaExceededError";
+                      tx.error = qErr;
+                      failed = true;
+                      if (tx.onerror) tx.onerror();
+                      else if (tx.onabort) tx.onabort();
+                      return;
+                    }
+                  }
+                  map.clear();
+                  for (const [k, v] of staged.entries()) map.set(k, v);
+                  txLog.push(txRecord);
+                }
+                if (tx.oncomplete) tx.oncomplete();
+              };
+              const scheduleOp = (fn) => {
+                pendingOps++;
+                queueMicrotask(() => {
+                  try {
+                    if (!failed) fn();
+                  } finally {
+                    pendingOps--;
+                    finalizeIfDone();
+                  }
+                });
+              };
               tx.objectStore = () => ({
                 get: (key) => {
                   const greq = { result: undefined, error: null, onsuccess: null, onerror: null };
-                  queueMicrotask(() => {
-                    greq.result = map.get(key);
+                  scheduleOp(() => {
+                    const src = staged || map;
+                    const raw = src.get(key);
+                    greq.result = raw !== undefined ? JSON.parse(JSON.stringify(raw)) : undefined;
                     if (greq.onsuccess) greq.onsuccess();
                   });
                   return greq;
                 },
+                getAllKeys: () => {
+                  const kreq = { result: [], error: null, onsuccess: null, onerror: null };
+                  scheduleOp(() => {
+                    const src = staged || map;
+                    kreq.result = Array.from(src.keys());
+                    if (kreq.onsuccess) kreq.onsuccess();
+                  });
+                  return kreq;
+                },
                 put: (val, key) => {
-                  const preq = { error: null, onerror: null };
-                  queueMicrotask(() => {
+                  const preq = { result: key, error: null, onsuccess: null, onerror: null };
+                  scheduleOp(() => {
                     if (putError) {
+                      failed = true;
                       preq.error = putError;
                       tx.error = putError;
                       if (preq.onerror) preq.onerror();
+                      else if (tx.onerror) tx.onerror();
                       return;
                     }
                     const serialized = JSON.stringify(val);
-                    if (maxPutBytes > 0 && serialized.length > maxPutBytes) {
-                      const qErr = new Error("QuotaExceededError");
-                      qErr.name = "QuotaExceededError";
-                      preq.error = qErr;
-                      tx.error = qErr;
-                      if (preq.onerror) preq.onerror();
-                      return;
-                    }
-                    map.set(key, JSON.parse(serialized));
-                    if (tx.oncomplete) tx.oncomplete();
+                    const bytes = Buffer.byteLength(serialized, "utf8");
+                    txRecord.puts.push({ key, bytes });
+                    txRecord.totalPutBytes += bytes;
+                    staged.set(key, JSON.parse(serialized));
+                    if (preq.onsuccess) preq.onsuccess();
                   });
                   return preq;
+                },
+                delete: (key) => {
+                  const dreq = { result: undefined, error: null, onsuccess: null, onerror: null };
+                  scheduleOp(() => {
+                    staged.delete(key);
+                    txRecord.deletes.push(key);
+                    if (dreq.onsuccess) dreq.onsuccess();
+                  });
+                  return dreq;
                 },
               });
               return tx;
@@ -410,6 +483,33 @@ function makeMockIndexedDB(opts = {}) {
     },
   };
   return api;
+}
+
+function readMockV3Tree(idb) {
+  const map = idb.stores.get("transcripts");
+  if (!map) return null;
+  const manifest = map.get("active");
+  if (!manifest || manifest.version !== 3) return manifest || null;
+  const nodes = {};
+  for (const id of manifest.nodeIds) {
+    const rec = map.get("node:" + id);
+    if (!rec) continue;
+    const node = JSON.parse(JSON.stringify(rec));
+    if (Array.isArray(node.images)) {
+      node.images = node.images.map(({ blobId, ...meta }) => {
+        const blob = blobId ? map.get("blob:" + blobId) : null;
+        return Object.assign({}, meta, blob ? { dataUrl: blob.data } : {});
+      });
+    }
+    if (Array.isArray(node.attachments)) {
+      node.attachments = node.attachments.map(({ blobId, ...meta }) => {
+        const blob = blobId ? map.get("blob:" + blobId) : null;
+        return Object.assign({}, meta, blob ? { text: blob.data } : {});
+      });
+    }
+    nodes[id] = node;
+  }
+  return { version: 2, nodes, rootIds: manifest.rootIds, activeLeafId: manifest.activeLeafId };
 }
 
 function createHarness(initialMsgs = [], opts = {}) {
@@ -431,7 +531,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     "budget-bar", "budget-text", "budget-rem", "budget-fill", "budget-track",
     "attach", "file-input", "send", "hint-left",
     "attach-err", "attach-err-msg", "attach-err-close", "attach-tray", "tray-budget", "tray-tiles",
-    "zoom-modal", "zoom-caption", "zoom-close", "zoom-img",
+    "zoom-modal", "zoom-caption", "zoom-close", "zoom-img", "zoom-fallback",
     "newchat", "dot", "phase", "model", "ctx", "ctxmax", "lastspeed",
     "sidebar-tabs", "tab-btn-settings", "tab-btn-engine", "tab-settings", "tab-engine",
     "e-phase", "e-prefill", "e-decode", "e-ctx", "e-kv", "e-req", "e-vision", "e-spec", "e-storage",
@@ -503,6 +603,10 @@ function createHarness(initialMsgs = [], opts = {}) {
   let intervalCalls = 0;
   const docListeners = new Map();
 
+  const skipLink = new MockElement("a");
+  skipLink.className = "skip-link";
+  skipLink.setAttribute("href", "#input");
+
   const document = {
     hidden: Boolean(opts.hidden),
     get visibilityState() { return this.hidden ? "hidden" : "visible"; },
@@ -519,6 +623,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     createTextNode: (data) => new MockText(data),
     createDocumentFragment: () => new MockFragment(),
     querySelector: (sel) => {
+      if (sel === ".skip-link") return skipLink;
       if (sel.startsWith("#")) {
         const parts = sel.trim().split(/\s+/);
         let cur = byId.get(parts[0].slice(1)) || null;
@@ -548,9 +653,12 @@ function createHarness(initialMsgs = [], opts = {}) {
     },
   };
 
+  document.body._ownerDocument = document;
+  skipLink._ownerDocument = document;
   document.activeElement = document.body;
   for (const el of byId.values()) el._ownerDocument = document;
-  byId.get("zoom-modal").append(byId.get("zoom-close"), byId.get("zoom-img"));
+  byId.get("zoom-modal").append(byId.get("zoom-close"), byId.get("zoom-img"), byId.get("zoom-fallback"));
+  byId.get("zoom-fallback").hidden = true;
 
   let fetchImpl = opts.fetch || (async () => ({
     ok: true,
@@ -625,6 +733,7 @@ function createHarness(initialMsgs = [], opts = {}) {
       timers.delete(id);
     },
     performance,
+    atob,
     AbortController,
     TextDecoder,
     TextEncoder: "TextEncoder" in opts ? opts.TextEncoder : TextEncoder,
@@ -657,7 +766,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;const __initPropsInFlight = propsInFlight; globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeMeta, sanitizeNodeData, buildCleanTreeData, serializeTree, invalidateNodeBytes, stripAttachmentTextFromTreeData, deleteSubtree, markPathToRoot, buildBody, updateCurl, scheduleCurlUpdate, isCurlVisible, getCurlDirty: () => curlDirty, getCurlTimer: () => curlTimer, setSettingsOpen, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getServerProps: () => serverProps, getServerReachability: () => serverReachability, currentModel, isVisionLoaded, clearInitProps: () => { if (propsInFlight === __initPropsInFlight) { propsInFlight = null; propsSeq++; } }, applyVisionProps, getBudgetState: () => budgetState, computeDraftKey, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, renderFields, getBusy: () => busy, setBusy, findNextUserTurnIndex, trimOldestTurn, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, safeImageFor, SAFE_IMAGE_DATA_URL_RE, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback, exportTranscript, exportMarkdown, formatTranscriptMarkdown, parseAndValidateImportedTree, importTranscriptFile };`;
+  const instrumented = `${script}\n;const __initPropsInFlight = propsInFlight; globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeMeta, sanitizeNodeData, buildCleanTreeData, serializeTree, invalidateNodeBytes, stripAttachmentTextFromTreeData, deleteSubtree, markPathToRoot, buildBody, updateCurl, scheduleCurlUpdate, isCurlVisible, getCurlDirty: () => curlDirty, getCurlTimer: () => curlTimer, setSettingsOpen, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getServerProps: () => serverProps, getLastStatsModel: () => lastStatsModel, getContextMax: () => contextMax, getServerReachability: () => serverReachability, currentModel, isVisionLoaded, clearInitProps: () => { if (propsInFlight === __initPropsInFlight) { propsInFlight = null; propsSeq++; } }, applyVisionProps, getBudgetState: () => budgetState, computeDraftKey, addTextFiles, addImageFiles, parseHeicDims, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, renderFields, getBusy: () => busy, setBusy, findNextUserTurnIndex, trimOldestTurn, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, renderTelemetryStats, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, safeImageFor, SAFE_IMAGE_DATA_URL_RE, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback, exportTranscript, exportMarkdown, formatTranscriptMarkdown, parseAndValidateImportedTree, importTranscriptFile };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -928,6 +1037,8 @@ test("transcript actions (copy, inline edit, subtree del, #newchat, Alt+Shift+N)
   ]);
 
   // Alt+Shift+N -> first press arms #newchat two-step confirmation, second press clears and renders .empty
+  // #input is focused by default and throughout chatting, so the shortcut must still work from #input.
+  h.byId.get("input").focus();
   h.document.dispatchEvent({ type: "keydown", altKey: true, shiftKey: true, key: "N", code: "KeyN", preventDefault() {} });
   assert.equal(h.byId.get("newchat").dataset.confirm, "true");
   assert.equal(h.api.getMsgs().length, 1);
@@ -1042,7 +1153,7 @@ test("completed message HTML matches baseline msgHtml across all Markdown and me
   assert.equal(aNode.querySelector(".slot-content").innerHTML, h.api.md(richContent));
   assert.equal(
     aNode.querySelector(".slot-err").innerHTML,
-    '<div class="err" role="alert"><div class="err-msg">ERROR · timeout &lt;500&gt;</div><div class="err-acts"><button type="button" class="primary" data-act="retry" data-i="1">RETRY</button><button type="button" data-act="dismiss" data-i="1">DISMISS</button></div></div>'
+    '<div class="err" role="alert"><div class="err-msg">ERROR · timeout &lt;500&gt;</div><div class="err-acts"><button type="button" class="primary" data-act="continue" data-i="1">CONTINUE</button><button type="button" data-act="retry" data-i="1">RETRY AS BRANCH</button><button type="button" data-act="dismiss" data-i="1">DISMISS</button></div></div>'
   );
   assert.equal(aNode.querySelector(".slot-cursor").innerHTML, "");
   assert.equal(aNode.querySelector(".slot-meta").innerHTML, h.api.metaHtml(msgs[1].meta));
@@ -1520,8 +1631,9 @@ test("legacy localStorage macseek.chat is removed once persisted to IndexedDB ev
   await h.api.getPersistQueue();
 
   assert.equal(h.storage.has("macseek.chat"), false, "Legacy macseek.chat must be removed after IndexedDB persistence");
-  const persisted = idb.stores.get("transcripts").get("active");
-  assert.equal(persisted.version, 2);
+  const manifest = idb.stores.get("transcripts").get("active");
+  assert.equal(manifest.version, 3);
+  const persisted = readMockV3Tree(idb);
   const persistedNodes = Object.values(persisted.nodes);
   assert.deepEqual(persistedNodes.map((n) => [n.role, n.content]), [
     ["user", "Legacy turn"],
@@ -2264,7 +2376,7 @@ test("save() handles IndexedDB QuotaExceededError by stripping raw attachment te
 
   await h.api.save();
   assert.equal(h.api.getStorageState().mode, "idb");
-  const storedTree = idb.stores.get("transcripts").get("active");
+  const storedTree = readMockV3Tree(idb);
   const storedNodes = Object.values(storedTree.nodes);
   assert.equal(storedNodes.length, 1);
   assert.equal(storedNodes[0].attachments[0].name, "big.txt");
@@ -2618,6 +2730,90 @@ test("503-to-200 startup recovery retries /props automatically and updates model
   assert.equal(propsCalls, 2);
 });
 
+function makeFullStatsPayload(overrides = {}) {
+  const GIB = 1073741824;
+  return Object.assign({
+    phase: "decode",
+    model: "model-alpha",
+    generated: 48,
+    decode_tok_s: 16.5,
+    context_used: 1200,
+    context_max: 8192,
+    requests: 7,
+    last: { prompt_n: 1000, cache_n: 800, prompt_ms: 400, predicted_n: 48, predicted_ms: 2400 },
+    cache: { hits: 180, misses: 20, hit_rate: 0.9, evictions: 5, prefetch_issued: 40, prefetch_used: 30 },
+    arena: { bytes: 16 * GIB, slots: 1024, pinned: 256, resident: true },
+    io: { bytes_read: 256 * 1048576, stream_bytes: 128 * 1048576, stall_ms: 14 },
+    spec: { enabled: false, active: false, k: 0, steps: 12, drafts_accepted: 18, drafts_proposed: 30 },
+    engram: { unique: 100, hit_rate: 0.85, bytes_read: 2400000, requests: 10, fetch_ms: 12.5, reads: 32 },
+    memory: {
+      total: 64 * GIB,
+      available: 12 * GIB,
+      wired: 38 * GIB,
+      compressed: 3 * GIB,
+      swap_used: 1 * GIB,
+      self_footprint: 42 * GIB,
+      pressure: true,
+      pressure_reasons: ["swap"],
+      swap_delta: 0.5 * GIB,
+      compressed_delta: 0,
+    },
+  }, overrides);
+}
+
+function assertLiveTelemetryReset(h, oldModel) {
+  // Header nodes
+  assert.equal(h.byId.get("model").textContent, "—");
+  assert.equal(h.byId.get("model").title, "");
+  assert.equal(h.byId.get("ctx").textContent, "—");
+  assert.equal(h.byId.get("ctxmax").textContent, "—");
+  assert.equal(h.byId.get("lastspeed").textContent, "—");
+  // Section 01: runtime
+  assert.equal(h.byId.get("e-phase").textContent, "—");
+  assert.equal(h.byId.get("e-prefill").textContent, "—");
+  assert.equal(h.byId.get("e-decode").textContent, "—");
+  assert.equal(h.byId.get("e-ctx").textContent, "—");
+  assert.equal(h.byId.get("e-kv").textContent, "—");
+  assert.equal(h.byId.get("e-req").textContent, "—");
+  assert.equal(h.byId.get("e-vision").textContent, "—");
+  assert.equal(h.byId.get("e-vision").title, "");
+  // Section 02: expert cache
+  assert.equal(h.byId.get("e-hit-rate").textContent, "—");
+  assert.equal(h.byId.get("e-hit-bar").style.width, "0%");
+  assert.equal(h.byId.get("e-hit-prog").getAttribute("aria-valuenow"), "0");
+  assert.equal(h.byId.get("e-hits-misses").textContent, "—");
+  assert.equal(h.byId.get("e-evictions").textContent, "—");
+  assert.equal(h.byId.get("e-prefetch").textContent, "—");
+  // Section 03: arena & SSD I/O
+  assert.equal(h.byId.get("e-residency").textContent, "—");
+  assert.equal(h.byId.get("e-arena").textContent, "—");
+  assert.equal(h.byId.get("e-slots").textContent, "—");
+  assert.equal(h.byId.get("e-ssd-read").textContent, "—");
+  assert.equal(h.byId.get("e-io-stall").textContent, "—");
+  // Section 04: speculation
+  assert.equal(h.byId.get("e-spec-status").textContent, "—");
+  assert.equal(h.byId.get("e-spec-steps").textContent, "—");
+  assert.equal(h.byId.get("e-spec-drafts").textContent, "—");
+  assert.equal(h.byId.get("e-spec-acc").textContent, "—");
+  // Section 05: engram & memory + pressure alert
+  assert.equal(h.byId.get("e-engram").textContent, "—");
+  assert.equal(h.byId.get("d-engram-fetch").textContent, "—");
+  assert.equal(h.byId.get("e-memory").textContent, "—");
+  assert.equal(h.byId.get("d-ram").textContent, "—");
+  assert.equal(h.byId.get("d-comp").textContent, "—");
+  assert.equal(h.byId.get("e-pressure").hidden, true);
+  assert.equal(h.byId.get("e-pressure").textContent, "MEMORY PRESSURE");
+  // Module state & API box fallback
+  assert.equal(h.api.getLastStatsModel(), "");
+  assert.equal(h.api.getContextMax(), 0);
+  assert.equal(h.api.currentModel(), "macseek");
+  const curl = h.byId.get("api-curl").querySelector("code").textContent;
+  assert.ok(curl.includes('"model":"macseek"'), `Expected fallback model in #api-curl, got: ${curl}`);
+  if (oldModel) {
+    assert.ok(!curl.includes(`"model":"${oldModel}"`), `Stale model ${oldModel} must not remain in #api-curl`);
+  }
+}
+
 test("Model-A -> OFFLINE -> Model-B restart clears stale telemetry while preserving draft/staged and refreshes on recovery", async () => {
   const h = createHarness();
   await new Promise((r) => setImmediate(r));
@@ -2667,7 +2863,11 @@ test("Model-A -> OFFLINE -> Model-B restart clears stale telemetry while preserv
       return {
         ok: true,
         status: 200,
-        json: async () => ({ phase: "idle", model: "model-alpha", context_used: 0, context_max: 8192, requests: 1, last: {}, spec: { enabled: false, k: 0 } }),
+        json: async () => makeFullStatsPayload({
+          model: "model-alpha",
+          context_max: 8192,
+          vision: { loaded: false },
+        }),
       };
     }
     return {
@@ -2683,19 +2883,35 @@ test("Model-A -> OFFLINE -> Model-B restart clears stale telemetry while preserv
   assert.equal(h.byId.get("e-vision").textContent, "OFF");
   assert.equal(h.byId.get("attach").disabled, true);
   assert.equal(h.api.isVisionLoaded(), false);
+  // Confirm live stats nodes and #e-pressure are populated before disconnect.
+  assert.equal(h.byId.get("model").textContent, "model-alpha");
+  assert.equal(h.byId.get("model").title, "model-alpha");
+  assert.equal(h.byId.get("ctx").textContent, "1,200");
+  assert.equal(h.byId.get("ctxmax").textContent, "8,192");
+  assert.equal(h.byId.get("lastspeed").textContent, "20.0 TOK/S");
+  assert.equal(h.byId.get("e-hit-rate").textContent, "90.0%");
+  assert.equal(h.byId.get("e-hit-bar").style.width, "90.0%");
+  assert.equal(h.byId.get("e-hit-prog").getAttribute("aria-valuenow"), "90.0");
+  assert.equal(h.byId.get("e-residency").textContent, "RESIDENT");
+  assert.equal(h.byId.get("e-spec-status").textContent, "DISABLED");
+  assert.equal(h.byId.get("e-engram").textContent, "85.0% HIT · 2.4 MB");
+  assert.equal(h.byId.get("e-pressure").hidden, false);
+  assert.ok(h.byId.get("e-pressure").textContent.includes("SWAP +512.0 MIB"));
+  assert.equal(h.api.getLastStatsModel(), "model-alpha");
+  assert.equal(h.api.getContextMax(), 8192);
 
-  // Preserve composer draft text and staged images across OFFLINE.
+  // Preserve composer draft text, staged images, and section 06 storage readout across OFFLINE.
+  h.byId.get("e-storage").textContent = "IDB · 12.4 KB";
   h.byId.get("input").value = "draft prompt to keep";
   const img = { id: 9, name: "keep.png", type: "image/png", bytes: 100, width: 100, height: 100, dataUrl: "data:image/png;base64,AAAA" };
   h.api.setStaged([img]);
 
-  // Go OFFLINE -> stale capability & diagnostics rows must clear.
+  // Go OFFLINE -> stale capability, diagnostics, and all 30 live stats nodes + #e-pressure must clear.
   state = "OFFLINE";
   await h.api.refreshStats();
   assert.equal(h.api.getServerReachability(), "offline");
   assert.equal(h.byId.get("phase").textContent, "OFFLINE");
-  assert.equal(h.byId.get("e-phase").textContent, "—");
-  assert.equal(h.byId.get("e-vision").textContent, "—");
+  assertLiveTelemetryReset(h, "model-alpha");
   assert.equal(h.byId.get("e-spec").textContent, "—");
   assert.equal(h.byId.get("e-quant").textContent, "—");
   assert.equal(h.byId.get("d-q-rgu").textContent, "—");
@@ -2706,12 +2922,22 @@ test("Model-A -> OFFLINE -> Model-B restart clears stale telemetry while preserv
   assert.equal(h.byId.get("d-dense").textContent, "—");
   assert.equal(h.byId.get("input").value, "draft prompt to keep");
   assert.equal(h.api.getStaged().length, 1);
+  assert.equal(h.byId.get("e-storage").textContent, "IDB · 12.4 KB");
 
-  // Recover with Model-B -> /props re-fetches and updates UI, #attach, cURL, and payload.
+  // Fast /props reconnect before /v1/stats completes must immediately populate #model (text + title), #ctxmax, and #api-curl.
   state = "B";
+  await h.api.loadProps();
+  assert.equal(propsCalls, 2);
+  assert.equal(h.byId.get("model").textContent, "model-beta-vision");
+  assert.equal(h.byId.get("model").title, "model-beta-vision");
+  assert.equal(h.byId.get("ctxmax").textContent, "32,768");
+  assert.equal(h.api.getContextMax(), 32768);
+  assert.equal(h.api.currentModel(), "model-beta-vision");
+  assert.ok(h.byId.get("api-curl").querySelector("code").textContent.includes('"model":"model-beta-vision"'));
+
+  // Subsequent /v1/stats poll completes recovery cleanly.
   await h.api.refreshStats();
   await new Promise((r) => setImmediate(r));
-  assert.equal(propsCalls, 2);
   assert.equal(h.api.currentModel(), "model-beta-vision");
   assert.equal(h.api.isVisionLoaded(), true);
   assert.equal(h.byId.get("attach").disabled, false);
@@ -2873,36 +3099,86 @@ test("offline and 401 transitions clear stale serverProps vision capabilities an
         }),
       };
     }
-    return { ok: true, status: 200, json: async () => ({ phase: "idle", model: "vision-model", context_used: 0, context_max: 16384, requests: 0, last: {} }) };
+    return {
+      ok: true,
+      status: 200,
+      json: async () => makeFullStatsPayload({
+        model: "vision-model",
+        context_max: 16384,
+        spec: { enabled: true, active: true, k: 4, steps: 20, drafts_accepted: 36, drafts_proposed: 50 },
+        vision: { loaded: true, last_images: 2, last_tokens: 512, last_encode_ms: 45, total_images: 5, total_encode_ms: 120 },
+      }),
+    };
   });
+
+  h.byId.get("e-storage").textContent = "IDB · 4.2 KB";
+  h.byId.get("input").value = "keep draft across 401";
+  h.api.setStaged([{ id: 1, name: "a.png", type: "image/png", bytes: 50, width: 32, height: 32, dataUrl: "data:image/png;base64,AAAA" }]);
 
   await h.api.loadProps();
   await h.api.refreshStats();
   assert.equal(h.api.isVisionLoaded(), true);
   assert.equal(h.byId.get("attach").disabled, false);
+  assert.equal(h.byId.get("e-vision").textContent, "2 IMG · 512 TOK · 45 MS");
+  assert.equal(h.byId.get("e-vision").title, "TOTAL 5 IMG · 120 MS");
+  assert.equal(h.byId.get("e-pressure").hidden, false);
 
-  // Transition to OFFLINE -> stale vision capabilities must be cleared and #attach disabled.
+  // Transition to OFFLINE -> stale vision capabilities and all live telemetry must be cleared and #attach disabled.
   mode = "offline";
   await h.api.refreshStats();
   assert.equal(h.api.getServerProps(), null);
   assert.equal(h.api.getVisionEnabled(), null);
   assert.equal(h.api.isVisionLoaded(), false, "isVisionLoaded() must not stay true after OFFLINE");
   assert.equal(h.byId.get("attach").disabled, true, "#attach must be disabled while OFFLINE");
+  assertLiveTelemetryReset(h, "vision-model");
+  assert.equal(h.byId.get("input").value, "keep draft across 401");
+  assert.equal(h.api.getStaged().length, 1);
+  assert.equal(h.byId.get("e-storage").textContent, "IDB · 4.2 KB");
 
-  // Recover online -> vision re-enables.
+  // Recover online -> vision and live telemetry re-enable.
   mode = "online";
   await h.api.refreshStats();
   await new Promise((r) => setImmediate(r));
   assert.equal(h.api.isVisionLoaded(), true);
   assert.equal(h.byId.get("attach").disabled, false);
+  assert.equal(h.byId.get("e-vision").title, "TOTAL 5 IMG · 120 MS");
+  assert.equal(h.byId.get("e-pressure").hidden, false);
 
-  // Transition to 401 -> stale vision capabilities must be cleared and #attach disabled.
+  // Transition to 401 via refreshStats -> stale vision capabilities and all live telemetry must be cleared.
   mode = "401";
   await h.api.refreshStats();
   assert.equal(h.api.getServerProps(), null);
   assert.equal(h.api.getVisionEnabled(), null);
   assert.equal(h.api.isVisionLoaded(), false, "isVisionLoaded() must not stay true after 401");
   assert.equal(h.byId.get("attach").disabled, true, "#attach must be disabled while AUTH REQUIRED");
+  assert.equal(h.byId.get("phase").textContent, "AUTH REQUIRED");
+  assertLiveTelemetryReset(h, "vision-model");
+  assert.equal(h.byId.get("input").value, "keep draft across 401");
+  assert.equal(h.api.getStaged().length, 1);
+  assert.equal(h.byId.get("e-storage").textContent, "IDB · 4.2 KB");
+
+  // Recover online via fast loadProps() before /v1/stats, then populate live stats again.
+  mode = "online";
+  await h.api.loadProps();
+  assert.equal(h.byId.get("model").textContent, "vision-model");
+  assert.equal(h.byId.get("model").title, "vision-model");
+  assert.equal(h.byId.get("ctxmax").textContent, "16,384");
+  await h.api.refreshStats();
+  assert.equal(h.byId.get("e-vision").title, "TOTAL 5 IMG · 120 MS");
+  assert.equal(h.byId.get("e-pressure").hidden, false);
+
+  // Transition to 401 via loadProps() -> must perform the exact same full telemetry reset.
+  mode = "401";
+  await h.api.loadProps();
+  assert.equal(h.api.getServerProps(), null);
+  assert.equal(h.api.getVisionEnabled(), null);
+  assert.equal(h.api.isVisionLoaded(), false, "isVisionLoaded() must not stay true after loadProps 401");
+  assert.equal(h.byId.get("attach").disabled, true, "#attach must be disabled after loadProps 401");
+  assert.equal(h.byId.get("phase").textContent, "AUTH REQUIRED");
+  assertLiveTelemetryReset(h, "vision-model");
+  assert.equal(h.byId.get("input").value, "keep draft across 401");
+  assert.equal(h.api.getStaged().length, 1);
+  assert.equal(h.byId.get("e-storage").textContent, "IDB · 4.2 KB");
 });
 
 test("stats scheduler enforces single-flight deduplication and coalesces pending refreshes on slow responses", async () => {
@@ -3370,7 +3646,7 @@ test("stripAttachmentTextFromTreeData() on quota fallback updates storageState.b
   }
 
   assert.equal(h.api.getStorageState().mode, "idb");
-  const storedTree = idb.stores.get("transcripts").get("active");
+  const storedTree = readMockV3Tree(idb);
   const expectedCompactBytes = new TextEncoder().encode(JSON.stringify(storedTree)).length;
   assert.equal(h.api.getStorageState().bytes, expectedCompactBytes, "storageState.bytes must match compacted payload");
   for (const raw of serializedPayloads) {
@@ -3921,8 +4197,11 @@ test("JSON export and import round-trip restores branching tree, sibling branche
   assert.equal(activePath[0].content, "First question");
   assert.equal(activePath[1].content, "Answer branch 2");
   // Persisted to IndexedDB
-  const stored = idb.stores.get("transcripts").get("active");
-  assert.equal(stored.activeLeafId, a2.id);
+  const manifest = idb.stores.get("transcripts").get("active");
+  assert.equal(manifest.version, 3);
+  assert.equal(manifest.activeLeafId, a2.id);
+  assert.equal(manifest.nodeIds.length, 4);
+  const stored = readMockV3Tree(idb);
   assert.equal(Object.keys(stored.nodes).length, 4);
 });
 
@@ -4063,7 +4342,7 @@ test("reloaded attachment chips with textOmitted render OMITTED badge and access
   await h1.api.save();
 
   // Simulate reload from IndexedDB where textOmitted: true was stored.
-  const storedTree = idb.stores.get("transcripts").get("active");
+  const storedTree = readMockV3Tree(idb);
   const h2 = createHarness(storedTree);
   const firstMsgHtml = h2.log.children[0].innerHTML;
   assert.ok(firstMsgHtml.includes('class="msg-text-att-chip omitted"'), "Omitted attachment chip should have omitted class");
@@ -4361,6 +4640,242 @@ test("raster image allowlist rejects SVG/AVIF and accepts HEIC across safeImageU
   ]);
   assert.equal(h.api.getStaged().length, 2);
   assert.ok(h.byId.get("attach-err-msg").textContent.includes("UNSUPPORTED IMAGE FORMAT: unsupported.avif"));
+});
+
+function buildIsoBox(type, payload) {
+  const body = Buffer.isBuffer(payload) ? payload : Buffer.concat(payload);
+  const hdr = Buffer.alloc(8);
+  hdr.writeUInt32BE(8 + body.length, 0);
+  hdr.write(type, 4, 4, "ascii");
+  return Buffer.concat([hdr, body]);
+}
+
+function buildSyntheticHeicBytes({
+  majorBrand = "heic",
+  compatBrands = ["mif1", "heic"],
+  width = 4032,
+  height = 3024,
+  irotAngle = null,
+  extraIspeBefore = null,
+  includePitmIpma = false,
+} = {}) {
+  const ftypParts = [Buffer.from(majorBrand, "ascii"), Buffer.alloc(4)];
+  for (const b of compatBrands) ftypParts.push(Buffer.from(b, "ascii"));
+  const ftyp = buildIsoBox("ftyp", ftypParts);
+
+  const ipcoChildren = [];
+  let primaryIspeIdx = 1;
+  let primaryIrotIdx = null;
+  if (extraIspeBefore) {
+    const pre = Buffer.alloc(12);
+    pre.writeUInt32BE(extraIspeBefore.width, 4);
+    pre.writeUInt32BE(extraIspeBefore.height, 8);
+    ipcoChildren.push(buildIsoBox("ispe", pre));
+    primaryIspeIdx = 2;
+  }
+  const ispePayload = Buffer.alloc(12);
+  ispePayload.writeUInt32BE(width, 4);
+  ispePayload.writeUInt32BE(height, 8);
+  ipcoChildren.push(buildIsoBox("ispe", ispePayload));
+  if (irotAngle !== null) {
+    ipcoChildren.push(buildIsoBox("irot", Buffer.from([irotAngle & 0x03])));
+    primaryIrotIdx = ipcoChildren.length;
+  }
+  const ipco = buildIsoBox("ipco", ipcoChildren);
+  const iprpChildren = [ipco];
+
+  const metaChildren = [Buffer.alloc(4)]; // FullBox version + flags
+  if (includePitmIpma) {
+    const pitmPayload = Buffer.alloc(6);
+    pitmPayload.writeUInt16BE(2, 4); // primary item_ID = 2
+    metaChildren.push(buildIsoBox("pitm", pitmPayload));
+
+    const assocBytes = [primaryIspeIdx & 0x7f];
+    if (primaryIrotIdx !== null) assocBytes.push(primaryIrotIdx & 0x7f);
+    const ipmaPayload = Buffer.concat([
+      Buffer.alloc(4), // version=0, flags=0
+      Buffer.from([0, 0, 0, 2]), // entry_count = 2
+      Buffer.from([0, 1, 1, 1]), // item 1 -> prop 1 (tile/thumb)
+      Buffer.from([0, 2, assocBytes.length, ...assocBytes]), // item 2 (primary)
+    ]);
+    iprpChildren.push(buildIsoBox("ipma", ipmaPayload));
+  }
+  metaChildren.push(buildIsoBox("iprp", iprpChildren));
+  const meta = buildIsoBox("meta", metaChildren);
+  return Buffer.concat([ftyp, meta]);
+}
+
+function buildSyntheticHeicDataUrl(opts) {
+  return `data:image/heic;base64,${buildSyntheticHeicBytes(opts).toString("base64")}`;
+}
+
+test("non-Safari HEIC fallback parses ISOBMFF dimensions, enforces limits, rejects corrupt files, and renders monochrome badges", async () => {
+  class MockFileReader {
+    readAsDataURL(file) {
+      queueMicrotask(() => {
+        this.result = file._dataUrl;
+        if (this.onload) this.onload();
+      });
+    }
+  }
+  // Simulate Chrome/Edge/Firefox: reject HEIC in new Image(), decode PNG/JPEG natively.
+  class NonSafariImage {
+    set src(url) {
+      this._src = url;
+      queueMicrotask(() => {
+        if (/^data:image\/heic;/i.test(String(url))) {
+          if (this.onerror) this.onerror(new Error("HEIC unsupported"));
+        } else {
+          this.naturalWidth = 320;
+          this.naturalHeight = 200;
+          if (this.onload) this.onload();
+        }
+      });
+    }
+  }
+
+  const h = createHarness([], { FileReader: MockFileReader, Image: NonSafariImage });
+
+  // 1. parseHeicDims handles standard brands, compatible brands, irot 90/270 swaps, and pitm+ipma primary selection.
+  const landscapeHeic = buildSyntheticHeicDataUrl({ majorBrand: "heic", width: 4032, height: 3024 });
+  assert.deepEqual({ ...h.api.parseHeicDims(landscapeHeic) }, { width: 4032, height: 3024 });
+
+  const rotated90Heic = buildSyntheticHeicDataUrl({ majorBrand: "mif1", compatBrands: ["heix"], width: 4032, height: 3024, irotAngle: 1 });
+  assert.deepEqual({ ...h.api.parseHeicDims(rotated90Heic) }, { width: 3024, height: 4032 });
+
+  const rotated270Heic = buildSyntheticHeicDataUrl({ majorBrand: "msf1", compatBrands: ["hevc"], width: 1200, height: 800, irotAngle: 3 });
+  assert.deepEqual({ ...h.api.parseHeicDims(rotated270Heic) }, { width: 800, height: 1200 });
+
+  const rotated180Heic = buildSyntheticHeicDataUrl({ majorBrand: "hevx", width: 1200, height: 800, irotAngle: 2 });
+  assert.deepEqual({ ...h.api.parseHeicDims(rotated180Heic) }, { width: 1200, height: 800 });
+
+  const multiIspeHeic = buildSyntheticHeicDataUrl({
+    majorBrand: "heic",
+    width: 4032,
+    height: 3024,
+    extraIspeBefore: { width: 512, height: 512 },
+    irotAngle: 1,
+    includePitmIpma: true,
+  });
+  assert.deepEqual({ ...h.api.parseHeicDims(multiIspeHeic) }, { width: 3024, height: 4032 });
+
+  // 2. Corrupt / wrong-brand / missing-ispe files return null and are rejected by addImageFiles with FAILED TO DECODE IMAGE.
+  const wrongBrandHeic = buildSyntheticHeicDataUrl({ majorBrand: "mp42", compatBrands: ["isom"], width: 800, height: 600 });
+  const missingIspeHeic = `data:image/heic;base64,${buildIsoBox("ftyp", [Buffer.from("heic"), Buffer.alloc(4)]).toString("base64")}`;
+  const renamedPngAsHeic = "data:image/heic;base64,iVBORw0KGgo=";
+  assert.equal(h.api.parseHeicDims(wrongBrandHeic), null);
+  assert.equal(h.api.parseHeicDims(missingIspeHeic), null);
+  assert.equal(h.api.parseHeicDims(renamedPngAsHeic), null);
+
+  for (const [name, badUrl] of [
+    ["wrong-brand.heic", wrongBrandHeic],
+    ["no-ispe.heic", missingIspeHeic],
+    ["renamed-png.heic", renamedPngAsHeic],
+  ]) {
+    await h.api.addImageFiles([{ name, type: "image/heic", size: 256, _dataUrl: badUrl }]);
+    assert.equal(h.api.getStaged().length, 0, `${name} must not be staged`);
+    assert.ok(
+      h.byId.get("attach-err-msg").textContent.includes(`${name}: FAILED TO DECODE IMAGE`),
+      `Expected FAILED TO DECODE IMAGE for ${name}, got: ${h.byId.get("attach-err-msg").textContent}`
+    );
+  }
+
+  // 3. Dimension/pixel limits are enforced using ISOBMFF-parsed dimensions.
+  const oversizeEdgeHeic = buildSyntheticHeicDataUrl({ width: 20000, height: 1000 });
+  await h.api.addImageFiles([{ name: "huge-edge.heic", type: "image/heic", size: 1024, _dataUrl: oversizeEdgeHeic }]);
+  assert.equal(h.api.getStaged().length, 0);
+  assert.ok(h.byId.get("attach-err-msg").textContent.includes("EXCEEDS MAX EDGE"));
+
+  const oversizeMpHeic = buildSyntheticHeicDataUrl({ width: 7000, height: 6000 }); // 42 MP > 36 MP default
+  await h.api.addImageFiles([{ name: "huge-mp.heic", type: "image/heic", size: 1024, _dataUrl: oversizeMpHeic }]);
+  assert.equal(h.api.getStaged().length, 0);
+  assert.ok(h.byId.get("attach-err-msg").textContent.includes("EXCEEDS MAX"));
+
+  // 4. Valid HEIC + PNG staging: HEIC gets previewUnsupported=true and monochrome tray badge; PNG keeps <img>.
+  const validPng = "data:image/png;base64,iVBORw0KGgo=";
+  await h.api.addImageFiles([
+    { name: "portrait.heic", type: "image/heic", size: 245760, _dataUrl: rotated90Heic },
+    { name: "native.png", type: "image/png", size: 2048, _dataUrl: validPng },
+  ]);
+  const staged = h.api.getStaged();
+  assert.equal(staged.length, 2);
+  assert.equal(staged[0].name, "portrait.heic");
+  assert.equal(staged[0].width, 3024);
+  assert.equal(staged[0].height, 4032);
+  assert.equal(staged[0].previewUnsupported, true);
+  assert.equal(staged[1].name, "native.png");
+  assert.equal(staged[1].width, 320);
+  assert.equal(staged[1].height, 200);
+  assert.equal(staged[1].previewUnsupported, undefined);
+
+  const trayHtml = h.byId.get("tray-tiles").innerHTML;
+  assert.ok(trayHtml.includes("heic-fallback-tile"), "Staged HEIC tile should render monochrome fallback");
+  assert.ok(trayHtml.includes("3024x4032"), "Staged HEIC tile should display parsed dimensions");
+  assert.ok(trayHtml.includes("240.0 KB"), "Staged HEIC tile should display formatted file size");
+  assert.ok(trayHtml.includes(`<img src="${validPng}"`), "Non-HEIC PNG tile should still render native <img>");
+
+  // 5. Zoom modal renders monochrome fallback for previewUnsupported HEIC and restores <img> for PNG.
+  const zImg = h.byId.get("zoom-img");
+  const zFallback = h.byId.get("zoom-fallback");
+  h.api.openZoom(staged[0]);
+  assert.equal(zImg.hidden, true);
+  assert.equal(zFallback.hidden, false);
+  assert.ok(zFallback.innerHTML.includes("HEIC"));
+  assert.ok(zFallback.innerHTML.includes("3024x4032"));
+  assert.ok(zFallback.innerHTML.includes("240.0 KB"));
+  h.api.closeZoom();
+  assert.equal(zImg.hidden, false);
+  assert.equal(zFallback.hidden, true);
+
+  h.api.openZoom(staged[1]);
+  assert.equal(zImg.hidden, false);
+  assert.equal(zFallback.hidden, true);
+  assert.equal(zImg.src, validPng);
+  h.api.closeZoom();
+
+  // 6. Message history renders fallback badge when previewUnsupported is true, and swaps Safari-saved HEIC <img> on error.
+  h.api.setMsgs([
+    {
+      role: "user",
+      content: "Mixed HEIC transcript",
+      images: [
+        { id: 10, name: "chrome-staged.heic", type: "image/heic", bytes: 153600, width: 1600, height: 1200, dataUrl: landscapeHeic, previewUnsupported: true },
+        { id: 11, name: "safari-saved.heic", type: "image/heic", bytes: 51200, width: 800, height: 600, dataUrl: landscapeHeic },
+      ],
+    },
+  ]);
+  h.api.render();
+  const logHtml = h.log.innerHTML;
+  assert.ok(logHtml.includes("heic-fallback-msg"), "History image with previewUnsupported should render fallback badge");
+  assert.ok(logHtml.includes("1600x1200"), "History fallback badge should show dimensions");
+  assert.ok(logHtml.includes("150.0 KB"), "History fallback badge should show size");
+  assert.ok(logHtml.includes(`<img src="${landscapeHeic}"`), "Safari-saved HEIC initially renders <img> before onerror");
+
+  // Simulate browser firing error on the Safari-saved HEIC <img> in history.
+  const fakeMsgBtn = h.document.createElement("button");
+  fakeMsgBtn.className = "msg-thumb";
+  fakeMsgBtn.dataset.zoomMsg = "0";
+  fakeMsgBtn.dataset.zoomImg = "1";
+  const fakeMsgImg = h.document.createElement("img");
+  fakeMsgImg.closest = () => fakeMsgBtn;
+  h.log.dispatchEvent({ type: "error", target: fakeMsgImg });
+  assert.equal(h.api.getMsgs()[0].images[1].previewUnsupported, true);
+  assert.ok(fakeMsgBtn.innerHTML.includes("heic-fallback-msg"));
+  assert.ok(fakeMsgBtn.innerHTML.includes("800x600"));
+  assert.ok(fakeMsgBtn.innerHTML.includes("50.0 KB"));
+
+  // Also verify zoom modal swaps Safari-saved HEIC <img> when zImg.onerror fires.
+  const safariImg = { id: 12, name: "safari-zoom.heic", type: "image/heic", bytes: 4096, width: 640, height: 480, dataUrl: landscapeHeic };
+  h.api.openZoom(safariImg);
+  assert.equal(zImg.hidden, false);
+  assert.equal(typeof zImg.onerror, "function");
+  zImg.onerror();
+  assert.equal(safariImg.previewUnsupported, true);
+  assert.equal(zImg.hidden, true);
+  assert.equal(zFallback.hidden, false);
+  assert.ok(zFallback.innerHTML.includes("640x480"));
+  assert.ok(zFallback.innerHTML.includes("4.0 KB"));
+  h.api.closeZoom();
 });
 
 test("image allowlist rejects SVG/AVIF/TIFF/HEIF and stages valid empty-MIME PNG with normalized data URL", async () => {
@@ -5106,8 +5621,10 @@ test("legacy migration compacts oversized attachment text on QuotaExceededError 
   assert.equal(h.byId.get("text-attach-notice").classList.contains("visible"), true);
   assert.ok(h.byId.get("text-attach-notice-text").textContent.includes("STORAGE QUOTA EXCEEDED"));
 
-  const stored = idb.stores.get("transcripts")?.get("active");
-  assert.ok(stored, "Compacted legacy transcript must be persisted in IndexedDB");
+  const manifest = idb.stores.get("transcripts")?.get("active");
+  assert.ok(manifest, "Compacted legacy transcript must be persisted in IndexedDB");
+  assert.equal(manifest.version, 3);
+  const stored = readMockV3Tree(idb);
   const storedNode = Object.values(stored.nodes)[0];
   assert.equal(storedNode.attachments[0].name, "huge.log");
   assert.equal(storedNode.attachments[0].text, undefined);
@@ -5280,15 +5797,306 @@ test("same-length edits to system prompt, tools JSON, schema, and input invalida
   assert.equal(tokenizeCalls, baseline + 8, "Same-length schema_body edit must trigger /v1/tokenize");
 });
 
+test("continue, regen, and retry stream mutations invalidate budget key and re-tokenize on completion", async () => {
+  let tokenizeCalls = 0;
+  let lastTokenizedMessages = null;
+  const h = createHarness([
+    { role: "user", content: "Tell me a story" },
+    { role: "assistant", content: "Once upon" },
+  ], {
+    fetch: async (url, opts) => {
+      if (String(url).endsWith("/props")) {
+        return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, tokenize: true }) };
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        tokenizeCalls++;
+        const parsed = JSON.parse(opts.body);
+        lastTokenizedMessages = parsed.messages;
+        const totalChars = (parsed.messages || []).reduce((acc, m) => acc + String(m.content || "").length, 0);
+        return { ok: true, json: async () => ({ count: totalChars, context_max: 8192 }) };
+      }
+      if (String(url).endsWith("/v1/chat/completions")) {
+        return makeSseResponse([
+          `data: ${JSON.stringify({ choices: [{ delta: { content: " a time in a faraway land." } }] })}\n\n`,
+          `data: [DONE]\n\n`,
+        ]);
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+    },
+  });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // 1. Continue mutates the existing assistant node in place.
+  const assistant1 = h.api.getMsgs()[1];
+  const beforeContinue = tokenizeCalls;
+  const contBtn = { dataset: { act: "continue", id: assistant1.id }, closest: () => contBtn };
+  h.log.dispatchEvent({ type: "click", target: contBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.ok(tokenizeCalls > beforeContinue, "continue completion must re-tokenize updated assistant node");
+  assert.equal(lastTokenizedMessages[1].content, "Once upon a time in a faraway land.");
+  assert.equal(h.api.getBudgetState().count, "Tell me a story".length + "Once upon a time in a faraway land.".length);
+
+  // 2. Regen adds an empty sibling assistant node, schedules budget, then streams into that same node ID.
+  const beforeRegen = tokenizeCalls;
+  const regenBtn = { dataset: { act: "regen", id: assistant1.id }, closest: () => regenBtn };
+  h.log.dispatchEvent({ type: "click", target: regenBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.ok(tokenizeCalls >= beforeRegen + 2, "regen must re-tokenize both empty sibling and completed streamed content");
+  assert.equal(lastTokenizedMessages[1].content, " a time in a faraway land.");
+  assert.equal(h.api.getBudgetState().count, "Tell me a story".length + " a time in a faraway land.".length);
+
+  // 3. Retry replaces the assistant node with an empty targetNode, schedules budget, then streams into it.
+  const currentLeaf = h.api.getMsgs()[1];
+  const beforeRetry = tokenizeCalls;
+  const retryBtn = { dataset: { act: "retry", id: currentLeaf.id }, closest: () => retryBtn };
+  h.log.dispatchEvent({ type: "click", target: retryBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.ok(tokenizeCalls >= beforeRetry + 2, "retry must re-tokenize both empty targetNode and completed streamed content");
+  assert.equal(lastTokenizedMessages[1].content, " a time in a faraway land.");
+});
+
+test("mid-stream typing and visibilitychange loadProps do not prevent post-stream re-tokenization", async () => {
+  let tokenizeCalls = 0;
+  let lastTokenizedAssistant = "";
+  let releaseSecondChunk;
+  const secondChunkGate = new Promise((resolve) => { releaseSecondChunk = resolve; });
+
+  const enc = new TextEncoder();
+  const h = createHarness([
+    { role: "user", content: "Hello" },
+  ], {
+    fetch: async (url, opts) => {
+      if (String(url).endsWith("/props")) {
+        return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, tokenize: true }) };
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        tokenizeCalls++;
+        const parsed = JSON.parse(opts.body);
+        const asst = (parsed.messages || []).find((m) => m.role === "assistant");
+        lastTokenizedAssistant = asst ? String(asst.content || "") : "";
+        return { ok: true, json: async () => ({ count: 20 + lastTokenizedAssistant.length, context_max: 8192 }) };
+      }
+      if (String(url).endsWith("/v1/chat/completions")) {
+        let step = 0;
+        return {
+          ok: true,
+          body: {
+            getReader() {
+              return {
+                async read() {
+                  if (step === 0) {
+                    step++;
+                    return { value: enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: "part1" } }] })}\n\n`), done: false };
+                  }
+                  if (step === 1) {
+                    step++;
+                    await secondChunkGate;
+                    return { value: enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: " part2 final" } }] })}\n\n`), done: false };
+                  }
+                  if (step === 2) {
+                    step++;
+                    return { value: enc.encode(`data: [DONE]\n\n`), done: false };
+                  }
+                  return { value: undefined, done: true };
+                },
+              };
+            },
+          },
+        };
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+    },
+  });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const targetNode = h.api.addNode(h.api.getMsgs()[0].id, { role: "assistant", content: "", reasoning: "" });
+  const genPromise = h.api.generate({ targetNode });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getBusy(), true, "Generation must be in progress after first chunk");
+  assert.equal(targetNode.content, "part1");
+
+  // Mid-stream #input typing caches the partial streaming node.
+  h.byId.get("input").value = "next draft";
+  h.byId.get("input").dispatchEvent({ type: "input" });
+  await h.advanceTimersBy(300);
+  assert.equal(lastTokenizedAssistant, "part1");
+
+  // Returning to the tab while busy calls loadProps() -> scheduleBudget(true) with partial content.
+  h.setHidden(false);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  const callsBeforeFinish = tokenizeCalls;
+
+  // Complete the stream; generate() finally calls scheduleBudget(true) and must re-tokenize the final content.
+  releaseSecondChunk();
+  await genPromise;
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.ok(tokenizeCalls > callsBeforeFinish, "Stream completion must re-tokenize after mid-stream caching");
+  assert.equal(lastTokenizedAssistant, "part1 part2 final");
+  assert.equal(h.api.getBudgetState().count, 20 + "part1 part2 final".length);
+});
+
+test("JSON transcript re-import with same path length and activeLeafId invalidates budget cache", async () => {
+  let tokenizeCalls = 0;
+  let lastTokenizedContent = "";
+  const h = createHarness([], {
+    fetch: async (url, opts) => {
+      if (String(url).endsWith("/props")) {
+        return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, tokenize: true }) };
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        tokenizeCalls++;
+        const parsed = JSON.parse(opts.body);
+        lastTokenizedContent = (parsed.messages || []).map((m) => String(m.content || "")).join("|");
+        return { ok: true, json: async () => ({ count: lastTokenizedContent.length, context_max: 8192 }) };
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+    },
+  });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const treeV1 = {
+    version: 2,
+    rootIds: ["n1"],
+    activeLeafId: "n2",
+    nodes: {
+      n1: { id: "n1", parentId: null, role: "user", content: "Alpha", children: ["n2"] },
+      n2: { id: "n2", parentId: "n1", role: "assistant", content: "Reply one", children: [] },
+    },
+  };
+  await h.api.importTranscriptFile({ name: "v1.json", size: 200, text: async () => JSON.stringify(treeV1) });
+  await new Promise((r) => setImmediate(r));
+  const afterFirstImport = tokenizeCalls;
+  assert.ok(afterFirstImport >= 1);
+  assert.equal(lastTokenizedContent, "Alpha|Reply one");
+
+  // Re-import edited transcript keeping identical path.length (2) and activeLeafId ("n2").
+  const treeV2 = {
+    version: 2,
+    rootIds: ["n1"],
+    activeLeafId: "n2",
+    nodes: {
+      n1: { id: "n1", parentId: null, role: "user", content: "Bravo", children: ["n2"] },
+      n2: { id: "n2", parentId: "n1", role: "assistant", content: "Reply two", children: [] },
+    },
+  };
+  await h.api.importTranscriptFile({ name: "v2.json", size: 200, text: async () => JSON.stringify(treeV2) });
+  // Confirm overwrite when import confirmation is armed.
+  const confirmBtn = h.byId.get("storage-import-confirm-ok");
+  assert.ok(confirmBtn, "Expected #storage-import-confirm-ok button");
+  confirmBtn.click();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.ok(tokenizeCalls > afterFirstImport, "Re-importing edited JSON transcript must re-tokenize");
+  assert.equal(lastTokenizedContent, "Bravo|Reply two");
+  assert.equal(h.api.getBudgetState().count, "Bravo|Reply two".length);
+});
+
+test("non-vision HTTP 400 fallback is settled for unchanged drafts while 5xx/network errors remain retryable", async () => {
+  let tokenizeCalls = 0;
+  let tokenizeMode = "400";
+  let propsVision = false;
+  let resolveInitialProps;
+  const initialPropsGate = new Promise((resolve) => { resolveInitialProps = resolve; });
+
+  const img = { id: 1, name: "pic.png", type: "image/png", bytes: 64, width: 128, height: 128, dataUrl: "data:image/png;base64,AAAA" };
+  const h = createHarness([
+    { role: "user", content: "Describe image", images: [img] },
+  ], {
+    fetch: async (url) => {
+      if (String(url).endsWith("/props")) {
+        await initialPropsGate;
+        return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, tokenize: true, vision_loaded: propsVision, modalities: { vision: propsVision } }) };
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        tokenizeCalls++;
+        if (tokenizeMode === "400") {
+          return { ok: false, status: 400, json: async () => ({ error: "vision projector not loaded" }) };
+        }
+        if (tokenizeMode === "500") {
+          return { ok: false, status: 500, json: async () => ({ error: "temporary server error" }) };
+        }
+        if (tokenizeMode === "network") {
+          throw new Error("connection reset");
+        }
+        return { ok: true, status: 200, json: async () => ({ count: 321, context_max: 8192 }) };
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+    },
+  });
+
+  // Before /props resolves (visionEnabled === null), the first HTTP 400 settles the fallback.
+  await h.api.runBudget();
+  assert.equal(h.api.getVisionEnabled(), null);
+  assert.equal(tokenizeCalls, 1);
+  assert.equal(h.api.getBudgetState().exact, false);
+  assert.ok(h.api.getBudgetState().count > 0);
+
+  // Repeated scheduleBudget(true) for the same unchanged draft must NOT spam /v1/tokenize.
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, 1, "Settled HTTP 400 fallback must be treated as fresh for unchanged draft");
+
+  // When /props resolves with vision_loaded: true, visionEnabled changes in computeDraftKey and re-tokenizes to exact.
+  propsVision = true;
+  tokenizeMode = "200";
+  resolveInitialProps();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getVisionEnabled(), true);
+  assert.equal(tokenizeCalls, 2, "Capability change to vision_loaded=true must invalidate settled fallback");
+  assert.equal(h.api.getBudgetState().exact, true);
+  assert.equal(h.api.getBudgetState().count, 321);
+
+  // Transient 500 error must NOT settle the fallback, so subsequent scheduleBudget(true) retries.
+  tokenizeMode = "500";
+  h.byId.get("input").value = "new draft for 500";
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, 3);
+  assert.equal(h.api.getBudgetState().exact, false);
+
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, 4, "Transient 500 error must remain retryable");
+
+  // Network error must also NOT settle the fallback, so subsequent scheduleBudget(true) retries.
+  tokenizeMode = "network";
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, 5);
+  assert.equal(h.api.getBudgetState().exact, false);
+
+  tokenizeMode = "200";
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, 6, "Network error must remain retryable and recover on 200");
+  assert.equal(h.api.getBudgetState().exact, true);
+  assert.equal(h.api.getBudgetState().count, 321);
+});
+
 test("monotonic persist sequence prevents an earlier save() completion from overwriting newer storageState.bytes", async () => {
-  const puts = [];
+  const writeTxs = [];
   const customIdb = {
     open() {
       const req = { result: null, onupgradeneeded: null, onsuccess: null, onerror: null };
       queueMicrotask(() => {
         req.result = {
           objectStoreNames: { contains: () => true },
-          transaction() {
+          transaction(_storeName, mode = "readonly") {
             const tx = {
               oncomplete: null,
               onerror: null,
@@ -5300,14 +6108,34 @@ test("monotonic persist sequence prevents an earlier save() completion from over
                     queueMicrotask(() => { if (gr.onsuccess) gr.onsuccess(); });
                     return gr;
                   },
-                  put(val) {
+                  getAllKeys() {
+                    const kr = { result: [], onsuccess: null, onerror: null };
+                    queueMicrotask(() => { if (kr.onsuccess) kr.onsuccess(); });
+                    return kr;
+                  },
+                  put(val, key) {
                     const pr = { onsuccess: null, onerror: null };
-                    puts.push({ val, finish: () => { if (pr.onsuccess) pr.onsuccess(); if (tx.oncomplete) tx.oncomplete(); } });
+                    txEntry.puts.push({ key, val, pr });
                     return pr;
+                  },
+                  delete(key) {
+                    const dr = { onsuccess: null, onerror: null };
+                    txEntry.deletes.push({ key, dr });
+                    return dr;
                   },
                 };
               },
             };
+            const txEntry = {
+              puts: [],
+              deletes: [],
+              finish: () => {
+                for (const d of txEntry.deletes) { if (d.dr.onsuccess) d.dr.onsuccess(); }
+                for (const p of txEntry.puts) { if (p.pr.onsuccess) p.pr.onsuccess(); }
+                if (tx.oncomplete) tx.oncomplete();
+              },
+            };
+            if (mode === "readwrite") writeTxs.push(txEntry);
             return tx;
           },
         };
@@ -5334,15 +6162,15 @@ test("monotonic persist sequence prevents an earlier save() completion from over
 
   // Let save #1 complete while save #2 is still pending.
   await new Promise((r) => setImmediate(r));
-  assert.equal(puts.length, 1);
-  puts[0].finish();
+  assert.equal(writeTxs.length, 1);
+  writeTxs[0].finish();
   await p1;
   assert.equal(h.api.getStorageState().bytes, smallBytes, "Stale save #1 must not overwrite newer storageState.bytes");
 
   // Now let save #2 complete.
   await new Promise((r) => setImmediate(r));
-  assert.equal(puts.length, 2);
-  puts[1].finish();
+  assert.equal(writeTxs.length, 2);
+  writeTxs[1].finish();
   await p2;
   assert.equal(h.api.getStorageState().bytes, smallBytes);
 });
@@ -5692,6 +6520,369 @@ test("mobile Escape closes the settings drawer and focuses #togglesettings while
   h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
   await genPromise;
   assert.equal(aborted, true, "Escape with no dialog/drawer open should abort generation");
+});
+
+test("v2-to-v3 IndexedDB hydration migrates on next save() and rehydrates cleanly without leaking blobId", async () => {
+  const imgUrl = "data:image/png;base64," + "A".repeat(4096);
+  const attText = "log line\n".repeat(512);
+  const legacyV2 = {
+    version: 2,
+    rootIds: ["u1"],
+    activeLeafId: "a1",
+    nodes: {
+      u1: {
+        id: "u1",
+        parentId: null,
+        children: ["a1"],
+        lastChildId: "a1",
+        role: "user",
+        content: "Inspect media",
+        images: [{ id: 1, name: "shot.png", type: "image/png", bytes: 3072, width: 100, height: 80, dataUrl: imgUrl }],
+        attachments: [{ name: "trace.log", size: attText.length, text: attText, tokens: 200, exact: true }],
+      },
+      a1: {
+        id: "a1",
+        parentId: "u1",
+        children: [],
+        lastChildId: null,
+        role: "assistant",
+        content: "Looks good",
+      },
+    },
+  };
+
+  const idb = makeMockIndexedDB({ initialData: legacyV2 });
+  const h1 = createHarness([], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // Legacy v2 hydrated cleanly into memory; storage stays v2 until next save().
+  assert.equal(h1.api.getMsgs().length, 2);
+  assert.equal(h1.api.getMsgs()[0].images[0].dataUrl, imgUrl);
+  assert.equal(h1.api.getMsgs()[0].attachments[0].text, attText);
+  assert.equal(idb.stores.get("transcripts").get("active").version, 2);
+
+  // Next save() migrates to v3 manifest + node:* + blob:* records.
+  h1.api.addNode("a1", { role: "user", content: "Follow-up" });
+  await h1.api.save();
+
+  const storeMap = idb.stores.get("transcripts");
+  const manifest = storeMap.get("active");
+  assert.equal(manifest.version, 3);
+  assert.equal(manifest.nodeIds.length, 3);
+  const u1Rec = storeMap.get("node:u1");
+  assert.equal(u1Rec.images[0].dataUrl, undefined, "v3 node record must store blobId, not inline dataUrl");
+  assert.ok(typeof u1Rec.images[0].blobId === "string" && u1Rec.images[0].blobId.length > 0);
+  assert.equal(u1Rec.attachments[0].text, undefined, "v3 node record must store blobId, not inline text");
+  assert.ok(typeof u1Rec.attachments[0].blobId === "string" && u1Rec.attachments[0].blobId.length > 0);
+  assert.equal(storeMap.get("blob:" + u1Rec.images[0].blobId).data, imgUrl);
+  assert.equal(storeMap.get("blob:" + u1Rec.attachments[0].blobId).data, attText);
+
+  // Reload a fresh harness from the v3 store and verify exact in-memory shape without leaked blobId.
+  const h2 = createHarness([], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const msgs = h2.api.getMsgs();
+  assert.equal(msgs.length, 3);
+  assert.equal(msgs[0].images[0].dataUrl, imgUrl);
+  assert.equal(msgs[0].images[0].blobId, undefined, "In-memory image object must not expose internal blobId");
+  assert.equal(msgs[0].attachments[0].text, attText);
+  assert.equal(msgs[0].attachments[0].blobId, undefined, "In-memory attachment object must not expose internal blobId");
+  assert.equal(msgs[2].content, "Follow-up");
+});
+
+test("branch-switch save() clones zero image or attachment bytes both in-session and after v3 reload", async () => {
+  const bigImg = "data:image/png;base64," + "B".repeat(65536);
+  const bigAtt = "C".repeat(65536);
+  const idb = makeMockIndexedDB();
+  const h1 = createHarness([], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+
+  const u1 = h1.api.addNode(null, {
+    role: "user",
+    content: "Compare branches",
+    images: [{ id: 1, name: "big.png", type: "image/png", bytes: 49152, width: 1024, height: 1024, dataUrl: bigImg }],
+    attachments: [{ name: "big.txt", size: bigAtt.length, text: bigAtt, tokens: 16000, exact: true }],
+  });
+  const a1 = h1.api.addNode(u1.id, { role: "assistant", content: "Branch 1" });
+  const a2 = h1.api.addNode(u1.id, { role: "assistant", content: "Branch 2" });
+  await h1.api.save();
+
+  // In-session branch switch from a2 -> a1: must write only manifest + u1 pointer update, zero blobs.
+  idb.resetPutStats();
+  h1.api.getTree().activeLeafId = a1.id;
+  h1.api.markPathToRoot(a1.id);
+  await h1.api.save();
+
+  const stats1 = idb.getPutStats();
+  assert.equal(stats1.txCount, 1);
+  assert.equal(stats1.puts.some((p) => p.key.startsWith("blob:")), false, "Branch switch must not put any blob records");
+  assert.ok(stats1.totalPutBytes < 1024, `Expected sub-1KB metadata write, got ${stats1.totalPutBytes} bytes`);
+
+  // Reload fresh harness from v3 IndexedDB, then switch branch back to a2: still zero blob puts!
+  const h2 = createHarness([], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h2.api.getTree().activeLeafId, a1.id);
+
+  idb.resetPutStats();
+  h2.api.getTree().activeLeafId = a2.id;
+  h2.api.markPathToRoot(a2.id);
+  await h2.api.save();
+
+  const stats2 = idb.getPutStats();
+  assert.equal(stats2.txCount, 1);
+  assert.equal(stats2.puts.some((p) => p.key.startsWith("blob:")), false, "Post-reload branch switch must not re-put blobs");
+  assert.ok(stats2.totalPutBytes < 1024, `Expected sub-1KB metadata write after reload, got ${stats2.totalPutBytes} bytes`);
+});
+
+test("inline-edit commitInlineEdit() deduplicates shared image and attachment blobs without re-putting payloads", async () => {
+  const bigImg = "data:image/png;base64," + "D".repeat(32768);
+  const bigAtt = "E".repeat(32768);
+  const idb = makeMockIndexedDB();
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+
+  const u1 = h.api.addNode(null, {
+    role: "user",
+    content: "Original prompt",
+    images: [{ id: 1, name: "pic.png", type: "image/png", bytes: 24576, width: 512, height: 512, dataUrl: bigImg }],
+    attachments: [{ name: "notes.txt", size: bigAtt.length, text: bigAtt, tokens: 8000, exact: true }],
+  });
+  await h.api.save();
+  h.api.render();
+
+  const storeMap = idb.stores.get("transcripts");
+  const origImgBlobId = storeMap.get("node:" + u1.id).images[0].blobId;
+  const origAttBlobId = storeMap.get("node:" + u1.id).attachments[0].blobId;
+
+  // Trigger inline edit on u1 and save sibling branch.
+  idb.resetPutStats();
+  h.log.dispatchEvent({
+    type: "click",
+    target: { closest: (sel) => (sel === "button[data-act]" ? { dataset: { act: "edit", id: u1.id } } : null) },
+  });
+  // Attach mock inline-edit textarea so findInlineEditor(u1.id) finds it.
+  const ta = h.document.createElement("textarea");
+  ta.className = "inline-edit";
+  ta.dataset.editId = u1.id;
+  ta.value = "Edited prompt";
+  h.log.appendChild(ta);
+
+  h.log.dispatchEvent({
+    type: "click",
+    target: { closest: (sel) => (sel === "button[data-act]" ? { dataset: { act: "save-edit", id: u1.id } } : null) },
+  });
+  await h.api.getPersistQueue();
+
+  const stats = idb.getPutStats();
+  assert.equal(stats.puts.some((p) => p.key.startsWith("blob:")), false, "Inline edit must reuse existing image and attachment blobs");
+  assert.ok(stats.totalPutBytes < 1024, `Expected sub-1KB metadata write on inline edit, got ${stats.totalPutBytes} bytes`);
+
+  const siblingId = h.api.getTree().activeLeafId;
+  assert.notEqual(siblingId, u1.id);
+  const siblingRec = storeMap.get("node:" + siblingId);
+  assert.equal(siblingRec.images[0].blobId, origImgBlobId, "Sibling node must reference the exact same image blobId");
+  assert.equal(siblingRec.attachments[0].blobId, origAttBlobId, "Sibling node must reference the exact same attachment blobId");
+  const blobKeys = Array.from(storeMap.keys()).filter((k) => k.startsWith("blob:"));
+  assert.equal(blobKeys.length, 2, "Must not duplicate blobs in IndexedDB");
+});
+
+test("subtree delete, trimOldestTurn, applyImportedTree, and newchat sweep orphaned node and blob records", async () => {
+  const imgShared = { id: 1, name: "shared.png", type: "image/png", bytes: 128, width: 10, height: 10, dataUrl: "data:image/png;base64,AAAA" };
+  const imgUnique = { id: 2, name: "unique.png", type: "image/png", bytes: 128, width: 10, height: 10, dataUrl: "data:image/png;base64,BBBB" };
+  const attTurn2 = { name: "turn2.txt", size: 20, text: "turn 2 payload", tokens: 5, exact: true };
+
+  const idb = makeMockIndexedDB();
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+
+  const u1 = h.api.addNode(null, { role: "user", content: "Root 1", images: [imgShared] });
+  const a1 = h.api.addNode(u1.id, { role: "assistant", content: "Reply 1" });
+  const u2 = h.api.addNode(a1.id, { role: "user", content: "Turn 2", attachments: [attTurn2] });
+  const a2 = h.api.addNode(u2.id, { role: "assistant", content: "Reply 2" });
+  // Sibling root sharing imgShared plus a unique image.
+  const u1b = h.api.addNode(null, { role: "user", content: "Root 1b", images: [imgShared, imgUnique] });
+  await h.api.save();
+
+  const storeMap = idb.stores.get("transcripts");
+  const sharedBlobId = storeMap.get("node:" + u1.id).images[0].blobId;
+  const uniqueBlobId = storeMap.get("node:" + u1b.id).images[1].blobId;
+  const turn2BlobId = storeMap.get("node:" + u2.id).attachments[0].blobId;
+  assert.ok(storeMap.has("blob:" + sharedBlobId));
+  assert.ok(storeMap.has("blob:" + uniqueBlobId));
+  assert.ok(storeMap.has("blob:" + turn2BlobId));
+
+  // 1. Delete u1b: uniqueBlobId must be deleted, sharedBlobId must remain (still referenced by u1).
+  h.api.deleteSubtree(u1b.id);
+  await h.api.save();
+  assert.equal(storeMap.has("node:" + u1b.id), false);
+  assert.equal(storeMap.has("blob:" + uniqueBlobId), false, "Unreferenced unique blob must be garbage-collected");
+  assert.equal(storeMap.has("blob:" + sharedBlobId), true, "Shared blob still referenced by u1 must be preserved");
+
+  // 2. trimOldestTurn() removes u1 + a1 (and sharedBlobId), keeping u2 + a2 (and turn2BlobId).
+  h.api.getTree().activeLeafId = a2.id;
+  h.api.markPathToRoot(a2.id);
+  h.api.trimOldestTurn();
+  await h.api.save();
+  assert.equal(storeMap.has("node:" + u1.id), false);
+  assert.equal(storeMap.has("node:" + a1.id), false);
+  assert.equal(storeMap.has("blob:" + sharedBlobId), false, "Trimmed root blob must be garbage-collected");
+  assert.equal(storeMap.has("node:" + u2.id), true);
+  assert.equal(storeMap.has("blob:" + turn2BlobId), true);
+
+  // 3. applyImportedTree (via importTranscriptFile) sweeps old u2/a2 and turn2BlobId.
+  const importedPayload = JSON.stringify([{ role: "user", content: "Imported fresh" }]);
+  await h.api.importTranscriptFile({ size: importedPayload.length, text: async () => importedPayload });
+  h.byId.get("storage-import-confirm-ok").click();
+  await h.api.getPersistQueue();
+  assert.equal(storeMap.has("node:" + u2.id), false);
+  assert.equal(storeMap.has("node:" + a2.id), false);
+  assert.equal(storeMap.has("blob:" + turn2BlobId), false, "Replaced tree blobs must be swept on import");
+  assert.equal(storeMap.get("active").nodeIds.length, 1);
+
+  // 4. Two-step newchat clear sweeps every remaining node:* and blob:* record.
+  h.byId.get("newchat").click();
+  h.byId.get("newchat").click();
+  await h.api.getPersistQueue();
+  assert.deepEqual(Array.from(storeMap.keys()), ["active"], "newchat clear must delete all node:* and blob:* records");
+  assert.deepEqual(storeMap.get("active"), { version: 3, rootIds: [], activeLeafId: null, nodeIds: [] });
+});
+
+test("v3 hydration handles missing or corrupt blob records gracefully without crashing initStorage()", async () => {
+  const validPng = "data:image/png;base64,iVBORw0KGgo=";
+  const idb = makeMockIndexedDB({
+    initialEntries: {
+      active: { version: 3, rootIds: ["u1"], activeLeafId: "u1", nodeIds: ["u1", "missing_node"] },
+      "node:u1": {
+        id: "u1",
+        parentId: null,
+        children: [],
+        lastChildId: null,
+        role: "user",
+        content: "Partial blobs",
+        images: [
+          { id: 1, name: "good.png", type: "image/png", bytes: 10, width: 1, height: 1, blobId: "b_good_img" },
+          { id: 2, name: "missing.png", type: "image/png", bytes: 10, width: 1, height: 1, blobId: "b_missing_img" },
+          { id: 3, name: "evil.svg", type: "image/svg+xml", bytes: 10, width: 1, height: 1, blobId: "b_svg_img" },
+        ],
+        attachments: [
+          { name: "present.txt", size: 5, blobId: "b_good_att", tokens: 2, exact: true },
+          { name: "lost.txt", size: 500, blobId: "b_missing_att", tokens: 100, exact: false },
+        ],
+      },
+      "blob:b_good_img": { kind: "image", data: validPng },
+      "blob:b_svg_img": { kind: "image", data: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=" },
+      "blob:b_good_att": { kind: "attachment", data: "hello" },
+      "blob:stale_orphan": { kind: "attachment", data: "should be swept" },
+    },
+  });
+
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(h.api.getStorageState().mode, "idb");
+  const msgs = h.api.getMsgs();
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0].images.length, 1, "Broken and unsafe images must be skipped gracefully");
+  assert.equal(msgs[0].images[0].name, "good.png");
+  assert.equal(msgs[0].images[0].dataUrl, validPng);
+  assert.equal(msgs[0].attachments.length, 2);
+  assert.equal(msgs[0].attachments[0].text, "hello");
+  assert.equal(msgs[0].attachments[1].name, "lost.txt");
+  assert.equal(msgs[0].attachments[1].text, undefined);
+  assert.equal(msgs[0].attachments[1].textOmitted, true, "Missing attachment blob must be marked textOmitted: true");
+
+  // Next save() repairs the manifest and sweeps stale orphan/corrupt blobs.
+  await h.api.save();
+  const storeMap = idb.stores.get("transcripts");
+  assert.equal(storeMap.has("blob:stale_orphan"), false);
+  assert.equal(storeMap.has("blob:b_svg_img"), false);
+  assert.deepEqual(storeMap.get("active").nodeIds, ["u1"]);
+});
+
+test("JSON and Markdown exports are byte-for-byte identical before and after v3 IndexedDB reload", async () => {
+  const validPng = "data:image/png;base64,iVBORw0KGgo=";
+  const idb = makeMockIndexedDB();
+  const h1 = createHarness([], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+
+  const u1 = h1.api.addNode(null, {
+    role: "user",
+    content: "Analyze this",
+    images: [{ id: 7, name: "chart.png", type: "image/png", bytes: 12, width: 64, height: 64, dataUrl: validPng }],
+    attachments: [
+      { name: "code.js", size: 24, text: "console.log('hi');\n", tokens: 6, exact: true },
+      { name: "skipped.log", size: 9999, textOmitted: true, tokens: 2000, exact: false },
+    ],
+  });
+  h1.api.addNode(u1.id, { role: "assistant", content: "Inactive branch reply" });
+  const a2 = h1.api.addNode(u1.id, {
+    role: "assistant",
+    reasoning: "Step-by-step",
+    content: "Active reply",
+    tool_calls: [{ id: "call_1", type: "function", function: { name: "ping", arguments: '{"ok":true}' } }],
+  });
+  const t1 = h1.api.addNode(a2.id, { role: "tool", tool_call_id: "call_1", content: '{"pong":1}' });
+  h1.api.addNode(t1.id, { role: "assistant", content: "Done!" });
+  await h1.api.save();
+
+  h1.byId.get("sidebar-export-json").click();
+  h1.byId.get("sidebar-export-md").click();
+  const jsonBefore = await h1.downloads[0].blob.text();
+  const mdBefore = await h1.downloads[1].blob.text();
+
+  // Reload fresh harness from v3 IndexedDB and export again.
+  const h2 = createHarness([], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  h2.byId.get("sidebar-export-json").click();
+  h2.byId.get("sidebar-export-md").click();
+  const jsonAfter = await h2.downloads[0].blob.text();
+  const mdAfter = await h2.downloads[1].blob.text();
+
+  assert.deepEqual(JSON.parse(jsonAfter), JSON.parse(jsonBefore), "JSON export after v3 reload must be structurally identical to pre-reload export");
+  assert.equal(mdAfter, mdBefore, "Markdown export after v3 reload must match pre-reload export exactly");
+});
+
+test("quota fallback deletes previously persisted attachment blobs while preserving image blobs", async () => {
+  const imgUrl = "data:image/png;base64," + "F".repeat(512);
+  const idb = makeMockIndexedDB();
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+
+  const u1 = h.api.addNode(null, {
+    role: "user",
+    content: "Turn 1",
+    images: [{ id: 1, name: "keep.png", type: "image/png", bytes: 384, width: 10, height: 10, dataUrl: imgUrl }],
+    attachments: [{ name: "first.txt", size: 2000, text: "a".repeat(2000), tokens: 500, exact: true }],
+  });
+  await h.api.save();
+
+  const storeMap = idb.stores.get("transcripts");
+  const imgBlobId = storeMap.get("node:" + u1.id).images[0].blobId;
+  const att1BlobId = storeMap.get("node:" + u1.id).attachments[0].blobId;
+  assert.ok(storeMap.has("blob:" + imgBlobId));
+  assert.ok(storeMap.has("blob:" + att1BlobId));
+
+  // Tighten quota so adding another large attachment triggers QuotaExceededError.
+  idb.setMaxPutBytes(2200);
+  h.api.addNode(u1.id, {
+    role: "user",
+    content: "Turn 2",
+    attachments: [{ name: "second.txt", size: 4000, text: "b".repeat(4000), tokens: 1000, exact: true }],
+  });
+  await h.api.save();
+
+  assert.equal(h.api.getStorageState().mode, "idb");
+  assert.equal(storeMap.has("blob:" + imgBlobId), true, "Image blob must remain persisted after quota compaction");
+  assert.equal(storeMap.has("blob:" + att1BlobId), false, "Previously persisted attachment blob must be deleted on quota compaction");
+  const remainingBlobKeys = Array.from(storeMap.keys()).filter((k) => k.startsWith("blob:"));
+  assert.deepEqual(remainingBlobKeys, ["blob:" + imgBlobId]);
+  assert.equal(storeMap.get("node:" + u1.id).attachments[0].textOmitted, true);
 });
 
 function totalInnerHTMLWrites(node) {
@@ -7118,4 +8309,629 @@ test("blocked pre-send guards restore focus to #send or #input, and 401 or manua
   releaseManual();
   await flush(8);
   assert.equal(hManual.document.activeElement, toggleSettings, "Manual focus change during streaming must be preserved after settlement");
+});
+
+test("mid-stream SSE error and stream disconnect set finish=error, enable CONTINUE, and preserve CONTINUE after DISMISS", async () => {
+  const h = createHarness([{ role: "user", content: "Write a long answer" }]);
+  const sentBodies = [];
+  let callCount = 0;
+
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      callCount++;
+      sentBodies.push(JSON.parse(opts.body));
+      if (callCount === 1) {
+        return makeSseResponse([
+          `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "Step 1" } }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "Part A " } }] })}\n\n`,
+          `data: ${JSON.stringify({ error: { message: "transient backend reset", type: "server_error" } })}\n\n`,
+          `data: [DONE]\n\n`,
+        ]);
+      }
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Part B" }, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  await h.api.generate();
+  const msg = h.api.getMsgs()[1];
+  assert.equal(msg.reasoning, "Step 1");
+  assert.equal(msg.content, "Part A ");
+  assert.equal(msg.error, "transient backend reset");
+  assert.equal(msg.meta && msg.meta.finish, "error", "Mid-stream SSE error after partial output must record finish=error");
+
+  const errHtmlStr = h.log.children[1].querySelector(".slot-err").innerHTML;
+  assert.ok(errHtmlStr.includes('class="primary" data-act="continue"'), "Banner must promote CONTINUE as primary CTA");
+  assert.ok(errHtmlStr.includes('data-act="retry"'), "Banner must include retry action");
+  assert.ok(errHtmlStr.includes("RETRY AS BRANCH"), "Banner must label retry as RETRY AS BRANCH");
+  assert.ok(errHtmlStr.includes('data-act="dismiss"'), "Banner must include DISMISS");
+
+  const toolsHtmlStr = h.log.children[1].querySelector(".slot-tools").innerHTML;
+  assert.ok(toolsHtmlStr.includes('data-act="continue"'), "Toolbar must show CONTINUE on mid-stream error with partial output");
+
+  // Dismiss error banner: partial output stays, banner clears, toolbar CONTINUE stays visible.
+  const dismissBtn = { dataset: { act: "dismiss", i: "1", id: msg.id }, disabled: false, closest: () => dismissBtn };
+  h.log.dispatchEvent({ type: "click", target: dismissBtn });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(msg.error, undefined, "DISMISS must clear error");
+  assert.equal(msg.content, "Part A ", "DISMISS must preserve partial content");
+  assert.equal(msg.reasoning, "Step 1", "DISMISS must preserve partial reasoning");
+  assert.equal(msg.meta && msg.meta.finish, "error", "finish=error must remain so toolbar CONTINUE stays enabled");
+  assert.equal(h.log.children[1].querySelector(".slot-err").innerHTML, "", "Error banner must be removed after DISMISS");
+  assert.ok(h.log.children[1].querySelector(".slot-tools").innerHTML.includes('data-act="continue"'), "CONTINUE must remain in toolbar after DISMISS");
+
+  // Click CONTINUE from toolbar: resumes same node with wo_eos: true and add_generation_prompt: false.
+  const contBtn = { dataset: { act: "continue", i: "1", id: msg.id }, disabled: false, closest: () => contBtn };
+  h.log.dispatchEvent({ type: "click", target: contBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(sentBodies.length, 2);
+  assert.equal(sentBodies[1].chat_template_kwargs.add_generation_prompt, false);
+  assert.equal(sentBodies[1].messages[1].wo_eos, true);
+  assert.equal(sentBodies[1].messages[1].content, "Part A ");
+  assert.equal(sentBodies[1].messages[1].reasoning_content, "Step 1");
+  assert.equal(h.api.getMsgs().length, 2, "CONTINUE must resume in place without adding a sibling");
+  assert.equal(h.api.getMsgs()[1].id, msg.id);
+  assert.equal(h.api.getMsgs()[1].content, "Part A Part B");
+  assert.equal(h.api.getMsgs()[1].meta.finish, "stop");
+
+  // Stream read exception after reasoning-only partial output also records finish=error and enables CONTINUE.
+  const h2 = createHarness([{ role: "user", content: "Think deeply" }]);
+  h2.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      const enc = new TextEncoder();
+      let step = 0;
+      return {
+        ok: true,
+        status: 200,
+        body: {
+          getReader() {
+            return {
+              async read() {
+                step++;
+                if (step === 1) {
+                  return {
+                    done: false,
+                    value: enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "Initial thought" } }] })}\n\n`),
+                  };
+                }
+                throw new Error("socket closed mid-stream");
+              },
+            };
+          },
+        },
+      };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h2.api.generate();
+  const rMsg = h2.api.getMsgs()[1];
+  assert.equal(rMsg.reasoning, "Initial thought");
+  assert.equal(rMsg.error, "socket closed mid-stream");
+  assert.equal(rMsg.meta && rMsg.meta.finish, "error");
+  assert.ok(h2.log.children[1].querySelector(".slot-err").innerHTML.includes('data-act="continue"'));
+  assert.ok(h2.log.children[1].querySelector(".slot-tools").innerHTML.includes('data-act="continue"'));
+});
+
+test("failed continuation restores prevFinish and keeps non-destructive recovery actions", async () => {
+  const h = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Turn 2" },
+    { role: "assistant", content: "Truncated answer", meta: { finish: "length" } },
+  ]);
+
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return {
+        ok: false,
+        status: 400,
+        text: async () => JSON.stringify({ error: { message: "prompt exceeds context limit", code: "context_length_exceeded" } }),
+      };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  const node = h.api.getMsgs()[3];
+  await h.api.generate({ continueNode: node });
+
+  assert.equal(node.content, "Truncated answer", "Failed continuation must preserve prior content");
+  assert.equal(node.meta && node.meta.finish, "length", "Failed continuation must restore prevFinish");
+  assert.equal(node.errorOverflow, true);
+  const errHtmlStr = h.log.children[3].querySelector(".slot-err").innerHTML;
+  assert.ok(errHtmlStr.includes('class="primary" data-act="trim-continue"'));
+  assert.ok(errHtmlStr.includes("TRIM &amp; CONTINUE"));
+  assert.ok(errHtmlStr.includes('data-act="trim-retry"'));
+  assert.ok(errHtmlStr.includes("TRIM &amp; RETRY"));
+  assert.ok(errHtmlStr.includes('data-act="dismiss"'));
+});
+
+test("TRIM & CONTINUE trims oldest turn, preserves partial leaf, and enforces disabled state when no earlier turn exists", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([
+    { role: "user", content: "Old turn" },
+    { role: "assistant", content: "Old reply" },
+    { role: "user", content: "Current turn" },
+    { role: "assistant", content: "Partial text ", reasoning: "Thought ", error: "prompt exceeds context limit", errorOverflow: true, meta: { finish: "error" } },
+  ], { indexedDB: idb.indexedDB });
+
+  const sentBodies = [];
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      sentBodies.push(JSON.parse(opts.body));
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "continued cleanly" }, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  const partialNode = h.api.getMsgs()[3];
+  const trimContBtn = { dataset: { act: "trim-continue", i: "3", id: partialNode.id }, disabled: false, closest: () => trimContBtn };
+  h.log.dispatchEvent({ type: "click", target: trimContBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(sentBodies.length, 1);
+  assert.equal(sentBodies[0].chat_template_kwargs.add_generation_prompt, false);
+  assert.deepEqual(sentBodies[0].messages.map((m) => m.role), ["user", "assistant"]);
+  assert.equal(sentBodies[0].messages[0].content, "Current turn");
+  assert.equal(sentBodies[0].messages[1].content, "Partial text ");
+  assert.equal(sentBodies[0].messages[1].reasoning_content, "Thought ");
+  assert.equal(sentBodies[0].messages[1].wo_eos, true);
+
+  const afterPath = h.api.getMsgs();
+  assert.equal(afterPath.length, 2, "Oldest turn must be trimmed");
+  assert.equal(afterPath[1].id, partialNode.id, "Active leaf must remain the partial assistant node");
+  assert.equal(afterPath[1].content, "Partial text continued cleanly");
+  assert.equal(afterPath[1].error, undefined);
+
+  // Single-turn overflow partial error: TRIM & CONTINUE and TRIM & RETRY must stay disabled including after setBusy(false).
+  const hSingle = createHarness([
+    { role: "user", content: "Only turn" },
+    { role: "assistant", content: "Partial", error: "prompt exceeds context limit", errorOverflow: true, meta: { finish: "error" } },
+  ], { indexedDB: idb.indexedDB });
+
+  const singlePath = hSingle.api.getMsgs();
+  const singleHtml = hSingle.api.errHtml(singlePath[1], 1, singlePath);
+  assert.ok(singleHtml.includes('data-act="trim-continue" data-i="1" data-can-trim="false" disabled'));
+  assert.ok(singleHtml.includes('data-act="trim-retry" data-i="1" data-can-trim="false" disabled'));
+
+  const errEl = hSingle.document.createElement("div");
+  errEl.className = "err";
+  const actsEl = hSingle.document.createElement("div");
+  actsEl.className = "err-acts";
+  const tcBtn = hSingle.document.createElement("button");
+  tcBtn.dataset.act = "trim-continue";
+  tcBtn.dataset.i = "1";
+  tcBtn.dataset.canTrim = "false";
+  tcBtn.disabled = true;
+  const trBtn = hSingle.document.createElement("button");
+  trBtn.dataset.act = "trim-retry";
+  trBtn.dataset.i = "1";
+  trBtn.dataset.canTrim = "false";
+  trBtn.disabled = true;
+  actsEl.appendChild(tcBtn);
+  actsEl.appendChild(trBtn);
+  errEl.appendChild(actsEl);
+  hSingle.log.children[1].appendChild(errEl);
+
+  hSingle.api.setBusy(true);
+  assert.equal(tcBtn.disabled, true);
+  assert.equal(trBtn.disabled, true);
+  hSingle.api.setBusy(false);
+  assert.equal(tcBtn.disabled, true, "setBusy(false) must keep TRIM & CONTINUE disabled when data-can-trim is false");
+  assert.equal(trBtn.disabled, true, "setBusy(false) must keep TRIM & RETRY disabled when data-can-trim is false");
+
+  // Programmatic trim-continue click on single-turn chat must abort without mutating tree.
+  const beforeIds = hSingle.api.getMsgs().map((m) => m.id);
+  const fakeTcBtn = { dataset: { act: "trim-continue", i: "1", id: singlePath[1].id }, disabled: false, closest: () => fakeTcBtn };
+  hSingle.log.dispatchEvent({ type: "click", target: fakeTcBtn });
+  assert.deepEqual(hSingle.api.getMsgs().map((m) => m.id), beforeIds, "trim-continue must abort when no earlier user turn exists");
+});
+
+test("RETRY AS BRANCH and TRIM & RETRY preserve partial output as sibling branch while empty nodes still delete", async () => {
+  const idb = makeMockIndexedDB();
+  const sentBodies = [];
+  const h = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Turn 2" },
+    { role: "assistant", content: "Valuable partial output", error: "connection reset", meta: { finish: "error" } },
+  ], { indexedDB: idb.indexedDB });
+
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      sentBodies.push(JSON.parse(opts.body));
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Fresh sibling reply" }, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  const partialId = h.api.getMsgs()[3].id;
+  const parentId = h.api.getMsgs()[2].id;
+  const retryBtn = { dataset: { act: "retry", i: "3", id: partialId }, disabled: false, closest: () => retryBtn };
+  h.log.dispatchEvent({ type: "click", target: retryBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const tree = h.api.getTree();
+  assert.ok(tree.nodes[partialId], "Partial assistant node must NOT be deleted on retry");
+  assert.equal(tree.nodes[partialId].content, "Valuable partial output");
+  assert.equal(tree.nodes[parentId].children.length, 2, "Parent must have partial branch + fresh sibling");
+  assert.equal(tree.nodes[parentId].children[0], partialId);
+  const newSibId = tree.nodes[parentId].children[1];
+  assert.equal(tree.nodes[newSibId].content, "Fresh sibling reply");
+  assert.ok(h.log.children[3].querySelector(".slot-tools").innerHTML.includes("2 / 2"), "Branch switcher must show 2 / 2");
+
+  // TRIM & RETRY on a partial overflow node trims oldest turn AND preserves the partial node as branch 1 / 2.
+  const h2 = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Turn 2" },
+    { role: "assistant", content: "Partial before overflow", error: "prompt exceeds context limit", errorOverflow: true, meta: { finish: "error" } },
+  ], { indexedDB: idb.indexedDB });
+  h2.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      sentBodies.push(JSON.parse(opts.body));
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Trimmed fresh branch" }, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  const partialId2 = h2.api.getMsgs()[3].id;
+  const u2Id = h2.api.getMsgs()[2].id;
+  const trimRetryBtn = { dataset: { act: "trim-retry", i: "3", id: partialId2 }, disabled: false, closest: () => trimRetryBtn };
+  h2.log.dispatchEvent({ type: "click", target: trimRetryBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const tree2 = h2.api.getTree();
+  assert.deepEqual(Array.from(tree2.rootIds), [u2Id], "Oldest turn must be trimmed");
+  assert.ok(tree2.nodes[partialId2], "Partial node must be preserved as sibling branch on trim-retry");
+  assert.equal(tree2.nodes[u2Id].children.length, 2);
+  assert.equal(tree2.nodes[u2Id].children[0], partialId2);
+  assert.equal(h2.api.getMsgs()[1].content, "Trimmed fresh branch");
+
+  // Empty failed node still shows RETRY / TRIM OLDEST and deletes the empty stub cleanly.
+  const hEmpty = createHarness([
+    { role: "user", content: "Hello" },
+    { role: "assistant", content: "", error: "network error" },
+  ], { indexedDB: idb.indexedDB });
+  const emptyErrHtml = hEmpty.log.children[1].querySelector(".slot-err").innerHTML;
+  assert.ok(emptyErrHtml.includes(">RETRY<"));
+  assert.equal(emptyErrHtml.includes("CONTINUE"), false);
+  assert.equal(emptyErrHtml.includes("RETRY AS BRANCH"), false);
+  const emptyId = hEmpty.api.getMsgs()[1].id;
+  const uEmptyId = hEmpty.api.getMsgs()[0].id;
+  hEmpty.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Clean retry" }, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  const emptyRetryBtn = { dataset: { act: "retry", i: "1", id: emptyId }, disabled: false, closest: () => emptyRetryBtn };
+  hEmpty.log.dispatchEvent({ type: "click", target: emptyRetryBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(hEmpty.api.getTree().nodes[emptyId], undefined, "Empty failed node must still be deleted on retry");
+  assert.equal(hEmpty.api.getTree().nodes[uEmptyId].children.length, 1, "Empty retry must not leave an empty branch");
+});
+
+test("non-final partial nodes and tool_calls nodes omit CONTINUE and show RETRY AS BRANCH / TRIM & RETRY", () => {
+  // Non-final partial node (non-overflow & overflow)
+  const hNonFinal = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Turn 2" },
+    { role: "assistant", content: "Partial mid-chat", error: "transient error", meta: { finish: "error" } },
+    { role: "user", content: "Turn 3" },
+    { role: "assistant", content: "Reply 3" },
+  ]);
+  const nfPath = hNonFinal.api.getMsgs();
+  const nfErr = hNonFinal.api.errHtml(nfPath[3], 3, nfPath);
+  assert.equal(nfErr.includes('data-act="continue"'), false, "Non-final node must not show CONTINUE");
+  assert.ok(nfErr.includes('class="primary" data-act="retry"'), "Non-final non-overflow must promote RETRY AS BRANCH");
+  assert.ok(nfErr.includes("RETRY AS BRANCH"));
+  assert.equal(hNonFinal.log.children[3].querySelector(".slot-tools").innerHTML.includes('data-act="continue"'), false);
+
+  nfPath[3].errorOverflow = true;
+  const nfOverflowErr = hNonFinal.api.errHtml(nfPath[3], 3, nfPath);
+  assert.equal(nfOverflowErr.includes('data-act="trim-continue"'), false, "Non-final overflow node must not show TRIM & CONTINUE");
+  assert.ok(nfOverflowErr.includes('class="primary" data-act="trim-retry"'));
+  assert.ok(nfOverflowErr.includes("TRIM &amp; RETRY"));
+  assert.ok(nfOverflowErr.includes("RETRY AS BRANCH"));
+
+  // Latest node with partial tool_calls (non-overflow & overflow)
+  const hTools = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Call tool" },
+    {
+      role: "assistant",
+      content: "Calling tool",
+      tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: '{"q":"a"}' } }],
+      error: "tool stream interrupted",
+      meta: { finish: "error" },
+    },
+  ]);
+  const tcPath = hTools.api.getMsgs();
+  const tcErr = hTools.api.errHtml(tcPath[3], 3, tcPath);
+  assert.equal(tcErr.includes('data-act="continue"'), false, "Node with tool_calls must not show CONTINUE");
+  assert.ok(tcErr.includes('class="primary" data-act="retry"'));
+  assert.ok(tcErr.includes("RETRY AS BRANCH"));
+  assert.equal(hTools.log.children[3].querySelector(".slot-tools").innerHTML.includes('data-act="continue"'), false, "Toolbar must not show CONTINUE when tool_calls exist");
+
+  tcPath[3].errorOverflow = true;
+  const tcOverflowErr = hTools.api.errHtml(tcPath[3], 3, tcPath);
+  assert.equal(tcOverflowErr.includes('data-act="trim-continue"'), false, "Overflow node with tool_calls must not show TRIM & CONTINUE");
+  assert.ok(tcOverflowErr.includes('class="primary" data-act="trim-retry"'));
+  assert.ok(tcOverflowErr.includes("TRIM &amp; RETRY"));
+  assert.ok(tcOverflowErr.includes("RETRY AS BRANCH"));
+});
+test("SSE generate() flushes split UTF-8 bytes, normalizes CRLF, and drains a trailing frame lacking a closing blank line", async () => {
+  const h = createHarness([{ role: "user", content: "Say hello" }]);
+  const enc = new TextEncoder();
+  const frame1 = enc.encode(
+    `data: ${JSON.stringify({ choices: [{ delta: { content: "Hi 🚀" } }] })}\r\n\r\n`
+  );
+  // Split the 4-byte UTF-8 emoji sequence across two binary chunks, and omit the trailing \n\n on the final frame.
+  const emojiOffset = frame1.indexOf(0xf0);
+  assert.ok(emojiOffset > 0, "Expected 4-byte UTF-8 emoji bytes in encoded frame");
+  const partA = frame1.slice(0, emojiOffset + 2);
+  const partB = frame1.slice(emojiOffset + 2);
+  const tailNoBlankLine = enc.encode(
+    `data: ${JSON.stringify({ choices: [{ delta: { content: " done" }, finish_reason: "stop" }] })}`
+  );
+  const rawChunks = [partA, partB, tailNoBlankLine];
+
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      let i = 0;
+      return {
+        ok: true,
+        body: {
+          getReader() {
+            return {
+              async read() {
+                if (i >= rawChunks.length) return { value: undefined, done: true };
+                return { value: rawChunks[i++], done: false };
+              },
+            };
+          },
+        },
+      };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  await h.api.generate();
+  const msg = h.api.getMsgs()[1];
+  assert.equal(msg.content, "Hi 🚀 done");
+  assert.equal(msg.meta?.finish, "stop");
+  assert.equal(msg.error, undefined);
+  assert.equal(h.log.children[1].querySelector(".slot-err").innerHTML, "");
+});
+
+test("SSE premature EOF with no output sets a.error and renders RETRY without CONTINUE", async () => {
+  const h = createHarness([{ role: "user", content: "Hello" }]);
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { role: "assistant", content: "" } }] })}\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  await h.api.generate();
+  const msg = h.api.getMsgs()[1];
+  assert.equal(msg.content, "");
+  assert.ok(typeof msg.error === "string" && msg.error.length > 0, "Premature empty EOF must set a.error");
+  assert.equal(msg.meta?.finish, undefined);
+  const errHtmlStr = h.log.children[1].querySelector(".slot-err").innerHTML;
+  assert.ok(errHtmlStr.includes('role="alert"'), "Error banner must render");
+  assert.ok(errHtmlStr.includes('data-act="retry"'), "Error banner must expose RETRY");
+  const toolsHtmlStr = h.log.children[1].querySelector(".slot-tools").innerHTML;
+  assert.equal(toolsHtmlStr.includes('data-act="continue"'), false, "Empty failed turn must not expose CONTINUE");
+});
+
+test("SSE premature EOF with partial output preserves text, sets finish=interrupted, and exposes RETRY and CONTINUE", async () => {
+  const h = createHarness([{ role: "user", content: "Write a story" }]);
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { role: "assistant", content: "" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Once upon a " } }] })}\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  await h.api.generate();
+  const msg = h.api.getMsgs()[1];
+  assert.equal(msg.content, "Once upon a ");
+  assert.equal(msg.meta?.finish, "interrupted");
+  assert.ok(typeof msg.error === "string" && msg.error.length > 0, "Premature partial EOF must set a.error");
+  const metaHtmlStr = h.log.children[1].querySelector(".slot-meta").innerHTML;
+  assert.ok(metaHtmlStr.includes("FINISH <b>INTERRUPTED</b>"), "Meta bar must show FINISH INTERRUPTED badge");
+  const errHtmlStr = h.log.children[1].querySelector(".slot-err").innerHTML;
+  assert.ok(errHtmlStr.includes('data-act="retry"'), "Error banner must expose RETRY");
+  const toolsHtmlStr = h.log.children[1].querySelector(".slot-tools").innerHTML;
+  assert.ok(toolsHtmlStr.includes('data-act="continue"'), "Interrupted partial turn must expose CONTINUE");
+});
+
+test("SSE [DONE]-only empty stream surfaces an error alert while minimal [DONE] streams with output succeed and continueNode preserves prevFinish", async () => {
+  // 1) [DONE]-only empty stream (no output, no finish_reason) -> error alert with RETRY
+  const h1 = createHarness([{ role: "user", content: "Ping" }]);
+  h1.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([`data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h1.api.generate();
+  const emptyDoneMsg = h1.api.getMsgs()[1];
+  assert.ok(typeof emptyDoneMsg.error === "string" && emptyDoneMsg.error.length > 0, "[DONE]-only stream must set a.error");
+  assert.ok(h1.log.children[1].querySelector(".slot-err").innerHTML.includes('data-act="retry"'));
+
+  // 2) Minimal OpenAI-compatible stream: content delta + [DONE] without finish_reason -> succeeds cleanly
+  const h2 = createHarness([{ role: "user", content: "Ping" }]);
+  h2.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Pong" } }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h2.api.generate();
+  const okDoneMsg = h2.api.getMsgs()[1];
+  assert.equal(okDoneMsg.content, "Pong");
+  assert.equal(okDoneMsg.error, undefined);
+  assert.equal(h2.log.children[1].querySelector(".slot-err").innerHTML, "");
+
+  // 3) Failed continuation on premature empty EOF preserves prior finish state
+  const h3 = createHarness([
+    { role: "user", content: "Long answer" },
+    { role: "assistant", content: "Part 1", meta: { finish: "length" } },
+  ]);
+  h3.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([`data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  const contNode = h3.api.getMsgs()[1];
+  await h3.api.generate({ continueNode: contNode });
+  assert.equal(contNode.content, "Part 1");
+  assert.equal(contNode.meta?.finish, "length");
+  assert.ok(typeof contNode.error === "string" && contNode.error.length > 0);
+});
+
+test("mobile .skip-link closes showsettings-mobile and focuses #input while respecting #zoom-modal and desktop layout", () => {
+  // Mobile: opening Settings hides .chat; activating .skip-link closes Settings and focuses #input.
+  const m = createHarness([{ role: "user", content: "Hello" }], { mobile: true });
+  const mMain = m.byId.get("main");
+  const mToggle = m.byId.get("togglesettings");
+  const mInput = m.byId.get("input");
+  const mZoom = m.byId.get("zoom-modal");
+  const mZoomClose = m.byId.get("zoom-close");
+  const mSkip = m.document.querySelector(".skip-link");
+
+  mToggle.click();
+  assert.equal(mMain.classList.contains("showsettings-mobile"), true);
+  assert.equal(mToggle.getAttribute("aria-expanded"), "true");
+
+  // Guard: while #zoom-modal is open via showModal(), .skip-link must not close Settings or steal focus.
+  mZoom.showModal();
+  mZoomClose.focus();
+  let preventedModal = false;
+  mSkip.dispatchEvent({ type: "click", preventDefault() { preventedModal = true; } });
+  assert.equal(preventedModal, true);
+  assert.equal(mMain.classList.contains("showsettings-mobile"), true);
+  assert.equal(m.document.activeElement, mZoomClose);
+  mZoom.close();
+
+  // Guard: while #zoom-modal is open via fallback open attribute, .skip-link must still not steal focus.
+  mZoom.setAttribute("open", "");
+  mZoomClose.focus();
+  mSkip.click();
+  assert.equal(mMain.classList.contains("showsettings-mobile"), true);
+  assert.equal(m.document.activeElement, mZoomClose);
+  mZoom.removeAttribute("open");
+
+  // Normal mobile activation closes Settings drawer and focuses #input.
+  let prevented = false;
+  mSkip.dispatchEvent({ type: "click", preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(mMain.classList.contains("showsettings-mobile"), false);
+  assert.equal(mToggle.getAttribute("aria-expanded"), "false");
+  assert.equal(m.document.activeElement, mInput);
+
+  // Desktop: activating .skip-link focuses #input without closing the desktop sidebar.
+  const d = createHarness([{ role: "user", content: "Hello" }], { mobile: false });
+  const dMain = d.byId.get("main");
+  const dToggle = d.byId.get("togglesettings");
+  const dInput = d.byId.get("input");
+  const dSkip = d.document.querySelector(".skip-link");
+  assert.equal(dMain.classList.contains("nosettings"), false);
+  assert.equal(dToggle.getAttribute("aria-expanded"), "true");
+  dSkip.click();
+  assert.equal(dMain.classList.contains("nosettings"), false);
+  assert.equal(dToggle.getAttribute("aria-expanded"), "true");
+  assert.equal(d.document.activeElement, dInput);
+});
+
+test("Alt+Shift+N works while #input is focused and is blocked while #zoom-modal is open or during IME composition", () => {
+  const h = createHarness([{ role: "user", content: "Hello" }]);
+  const newchat = h.byId.get("newchat");
+  const zoomModal = h.byId.get("zoom-modal");
+  const input = h.byId.get("input");
+
+  const pressAltShiftN = (extra = {}) => {
+    let prevented = false;
+    h.document.dispatchEvent({
+      type: "keydown",
+      altKey: true,
+      shiftKey: true,
+      ctrlKey: false,
+      metaKey: false,
+      key: "N",
+      code: "KeyN",
+      preventDefault() { prevented = true; },
+      ...extra,
+    });
+    return prevented;
+  };
+
+  // 1. Blocked while #zoom-modal is open via showModal().
+  h.document.body.focus();
+  zoomModal.showModal();
+  assert.equal(pressAltShiftN(), false);
+  assert.equal(newchat.dataset.confirm, undefined);
+  zoomModal.close();
+
+  // 2. Blocked while #zoom-modal is open via fallback open attribute or .show class.
+  zoomModal.setAttribute("open", "");
+  assert.equal(pressAltShiftN(), false);
+  assert.equal(newchat.dataset.confirm, undefined);
+  zoomModal.removeAttribute("open");
+
+  zoomModal.classList.add("show");
+  assert.equal(pressAltShiftN(), false);
+  assert.equal(newchat.dataset.confirm, undefined);
+  zoomModal.classList.remove("show");
+
+  // 3. Blocked during IME composition.
+  h.document.body.focus();
+  assert.equal(pressAltShiftN({ isComposing: true }), false);
+  assert.equal(newchat.dataset.confirm, undefined);
+
+  // 4. Works normally while #input is focused (#input is focused by default and while chatting).
+  input.focus();
+  assert.equal(h.document.activeElement, input);
+  assert.equal(pressAltShiftN({ target: input }), true);
+  assert.equal(newchat.dataset.confirm, "true");
+  assert.equal(h.api.getMsgs().length, 1);
+
+  // Second press clears, still from #input focus.
+  assert.equal(h.document.activeElement, input);
+  assert.equal(pressAltShiftN(), true);
+  assert.equal(h.api.getMsgs().length, 0);
 });
