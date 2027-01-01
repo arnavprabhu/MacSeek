@@ -3,7 +3,7 @@
 MacSeek reads `MACSEEK_*` environment variables through the helpers in `src/core/env.hpp` (`env_int`, `env_bool`, `env_f`, `env_str`) and a small number of direct `getenv()` lookups.
 
 - **Boolean flags**: parsed as integers (`0` = off, non-zero integer = on; unset or empty string uses the default). `MACSEEK_VERBOSE` uses `env_bool()` consistently across `src/model/ds41.mm` (default `true`), `src/app/main.cpp` (default `false`), and `src/store/experts.mm` (default `false`), so `MACSEEK_VERBOSE=0` disables verbose logs everywhere and `MACSEEK_VERBOSE=1` enables them everywhere.
-- **Scope**: this document covers all **227** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
+- **Scope**: this document covers all **231** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
   1. [Tier 1: User-facing runtime variables](#tier-1-user-facing-runtime-variables)
   2. [Tier 2: Advanced tuning variables](#tier-2-advanced-tuning-variables)
   3. [Tier 3: Internal debug, profiling, and test variables](#tier-3-internal-debug-profiling-and-test-variables)
@@ -38,6 +38,10 @@ Everyday configuration for model discovery, vision/Engram GGUFs, speculative dec
 | `MACSEEK_CHUNK` | `4096` | `src/model/ds41.mm` | Maximum prefill chunk size in tokens. |
 | `MACSEEK_ARENA_GB` | `0` (auto via memguard) | `src/model/ds41.mm`, `src/store/experts.mm`, `src/store/memguard.cpp` | Explicit expert cache arena size in GiB (`0` = auto-size within GPU budget and cap). |
 | `MACSEEK_SNAP_PIECE` | `32768` | `src/app/model_cmds.mm` | Prefill piece size in tokens when building state snapshots via `macseek snapshot`. |
+| `MACSEEK_PREFIX_CACHE` | `1` | `src/app/model_backend.mm` | Enable the disk-backed conversation prefix snapshot cache for text-only requests (`0` = disable). Snapshots are saved at the chat-template cut point of each request and restored when a later prompt extends the saved prefix. Snapshots are bound to the model config, GGUF weight files, and tokenizer identity; corrupt, oversized, or symlinked files are rejected. |
+| `MACSEEK_PREFIX_CACHE_DIR` | `$HOME/Library/Caches/MacSeek/prefix` | `src/app/model_backend.mm`, `src/server/prefix_cache.cpp` | Private (`0700`) directory holding prefix snapshot `.state`/`.ids` file pairs. If unset and `HOME` is unset, the prefix cache is disabled with a warning. |
+| `MACSEEK_PREFIX_CACHE_MAX_MB` | `1024` | `src/app/model_backend.mm` | On-disk budget for prefix snapshots in MiB; least recently used snapshots are removed first. |
+| `MACSEEK_PREFIX_CACHE_MAX_ENTRIES` | `6` | `src/app/model_backend.mm` | Maximum number of prefix snapshots kept on disk. |
 
 ### Vision request limits
 
