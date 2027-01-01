@@ -703,6 +703,10 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   .budget-fill { forced-color-adjust: none; background: Highlight; }
   header .acts button[aria-expanded="true"],
   header .acts button[aria-pressed="true"],
+  header .acts button[data-confirm="true"],
+  header .acts button[aria-expanded="true"]:not(:disabled):hover,
+  header .acts button[aria-pressed="true"]:not(:disabled):hover,
+  header .acts button[data-confirm="true"]:not(:disabled):hover,
   .tabs button[aria-selected="true"],
   .seg button[aria-pressed="true"] {
     forced-color-adjust: none;
@@ -715,6 +719,9 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   .msg.user .who,
   .msg-text-att-badge,
   .alert,
+  #attach-err,
+  #text-attach-notice,
+  .composer-err,
   #budget-bar.overflow,
   .tools-bar.invalid,
   .schema-status.invalid {
@@ -733,11 +740,19 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
     forced-color-adjust: none;
     background: HighlightText;
   }
+  #attach-err button,
   .tools-bar.invalid button {
     forced-color-adjust: none;
     background: Highlight;
     color: HighlightText;
     border-color: HighlightText;
+  }
+  #attach-err button:hover,
+  .tools-bar.invalid button:hover {
+    forced-color-adjust: none;
+    background: Canvas;
+    color: CanvasText;
+    border-color: CanvasText;
   }
   #input:focus,
   .inline-edit:focus,
@@ -755,6 +770,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   .row-btns button:focus-visible,
   .schema-bar button:focus-visible,
   .tools-bar button:focus-visible,
+  .tools-bar.invalid button:hover:focus-visible,
   .tc-btn:focus-visible,
   .tc-btn.ghost:focus-visible,
   .tc-input:focus-visible,
@@ -763,10 +779,9 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   #attach:focus-visible,
   #send:focus-visible,
   .text-att-chip button:focus-visible,
-  #text-attach-notice button:focus-visible,
   .tile-thumb:focus-visible,
   .tile-rm:focus-visible,
-  #attach-err button:focus-visible,
+  #attach-err button:hover:focus-visible,
   .zoom-bar button:focus-visible,
   .msg-thumb:focus-visible,
   .msg .tools button:focus-visible,
@@ -778,8 +793,14 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   }
   header .acts button[aria-expanded="true"]:focus-visible,
   header .acts button[aria-pressed="true"]:focus-visible,
+  header .acts button[data-confirm="true"]:focus-visible,
+  header .acts button[aria-expanded="true"]:not(:disabled):hover:focus-visible,
+  header .acts button[aria-pressed="true"]:not(:disabled):hover:focus-visible,
+  header .acts button[data-confirm="true"]:not(:disabled):hover:focus-visible,
   .tabs button[aria-selected="true"]:focus-visible,
   .seg button[aria-pressed="true"]:focus-visible,
+  #attach-err button:focus-visible,
+  #text-attach-notice button:focus-visible,
   .tools-bar.invalid button:focus-visible {
     outline: 2px solid HighlightText;
     outline-offset: -4px;
