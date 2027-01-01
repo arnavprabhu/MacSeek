@@ -478,10 +478,19 @@ void process_image_messages(std::vector<Value>& msgs, std::vector<Value>* imgs_o
 }
 
 // ---- rendering ----
+// Intentionally extends reference/encoding/encoding.py:L731-L740 for OpenAI single-system and
+// system-assistant compatibility: treat a leading `system` message (index == 0) as a user-like
+// turn when it is terminal or immediately followed by `assistant`, while keeping it silent before
+// `latest_reminder`, `user`, or another `system` message so reference vectors stay byte-exact.
+bool is_leading_system_turn(const std::vector<Value>& msgs, size_t index) {
+  if (index != 0 || role_of(msgs[0]) != "system") return false;
+  return msgs.size() == 1 || role_of(msgs[1]) == "assistant";
+}
+
 int find_last_user_index(const std::vector<Value>& msgs) {
   for (int i = (int)msgs.size() - 1; i >= 0; i--) {
     const std::string& role = role_of(msgs[(size_t)i]);
-    if (role == "user" || (role == "system" && i > 0)) {
+    if (role == "user" || (role == "system" && (i > 0 || is_leading_system_turn(msgs, (size_t)i)))) {
       const Value& cb = msgs[(size_t)i]["content_blocks"];
       if (cb.is_array() && !cb.arr().empty()) {
         bool any = false;
@@ -607,7 +616,7 @@ std::string render_message(size_t index, const std::vector<Value>& msgs, int las
       prompt += thinking ? kThinkStart : kThinkEnd;
       prompt += tok;
     }
-  } else if (role == "user" || (role == "system" && index > 0)) {
+  } else if (role == "user" || (role == "system" && (index > 0 || is_leading_system_turn(msgs, index)))) {
     const bool is_last = index + 1 == msgs.size();
     if (!is_last || add_generation_prompt) {
       prompt += kAssistant;
