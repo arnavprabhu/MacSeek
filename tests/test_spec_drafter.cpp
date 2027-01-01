@@ -942,12 +942,12 @@ static void test_overflow_dp_and_calibration() {
 // 6. True observation count gates (MACSEEK_SPEC_TRUE_OBS_GATES) for Tier 3, Tier 4, Tier 7b, Tier 7 Rare-IDF
 // ---------------------------------------------------------------------------------------------------------------
 static void test_true_obs_gates(const SynthTok& st) {
-  // 1) Env flag parsing: unset -> true, "1" -> true, "0" -> false
+  // 1) Env flag parsing: unset -> false (opt-in default 0), "1" -> true, "0" -> false
   {
     unsetenv("MACSEEK_SPEC_TRUE_OBS_GATES");
     {
       SpecDrafter::Options o;
-      CHECK(o.true_obs_gates == true);
+      CHECK(o.true_obs_gates == false);
     }
     setenv("MACSEEK_SPEC_TRUE_OBS_GATES", "1", 1);
     {

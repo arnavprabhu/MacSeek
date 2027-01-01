@@ -40,7 +40,7 @@ class SpecDrafter {
     size_t max_undo_tokens = 8192; // cap post-checkpoint undo log growth; disables rollback if exceeded
     bool raw_prob_cal = (ms::env_int("MACSEEK_SPEC_RAW_CAL", 1) != 0);  // accumulate raw_p in tier calibration
     bool reset_tier_on_sync = (ms::env_int("MACSEEK_SPEC_RESET_TIER_ON_SYNC", 1) != 0);  // reset tier priors on sync_prompt
-    bool true_obs_gates = (ms::env_int("MACSEEK_SPEC_TRUE_OBS_GATES", 1) != 0);  // gate Tier 3/4/7 on true obs counts
+    bool true_obs_gates = (ms::env_int("MACSEEK_SPEC_TRUE_OBS_GATES", 0) != 0);  // opt-in: gate Tier 3/4/7 on true obs counts
   };
 
   enum class SyncMode { Incremental, RolledBack, FullReset };
