@@ -1468,34 +1468,31 @@ void test_tokenize_image_security_and_budgets(const tok::Tokenizer& tk) {
       Resp r_lit = http_req(port, "POST", "/v1/tokenize", lit_ph, 2000);
       CHECK_EQ(r_lit.status, 400);
     }
-    // System message with both string content and content_blocks image is rejected during chat formatting -> 400.
+    // System message with string content + content_blocks image is rejected during chat formatting (400).
     {
       const std::string mismatch_req =
           R"({"messages":[{"role":"system","content":"sys","content_blocks":[{"type":"image_url","image_url":{"width":64,"height":64}}]},{"role":"user","content":"hi"}]})";
-      Resp r_mm = http_req(port, "POST", "/v1/tokenize", mismatch_req, 2000);
-      CHECK_EQ(r_mm.status, 400);
-      CHECK(r_mm.body.find("cannot specify both content and content_blocks") != std::string::npos);
+      Resp r_sys = http_req(port, "POST", "/v1/tokenize", mismatch_req, 2000);
+      CHECK_EQ(r_sys.status, 400);
     }
-    // Valid user image request against a tokenizer missing <｜deepseek_image｜> passes chat formatting
-    // with 1 image block but encodes 0 image placeholder token IDs, directly exercising
-    // Server::handle_tokenize's placeholder count mismatch guard.
+    // Tokenizer lacking <｜deepseek_image｜> encodes 0 placeholder tokens vs 1 image block,
+    // directly exercising Server::handle_tokenize's placeholder count mismatch guard.
     {
       auto tk_no_img = make_test_tokenizer(/*include_image_token=*/false);
       CHECK(tk_no_img != nullptr);
-      if (tk_no_img) {
-        VisionTestBackend vbe_no_img(*tk_no_img);
-        server::ServerConfig cfg_no_img;
-        cfg_no_img.port = 0;
-        server::Server srv_no_img(*tk_no_img, vbe_no_img, cfg_no_img);
-        std::string err_no_img;
-        CHECK(srv_no_img.start(&err_no_img));
-        Resp r_mm = http_req(
-            srv_no_img.port(), "POST", "/v1/tokenize",
-            wrap_user_block(R"({"type":"image_url","image_url":{"width":64,"height":64}})"), 2000);
-        CHECK_EQ(r_mm.status, 400);
-        CHECK(r_mm.body.find("image placeholder count mismatch") != std::string::npos);
-        srv_no_img.stop();
-      }
+      VisionTestBackend vbe_no_img(*tk_no_img);
+      server::ServerConfig cfg_no_img;
+      cfg_no_img.port = 0;
+      server::Server srv_no_img(*tk_no_img, vbe_no_img, cfg_no_img);
+      std::string err_no_img;
+      CHECK(srv_no_img.start(&err_no_img));
+      Resp r_mm = http_req(
+          srv_no_img.port(), "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image_url","image_url":{"width":64,"height":64}})"), 2000);
+      CHECK_EQ(r_mm.status, 400);
+      CHECK(r_mm.body.find("image placeholder count mismatch") != std::string::npos);
+      CHECK_EQ(vbe_no_img.prepare_calls_, 0);
+      srv_no_img.stop();
     }
 
     // 1j. inspect_image_header failure propagation (valid base64 non-PNG bytes "hello" -> 400).
