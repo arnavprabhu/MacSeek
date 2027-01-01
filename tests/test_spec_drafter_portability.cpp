@@ -582,6 +582,239 @@ void test_moe_layout_fallback_selection() {
   }
 }
 
+struct ExtrapReplayStats {
+  int total_steps = 0;
+  int total_tokens = 0;
+  int k_counts[9] = {};
+  double total_ms = 0.0;
+  double tok_per_step() const { return total_steps > 0 ? (double)total_tokens / (double)total_steps : 0.0; }
+  int k6_to_8() const { return k_counts[6] + k_counts[7] + k_counts[8]; }
+};
+
+template <typename StepMsFn>
+ExtrapReplayStats replay_with_curve(const std::vector<int32_t>& ids, int prompt_len, StepMsFn step_ms_fn,
+                                    SpecDrafter::Options opt = {}) {
+  SpecDrafter d(opt, nullptr);
+  ExtrapReplayStats st;
+  const int N = (int)ids.size();
+  if (N < prompt_len + 2) return st;
+  if (prompt_len > 0) {
+    d.observe(ids.data(), prompt_len, false);
+    d.mark_prompt_end();
+  }
+  int pos = prompt_len;
+  while (pos + 1 < N) {
+    int32_t cur = ids[pos];
+    d.observe_one(cur, true, -1.0f);
+    int32_t in_buf[8] = {};
+    float pred_p[8] = {};
+    int tier = 0;
+    int k = d.propose(cur, in_buf, tier, pred_p);
+    int rem = N - pos;
+    if (k > rem) k = rem;
+    st.k_counts[k]++;
+
+    int keep = 1;
+    if (k > 1) {
+      for (int j = 1; j < k; j++) {
+        if (pos + j < N && in_buf[j] == ids[pos + j]) keep++;
+        else break;
+      }
+    }
+    const double ms = step_ms_fn(k, keep);
+    st.total_ms += ms;
+    d.record_step(k, keep, ms, tier, pred_p);
+    for (int j = 1; j < keep && pos + j < N; j++) {
+      d.observe_one(ids[pos + j], true, -1.0f);
+    }
+    pos += keep;
+    st.total_tokens += keep;
+    st.total_steps++;
+  }
+  return st;
+}
+
+void test_extrap_cost_env_and_legacy_rollback() {
+  // 1) Default env (unset) -> enabled; explicit 1 -> enabled; explicit 0 -> disabled.
+  {
+    ScopedEnv env("MACSEEK_SPEC_EXTRAP_COST", nullptr);
+    SpecDrafter d;
+    CHECK(d.extrap_cost_enabled());
+  }
+  {
+    ScopedEnv env("MACSEEK_SPEC_EXTRAP_COST", "1");
+    SpecDrafter d;
+    CHECK(d.extrap_cost_enabled());
+  }
+  {
+    ScopedEnv env("MACSEEK_SPEC_EXTRAP_COST", "0");
+    SpecDrafter d;
+    CHECK(!d.extrap_cost_enabled());
+
+    // After visiting k=4 on a linear 39 + 12*(k-1) curve, legacy mode must keep k=5..8 at exact kLegacyHits/Miss
+    // and effective_cost_ms(k) == cost_ms(k) bit-for-bit.
+    warmup_k1(d, 39.0, 10);
+    for (int i = 0; i < 8; i++) d.record_step(4, 4, 75.0, 1);
+    for (int k = 5; k <= 8; k++) {
+      const float ch = d.cost_ms(k);
+      const float cm = d.cost_miss_ms(k);
+      const float eh = d.effective_cost_ms(k);
+      const float em = d.effective_cost_miss_ms(k);
+      CHECK(std::memcmp(&ch, &eh, sizeof(float)) == 0);
+      CHECK(std::memcmp(&cm, &em, sizeof(float)) == 0);
+      CHECK(std::fabs(ch - kLegacyHits[k]) < 1e-4f);
+      CHECK(std::fabs(cm - kLegacyMiss[k]) < 1e-4f);
+    }
+  }
+
+  // 2) MACSEEK_SPEC_EXTRAP_COST=0 reproduces explicit opt.extrap_cost=0 replay decisions bit-for-bit.
+  auto ids = load_ids("tools/prompts/json.ids");
+  CHECK(!ids.empty());
+  auto linear_ms = [](int k, int /*keep*/) -> double { return 39.0 + 12.0 * (k - 1); };
+  ExtrapReplayStats st_opt0, st_env0;
+  {
+    ScopedEnv env("MACSEEK_SPEC_EXTRAP_COST", "1");
+    SpecDrafter::Options opt;
+    opt.extrap_cost = 0;
+    st_opt0 = replay_with_curve(ids, 64, linear_ms, opt);
+  }
+  {
+    ScopedEnv env("MACSEEK_SPEC_EXTRAP_COST", "0");
+    SpecDrafter::Options opt;
+    st_env0 = replay_with_curve(ids, 64, linear_ms, opt);
+  }
+  CHECK(st_env0.total_steps == st_opt0.total_steps);
+  CHECK(st_env0.total_tokens == st_opt0.total_tokens);
+  for (int k = 1; k <= 8; k++) CHECK(st_env0.k_counts[k] == st_opt0.k_counts[k]);
+}
+
+void test_extrap_cost_linear_unlocks_k6_to_k8() {
+  ScopedEnv env_nc("MACSEEK_SPEC_NORM_CURVE", "1");
+  ScopedEnv env_ec("MACSEEK_SPEC_EXTRAP_COST", "1");
+
+  // 1) Unit check: after warming K=1 at 39 ms and measuring K=4 at 75 ms (slope 12 ms/tok),
+  // effective_cost_ms(5..8) extrapolates linearly, monotonically, and strictly below kLegacyHits[5..8].
+  {
+    SpecDrafter d;
+    warmup_k1(d, 39.0, 10);
+    for (int i = 0; i < 40; i++) {
+      d.record_step(4, 4, 75.0, 1);
+      d.record_step(4, 1, 75.0, 1);
+    }
+    const float c1 = d.cost_ms(1);
+    const float c4 = d.cost_ms(4);
+    const float expected_slope = (c4 - c1) / 3.0f;
+    float prev_h = c4;
+    float prev_m = d.cost_miss_ms(4);
+    for (int k = 5; k <= 8; k++) {
+      const float eh = d.effective_cost_ms(k);
+      const float em = d.effective_cost_miss_ms(k);
+      CHECK(eh > prev_h);
+      CHECK(em > prev_m);
+      CHECK(em >= eh);
+      CHECK(std::fabs(eh - (c4 + expected_slope * (float)(k - 4))) < 1e-3f);
+      CHECK(eh < kLegacyHits[k]);
+      CHECK(em < kLegacyMiss[k]);
+      prev_h = eh;
+      prev_m = em;
+    }
+  }
+
+  // 2) Linear 39 + 12*(k-1) ms replays across structured workloads unlock k=6..8 and beat legacy baseline.
+  struct Case {
+    const char* name;
+    const char* path;
+    int prompt_len;
+  };
+  const Case cases[] = {
+      {"code_python", "tools/prompts/code_python.ids", 200},
+      {"json", "tools/prompts/json.ids", 200},
+      {"code_cpp", "tools/prompts/code_cpp.ids", 32},
+      {"long_needle_d50_32k", "tools/prompts/long_needle_d50_32k.ids", 64},
+  };
+  auto linear_ms = [](int k, int /*keep*/) -> double { return 39.0 + 12.0 * (k - 1); };
+  for (const auto& c : cases) {
+    auto ids = load_ids(c.path);
+    CHECK(!ids.empty());
+    int plen = c.prompt_len;
+
+    SpecDrafter::Options opt_on;
+    opt_on.extrap_cost = 1;
+    SpecDrafter::Options opt_off;
+    opt_off.extrap_cost = 0;
+
+    ExtrapReplayStats st_on = replay_with_curve(ids, plen, linear_ms, opt_on);
+    ExtrapReplayStats st_off = replay_with_curve(ids, plen, linear_ms, opt_off);
+    fprintf(stderr, "  extrap linear %-20s | on: %.4f tok/step k6..8=%d (%d,%d,%d) | off: %.4f tok/step k6..8=%d\n",
+           c.name, st_on.tok_per_step(), st_on.k6_to_8(), st_on.k_counts[6], st_on.k_counts[7], st_on.k_counts[8],
+           st_off.tok_per_step(), st_off.k6_to_8());
+    CHECK(st_off.k6_to_8() == 0);
+    CHECK(st_on.k6_to_8() > 0);
+    CHECK(st_on.tok_per_step() > st_off.tok_per_step());
+  }
+}
+
+void test_extrap_cost_cliff_learned_without_override() {
+  ScopedEnv env_nc("MACSEEK_SPEC_NORM_CURVE", "1");
+  ScopedEnv env_ec("MACSEEK_SPEC_EXTRAP_COST", "1");
+
+  // Simulate hardware with linear k=1..4 (39, 51, 63, 75 ms) and a steep cliff at k>=5 (240..360 ms).
+  SpecDrafter d;
+  warmup_k1(d, 39.0, 10);
+  for (int i = 0; i < 20; i++) {
+    d.record_step(4, 4, 75.0, 1);
+    d.record_step(4, 1, 75.0, 1);
+  }
+  const float extrap_k6 = d.effective_cost_ms(6);
+  CHECK(extrap_k6 < 105.0f);
+
+  // Once k=5..8 are visited with real cliff latencies, per-k EMA buckets take over (k_seen_[k] > 0)
+  // and effective_cost_ms(k) returns the directly measured bucket without extrapolation override.
+  for (int k = 5; k <= 8; k++) {
+    const double cliff_ms = 220.0 + 40.0 * (k - 5);
+    for (int i = 0; i < 30; i++) {
+      d.record_step(k, k, cliff_ms, 1);
+      d.record_step(k, 1, cliff_ms + 20.0, 1);
+    }
+    CHECK(d.effective_cost_ms(k) == d.cost_ms(k));
+    CHECK(d.effective_cost_miss_ms(k) == d.cost_miss_ms(k));
+    CHECK(d.cost_ms(k) > 180.0f);
+  }
+
+  // With the real cliff learned at k>=5, propose() must avoid cliffed k=5..8 and select k<=4.
+  int32_t cur = seed_repeating_suffix(d);
+  int32_t out[8] = {};
+  int tier = 0;
+  int k_chosen = d.propose(cur, out, tier);
+  CHECK(k_chosen >= 2 && k_chosen <= 4);
+  CHECK(tier == 1);
+}
+
+void test_extrap_cost_novel_prose_parity() {
+  ScopedEnv env_nc("MACSEEK_SPEC_NORM_CURVE", "1");
+  ScopedEnv env_ec("MACSEEK_SPEC_EXTRAP_COST", "1");
+
+  auto linear_ms = [](int k, int /*keep*/) -> double { return 39.0 + 12.0 * (k - 1); };
+  auto m5_ms = [](int k, int keep) -> double { return (k == 1) ? 39.0 : ((keep == k) ? kLegacyHits[k] : kLegacyMiss[k]); };
+
+  // 1) Strictly novel stream: exact 1.000 tok/step and zero speculative proposals.
+  std::vector<int32_t> novel(160);
+  for (int i = 0; i < 160; i++) novel[i] = 40000 + i;
+  ExtrapReplayStats st_novel = replay_with_curve(novel, 16, linear_ms);
+  CHECK(std::fabs(st_novel.tok_per_step() - 1.0) < 1e-9);
+  CHECK(st_novel.k6_to_8() == 0);
+
+  // 2) tools/prompts/en_prose.ids under both linear and M5 Pro curves: exact 1.000 tok/step parity.
+  auto ids = load_ids("tools/prompts/en_prose.ids");
+  CHECK(!ids.empty());
+  ExtrapReplayStats st_lin = replay_with_curve(ids, 32, linear_ms);
+  ExtrapReplayStats st_m5 = replay_with_curve(ids, 32, m5_ms);
+  CHECK(std::fabs(st_lin.tok_per_step() - 1.0) < 1e-6);
+  CHECK(st_lin.k6_to_8() == 0);
+  CHECK(std::fabs(st_m5.tok_per_step() - 1.0) < 1e-6);
+  CHECK(st_m5.k6_to_8() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -595,6 +828,10 @@ int main() {
   test_warmup_steps_env_rollback();
   test_en_prose_novel_parity();
   test_moe_layout_fallback_selection();
+  test_extrap_cost_env_and_legacy_rollback();
+  test_extrap_cost_linear_unlocks_k6_to_k8();
+  test_extrap_cost_cliff_learned_without_override();
+  test_extrap_cost_novel_prose_parity();
   printf("test_spec_drafter_portability: all checks passed\n");
   return 0;
 }

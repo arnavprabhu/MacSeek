@@ -37,6 +37,7 @@ class SpecDrafter {
     bool adaptive = true;    // enable live cost-model DP & per-tier calibration
     int norm_curve = -1;     // -1 = MACSEEK_SPEC_NORM_CURVE env (default 1), 0 = legacy fixed ms, 1 = ratio scaling
     int warmup_steps = -1;   // -1 = MACSEEK_SPEC_WARMUP_STEPS env (default 4), 0 = legacy immediate EMA lock
+    int extrap_cost = -1;    // -1 = MACSEEK_SPEC_EXTRAP_COST env (default 1), 0 = legacy priors & binary reach, 1 = extrapolated costs & continuous acceptance
     size_t max_undo_tokens = 8192; // cap post-checkpoint undo log growth; disables rollback if exceeded
     bool raw_prob_cal = (ms::env_int("MACSEEK_SPEC_RAW_CAL", 1) != 0);  // accumulate raw_p in tier calibration
     bool reset_tier_on_sync = (ms::env_int("MACSEEK_SPEC_RESET_TIER_ON_SYNC", 1) != 0);  // reset tier priors on sync_prompt
@@ -232,6 +233,7 @@ class SpecDrafter {
   void reset_stats() {
     norm_curve_ = (o_.norm_curve >= 0) ? (o_.norm_curve != 0) : (ms::env_int("MACSEEK_SPEC_NORM_CURVE", 1) != 0);
     warmup_steps_ = (o_.warmup_steps >= 0) ? o_.warmup_steps : (int)std::max<long>(0, ms::env_int("MACSEEK_SPEC_WARMUP_STEPS", 4));
+    extrap_cost_ = (o_.extrap_cost >= 0) ? (o_.extrap_cost != 0) : (ms::env_int("MACSEEK_SPEC_EXTRAP_COST", 1) != 0);
     for (int k = 0; k < 9; k++) { cost_hit_[k] = kLegacyHits[k]; cost_miss_[k] = kLegacyMiss[k]; k_seen_[k] = 0; }
     ref_k1_ms_ = kBaseK1Ms;
     reset_tier_calibration();
@@ -693,6 +695,7 @@ class SpecDrafter {
 
     // 3) Optimal K selection via split hit/miss cost-model DP (non-compounding +2.5% win required over K=1!)
     const float base_rate = 1.0f / cost_hit_[1];
+    const int max_seen = extrap_cost_ ? max_seen_k() : 1;
     int best_k = 1;
     float best_rate = base_rate;
     float reach = 1.0f;
@@ -700,7 +703,15 @@ class SpecDrafter {
     for (int k = 2; k <= max_len; k++) {
       reach *= cp[k - 1];
       e_toks += reach;
-      const float e_cost = reach * cost_hit_[k] + (1.0f - reach) * cost_miss_[k];
+      float e_cost;
+      if (extrap_cost_) {
+        const float eff_hit = effective_cost_hit(k, max_seen);
+        const float eff_miss = effective_cost_miss(k, max_seen);
+        const float acc_frac = std::clamp((e_toks - 1.0f) / (float)(k - 1), 0.0f, 1.0f);
+        e_cost = acc_frac * eff_hit + (1.0f - acc_frac) * eff_miss;
+      } else {
+        e_cost = reach * cost_hit_[k] + (1.0f - reach) * cost_miss_[k];
+      }
       const float rate = e_toks / e_cost;
       if (!o_.adaptive) {
         if (reach >= 0.40f) best_k = k;
@@ -765,9 +776,32 @@ class SpecDrafter {
           }
         }
       } else {
-        float& dst = (keep == k) ? cost_hit_[k] : cost_miss_[k];
-        float clamped = std::min((float)step_ms, dst * 1.45f);
-        dst = 0.88f * dst + 0.12f * clamped;
+        if (extrap_cost_) {
+          const int min_k1 = std::max(1, warmup_steps_);
+          if (k_seen_[k] == 0 && k_seen_[1] >= min_k1) {
+            const int max_seen = max_seen_k();
+            if (max_seen >= 2 && k > max_seen) {
+              cost_hit_[k] = effective_cost_hit(k, max_seen);
+              cost_miss_[k] = effective_cost_miss(k, max_seen);
+            }
+          }
+          const float w_hit = std::clamp((float)(keep - 1) / (float)(k - 1), 0.0f, 1.0f);
+          const float w_miss = 1.0f - w_hit;
+          if (w_hit > 0.0f) {
+            const float a_hit = 0.12f * w_hit;
+            const float clamped = std::min((float)step_ms, cost_hit_[k] * 1.45f);
+            cost_hit_[k] = (1.0f - a_hit) * cost_hit_[k] + a_hit * clamped;
+          }
+          if (w_miss > 0.0f) {
+            const float a_miss = 0.12f * w_miss;
+            const float clamped = std::min((float)step_ms, cost_miss_[k] * 1.45f);
+            cost_miss_[k] = (1.0f - a_miss) * cost_miss_[k] + a_miss * clamped;
+          }
+        } else {
+          float& dst = (keep == k) ? cost_hit_[k] : cost_miss_[k];
+          float clamped = std::min((float)step_ms, dst * 1.45f);
+          dst = 0.88f * dst + 0.12f * clamped;
+        }
       }
       if (k == 1 || k_seen_[1] >= warmup_steps_) k_seen_[k]++;
     }
@@ -800,7 +834,14 @@ class SpecDrafter {
   long tier_hits(int t) const { return (t >= 1 && t < kNumTiers) ? tier_hits_[t] : 0; }
   float cost_ms(int k) const { return (k >= 1 && k <= 8) ? cost_hit_[k] : 0.f; }
   float cost_miss_ms(int k) const { return (k >= 1 && k <= 8) ? cost_miss_[k] : 0.f; }
+  float effective_cost_ms(int k) const {
+    return (k >= 1 && k <= 8) ? effective_cost_hit(k, extrap_cost_ ? max_seen_k() : 1) : 0.f;
+  }
+  float effective_cost_miss_ms(int k) const {
+    return (k >= 1 && k <= 8) ? effective_cost_miss(k, extrap_cost_ ? max_seen_k() : 1) : 0.f;
+  }
   bool norm_curve_enabled() const { return norm_curve_; }
+  bool extrap_cost_enabled() const { return extrap_cost_; }
   int warmup_steps() const { return warmup_steps_; }
 
   int cursor_pos() const { return cursor_pos_; }
@@ -966,6 +1007,27 @@ class SpecDrafter {
     for (int i = 0; i < 4; i++) if (i != best && e.cnt[i] > bc) { bc = e.cnt[i]; b2 = i; }
     return b2;
   }
+  int max_seen_k() const {
+    for (int j = 8; j >= 2; j--) {
+      if (k_seen_[j] > 0) return j;
+    }
+    return 1;
+  }
+  float effective_cost_hit(int k, int max_seen) const {
+    if (!extrap_cost_ || k_seen_[k] > 0 || max_seen < 2 || k <= max_seen) return cost_hit_[k];
+    const float c1 = std::max(cost_hit_[1], 1e-3f);
+    const float raw_slope = (cost_hit_[max_seen] - c1) / (float)(max_seen - 1);
+    const float slope = std::clamp(raw_slope, c1 * 0.05f, c1 * 1.0f);
+    return cost_hit_[max_seen] + slope * (float)(k - max_seen);
+  }
+  float effective_cost_miss(int k, int max_seen) const {
+    if (!extrap_cost_ || k_seen_[k] > 0 || max_seen < 2 || k <= max_seen) return cost_miss_[k];
+    const float c1 = std::max(cost_hit_[1], 1e-3f);
+    const float raw_slope = (cost_hit_[max_seen] - c1) / (float)(max_seen - 1);
+    const float slope = std::clamp(raw_slope, c1 * 0.05f, c1 * 1.0f);
+    const float eff_hit = cost_hit_[max_seen] + slope * (float)(k - max_seen);
+    return std::max(eff_hit, cost_miss_[max_seen] + slope * (float)(k - max_seen));
+  }
   float cal_factor(int tier) const {
     if (!o_.adaptive || tier < 1 || tier >= kNumTiers) return 1.0f;
     return std::clamp(tier_hit_sum_[tier] / std::max(tier_pred_sum_[tier], 1.0f), 0.35f, 1.35f);
@@ -1004,6 +1066,7 @@ class SpecDrafter {
   float cost_miss_[9] = {};
   int k_seen_[9] = {};
   bool norm_curve_ = true;
+  bool extrap_cost_ = true;
   int warmup_steps_ = 4;
   float ref_k1_ms_ = kBaseK1Ms;
   long tier_props_[kNumTiers] = {};
