@@ -1422,14 +1422,14 @@ void test_tokenize_image_security_and_budgets(const tok::Tokenizer& tk) {
       Resp r_lit = http_req(port, "POST", "/v1/tokenize", lit_ph, 2000);
       CHECK_EQ(r_lit.status, 400);
     }
-    // System message with string content + content_blocks image passes chat formatting with 0 placeholders
-    // vs 1 image block, directly exercising Server::handle_tokenize's placeholder count mismatch guard.
+    // System message with both string content and content_blocks image is rejected early by
+    // chat::format() (hardened in #247) before reaching handle_tokenize().
     {
       const std::string mismatch_req =
           R"({"messages":[{"role":"system","content":"sys","content_blocks":[{"type":"image_url","image_url":{"width":64,"height":64}}]},{"role":"user","content":"hi"}]})";
       Resp r_mm = http_req(port, "POST", "/v1/tokenize", mismatch_req, 2000);
       CHECK_EQ(r_mm.status, 400);
-      CHECK(r_mm.body.find("image placeholder count mismatch") != std::string::npos);
+      CHECK(r_mm.body.find("Message cannot specify both content and content_blocks") != std::string::npos);
     }
 
     // 1j. inspect_image_header failure propagation (valid base64 non-PNG bytes "hello" -> 400).
