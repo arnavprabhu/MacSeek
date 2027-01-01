@@ -107,7 +107,7 @@ header .acts button:disabled { color: var(--mute); border-color: var(--mute); cu
 main { display: grid; grid-template-columns: minmax(0, 1fr) 340px; min-height: 0; }
 main.nosettings { grid-template-columns: minmax(0, 1fr) 0; }
 main.nosettings aside { display: none; }
-.chat { display: grid; grid-template-rows: auto 1fr auto; min-height: 0; min-width: 0; border-right: var(--rule); position: relative; }
+.chat { display: grid; grid-template-rows: auto minmax(min(160px, 28vh), 1fr) auto; grid-template-rows: auto minmax(min(160px, 28dvh), 1fr) auto; min-height: 0; min-width: 0; border-right: var(--rule); position: relative; }
 main.nosettings .chat { border-right: none; }
 .drop-overlay {
   display: none; position: absolute; inset: 0; z-index: 40;
@@ -287,8 +287,18 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
 .body a:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 
 /* ---------- attachment tray & composer ---------- */
-.dock { min-width: 0; background: var(--paper); }
-.dock-aux { min-width: 0; }
+.dock {
+  display: flex; flex-direction: column; min-width: 0; min-height: 0;
+  max-height: 48vh; max-height: 48dvh;
+  overflow-y: auto; overscroll-behavior: contain; scroll-padding-block: 8px;
+  background: var(--paper);
+}
+.dock-aux {
+  flex: 0 0 auto; min-width: 0; min-height: 0;
+  max-height: 22vh; max-height: 22dvh;
+  overflow-y: auto; overscroll-behavior: contain; scroll-padding-block: 8px;
+}
+.composer-row, #budget-bar, .hint { flex-shrink: 0; }
 #attach-err {
   display: none; border-bottom: var(--hair); background: var(--ink); color: var(--paper);
   padding: 6px 14px; font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .08em;
@@ -336,7 +346,7 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
   font-variant-numeric: tabular-nums;
 }
 .tile-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
-form#composer { display: flex; flex-direction: column; border-top: var(--rule); position: relative; background: var(--paper); min-width: 0; container-type: inline-size; container-name: composer; }
+form#composer { display: flex; flex-direction: column; flex: 1 0 auto; min-height: 0; border-top: var(--rule); position: relative; background: var(--paper); min-width: 0; container-type: inline-size; container-name: composer; }
 form#composer.dragover { outline: 2px solid var(--ink); outline-offset: -4px; background: var(--code-bg); }
 #text-attach-notice { display: none; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 10px 4px 18px;
   border-bottom: var(--hair); background: var(--ink); color: var(--paper); font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: .08em; }
@@ -359,7 +369,7 @@ form#composer.dragover { outline: 2px solid var(--ink); outline-offset: -4px; ba
 .text-att-chip button:hover:focus-visible { outline: 2px solid var(--paper); outline-offset: -3px; }
 .text-att-drop-hint { font-size: var(--fs-2xs); letter-spacing: .1em; text-transform: uppercase; color: var(--mute); white-space: normal; flex: 0 1 auto; }
 .composer-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; align-items: stretch; min-height: 68px; }
-#input { border: none; resize: none; padding: 14px 18px; min-height: 64px; max-height: 40vh; min-width: 0; width: 100%; background: var(--paper); }
+#input { border: none; resize: none; padding: 14px 18px; min-height: 64px; max-height: min(24vh, 12rem); max-height: min(24dvh, 12rem); min-width: 0; width: 100%; background: var(--paper); }
 #input:focus-visible { outline: 2px solid var(--ink); outline-offset: -4px; }
 #input::placeholder { color: var(--mute); text-transform: uppercase; letter-spacing: .08em; font-size: var(--fs-sm); }
 #attach-text {
@@ -601,12 +611,11 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   main aside { display: none; }
   main.showsettings-mobile .chat { display: none; }
   main.showsettings-mobile aside { display: flex; }
-  .chat { border-right: none; grid-template-rows: auto minmax(200px, 1fr) auto; }
+  .chat { border-right: none; grid-template-rows: auto minmax(min(200px, 32vh), 1fr) auto; grid-template-rows: auto minmax(min(200px, 32dvh), 1fr) auto; }
   .sbar { padding: 6px 12px; gap: 6px 8px; }
-  .dock { display: flex; flex-direction: column; max-height: 42vh; max-height: 42dvh; min-height: 0; overflow: hidden; }
-  form#composer { flex: 1 1 auto; min-height: 0; }
-  .dock-aux { flex: 0 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
-  .composer-row, #budget-bar, .hint { flex-shrink: 0; }
+  .sbar.warn { max-height: 24vh; max-height: 24dvh; overflow-y: auto; overscroll-behavior: contain; }
+  .dock { max-height: 42vh; max-height: 42dvh; }
+  .dock-aux { max-height: 20vh; max-height: 20dvh; }
   #attach-err, #composer-err, #text-attach-notice { padding: 5px 12px; gap: 8px; }
   #text-attach-notice > span { min-width: 0; overflow-wrap: anywhere; }
   .tray-bar { padding: 4px 12px; gap: 8px; font-size: var(--fs-2xs); }
@@ -622,7 +631,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   .text-att-chip { padding: 0 0 0 6px; min-width: 0; }
   .text-att-chip .text-att-label { min-width: 0; max-width: 100%; }
   .composer-row { min-height: 56px; border-top: var(--hair); margin-top: -1px; }
-  #input { padding: 10px 12px; min-height: 52px; max-height: min(22vh, 96px); max-height: min(22dvh, 96px); }
+  #input { padding: 10px 12px; min-height: 52px; max-height: min(22vh, 6rem); max-height: min(22dvh, 6rem); }
   #budget-bar { padding: 5px 12px 6px; }
   .budget-row { flex-wrap: nowrap; gap: 8px; margin-bottom: 4px; letter-spacing: .04em; }
   #budget-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -684,10 +693,16 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   #budget-bar { padding: 5px 12px 6px; }
   .hint { padding: 4px 12px; }
 }
+@media (max-height: 680px) {
+  .sbar { padding: 4px 12px; gap: 4px 8px; }
+  .sbar .sbar-acts { gap: 4px 6px; }
+  .sbar button { padding: 2px 8px; }
+}
 @media (max-height: 450px) {
   html, body { height: auto; min-height: 100dvh; overflow-y: auto; }
   main, .chat, #log, aside { overflow-y: visible; height: auto; }
   .chat { grid-template-rows: auto auto auto; }
+  .sbar.warn { max-height: none; overflow-y: visible; }
   .dock, .dock-aux { max-height: none; overflow-y: visible; }
   .empty { padding: 16px; }
   .empty .hero { font-size: 2rem; margin-bottom: 8px; }
