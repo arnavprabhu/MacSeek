@@ -56,7 +56,6 @@ MemStatus mem_status() {
     m.inactive = (uint64_t)vs.inactive_count * page;
     m.speculative = (uint64_t)vs.speculative_count * page;
     m.purgeable = (uint64_t)vs.purgeable_count * page;
-    m.file_backed = (uint64_t)vs.external_page_count * page;
     m.active = (uint64_t)vs.active_count * page;
     m.wired = (uint64_t)vs.wire_count * page;
     m.compressed = (uint64_t)vs.compressor_page_count * page;
@@ -79,7 +78,6 @@ MemStatus mem_status() {
     else if (detail::parse_meminfo_kb(line, "MemAvailable:", kb)) { m.available = kb * 1024ull; has_avail = true; }
     else if (detail::parse_meminfo_kb(line, "Inactive:", kb)) m.inactive = kb * 1024ull;
     else if (detail::parse_meminfo_kb(line, "Active:", kb)) m.active = kb * 1024ull;
-    else if (detail::parse_meminfo_kb(line, "Cached:", kb)) m.file_backed = kb * 1024ull;
     else if (detail::parse_meminfo_kb(line, "SwapTotal:", kb)) m.swap_total = kb * 1024ull;
     else if (detail::parse_meminfo_kb(line, "SwapFree:", kb)) swap_free = kb * 1024ull;
   }
