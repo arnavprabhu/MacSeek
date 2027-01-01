@@ -48,10 +48,13 @@ CPU <-> running-kernel memory (`vis`, `pingpong`):
 
 `MACSEEK_DEC_SYNC=<mode>` sets the table decode path. The current engine default is **`shared` (`2`)** combined with
 **Two-Phase `GU-first` I/O (`MACSEEK_DEC_TWOPHASE=1`, `MACSEEK_VERIFY_TWOPHASE=1`)** and late next-layer prefetch
-(`MACSEEK_DEC_LATE_PF=1`, `MACSEEK_VERIFY_LATE_PF=1`). Setting `MACSEEK_PF_SLOT_AUTO=1` (opt-in; default `0`) enables
-slot-aware prefetch throttling and early two-phase dispatch (`pred_k=6`, `pred_max_miss=2`, `qdepth_cap=4`, `dec_late_pf=0`,
-`verify_late_pf=0`) when a layer's slot size exceeds `MACSEEK_PF_LARGE_SLOT_MB` (default `12` MiB, e.g. 18.00 MiB MXFP4
-slots), while preserving explicit `MACSEEK_*` overrides and keeping legacy defaults on smaller slots or when unset:
+(`MACSEEK_DEC_LATE_PF=1`, `MACSEEK_VERIFY_LATE_PF=1`). Setting `MACSEEK_PF_SLOT_AUTO=1` (opt-in; default `0`, model-level
+MXFP4-T4/IQ1_S benchmarks pending) enables slot-aware speculative prefetch throttling and early two-phase dispatch
+(`pred_k=6`, `pred_max_miss=2`, `qdepth_cap=4`, `dec_late_pf=0`, `verify_late_pf=0`) when a layer's slot size exceeds
+`MACSEEK_PF_LARGE_SLOT_MB` (default `12` MiB, e.g. 18.00 MiB MXFP4 slots); opt-in `MACSEEK_PF_COUNT_INFLIGHT=1` (default `0`)
+also counts active worker-executing requests against `qdepth_cap`. Prefill bulk lookahead (`PrefetchMode::Bulk`) bypasses decode
+`qdepth_cap` unless `MACSEEK_PF_BULK_QDEPTH_CAP > 0`, explicit `MACSEEK_*` overrides take precedence, and smaller slots
+(e.g. IQ1_S) or `MACSEEK_PF_SLOT_AUTO=0` keep legacy defaults:
 
 | value | GPU sequence per layer | output |
 |---|---|---|

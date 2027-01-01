@@ -163,6 +163,7 @@ src/model/     config.hpp      model hyperparameters and layer role helpers
                telemetry.hpp/.cpp read-only telemetry structures and JSON serializers for /props and /v1/stats
                validate.cpp       portable GGUF tensor quantization validation
                vision.hpp/.mm     optional mmproj vision encoder
+               vision_load.hpp/.cpp  portable parallel mmproj tensor loader and BF16/F16/F32, Q8_0 conversion
                vision_pipeline.hpp/.cpp  portable CPU-side vision hashing, pixel budget, LRU span cache, and two-stage pipeline
 src/tok/       tokenizer.*     GPT-2 byte-level BPE from GGUF vocab+merges, pre-tokenizer `joyai-llm`, special tokens
                chat.*          DeepSeek V4.1 chat formatting (hard-coded, matches the GGUF jinja template)
