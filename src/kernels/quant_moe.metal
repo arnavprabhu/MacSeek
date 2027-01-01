@@ -44,14 +44,21 @@ static inline void q_gu_rows(device const uchar* G, device const uchar* U, uint 
     Q::load_x(x + ib * Q::QK, sub, xr);
     const ulong boff = (ulong)ib * Q::BB;
     if constexpr (Q::HAS_RAW_HDR) {
-      typename Q::RawHdr hg[NR], hu[NR];
-      _Pragma("unroll") for (int r = 0; r < NR; r++) {
-        hg[r] = Q::load_raw(G + roff[r] + boff, sub);
-        hu[r] = Q::load_raw(U + roff[r] + boff, sub);
-      }
-      _Pragma("unroll") for (int r = 0; r < NR; r++) {
-        ag[r] += Q::dot_raw(hg[r], sub, xr);
-        au[r] += Q::dot_raw(hu[r], sub, xr);
+      if (q_raw_hdr_enabled<Q>()) {
+        typename Q::RawHdr hg[NR], hu[NR];
+        _Pragma("unroll") for (int r = 0; r < NR; r++) {
+          hg[r] = Q::load_raw(G + roff[r] + boff, sub);
+          hu[r] = Q::load_raw(U + roff[r] + boff, sub);
+        }
+        _Pragma("unroll") for (int r = 0; r < NR; r++) {
+          ag[r] += Q::dot_raw(hg[r], sub, xr);
+          au[r] += Q::dot_raw(hu[r], sub, xr);
+        }
+      } else {
+        for (int r = 0; r < NR; r++) {
+          ag[r] += Q::dot(G + roff[r] + boff, sub, xr);
+          au[r] += Q::dot(U + roff[r] + boff, sub, xr);
+        }
       }
     } else {
       for (int r = 0; r < NR; r++) {
@@ -161,10 +168,15 @@ kernel void q_moe_down_r(device const float* h [[buffer(0)]], device float* y [[
     float4 xr[QR::X4];
     QR::load_x(h + e * a.inter + ib * QR::QK, sub, xr);
     if constexpr (QR::HAS_RAW_HDR) {
-      typename QR::RawHdr rh[NR];
-      _Pragma("unroll") for (int r = 0; r < NR; r++)
-        rh[r] = QR::load_raw(D + (ulong)min(row0 + r, a.dim - 1) * a.rb_d_r + ib * QR::BB, sub);
-      _Pragma("unroll") for (int r = 0; r < NR; r++) acc[r] += QR::dot_raw(rh[r], sub, xr);
+      if (q_raw_hdr_enabled<QR>()) {
+        typename QR::RawHdr rh[NR];
+        _Pragma("unroll") for (int r = 0; r < NR; r++)
+          rh[r] = QR::load_raw(D + (ulong)min(row0 + r, a.dim - 1) * a.rb_d_r + ib * QR::BB, sub);
+        _Pragma("unroll") for (int r = 0; r < NR; r++) acc[r] += QR::dot_raw(rh[r], sub, xr);
+      } else {
+        for (int r = 0; r < NR; r++)
+          acc[r] += QR::dot(D + (ulong)min(row0 + r, a.dim - 1) * a.rb_d_r + ib * QR::BB, sub, xr);
+      }
     } else {
       for (int r = 0; r < NR; r++)
         acc[r] += QR::dot(D + (ulong)min(row0 + r, a.dim - 1) * a.rb_d_r + ib * QR::BB, sub, xr);
@@ -213,9 +225,14 @@ static inline void q_moe_down_t_r_impl(device const float* h, device float* y, c
     QR::load_x(h + e * a.inter + ib * QR::QK, sub, xr);
     device const uchar* D0 = D + rbase + (ulong)ib * QR::BB;
     if constexpr (QR::HAS_RAW_HDR) {
-      typename QR::RawHdr rh[NR];
-      _Pragma("unroll") for (int r = 0; r < NR; r++) rh[r] = QR::load_raw(D0 + (ulong)r * rstride, sub);
-      _Pragma("unroll") for (int r = 0; r < NR; r++) acc[r] += QR::dot_raw(rh[r], sub, xr);
+      if (q_raw_hdr_enabled<QR>()) {
+        typename QR::RawHdr rh[NR];
+        _Pragma("unroll") for (int r = 0; r < NR; r++) rh[r] = QR::load_raw(D0 + (ulong)r * rstride, sub);
+        _Pragma("unroll") for (int r = 0; r < NR; r++) acc[r] += QR::dot_raw(rh[r], sub, xr);
+      } else {
+        for (int r = 0; r < NR; r++)
+          acc[r] += QR::dot(D0 + (ulong)r * rstride, sub, xr);
+      }
     } else {
       for (int r = 0; r < NR; r++)
         acc[r] += QR::dot(D0 + (ulong)r * rstride, sub, xr);

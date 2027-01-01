@@ -23,9 +23,13 @@ kernel void q_mv(device const uchar* W [[buffer(0)]], device const float* x [[bu
     float4 xr[Q::X4];
     Q::load_x(xg + ib * Q::QK, sub, xr);
     if constexpr (Q::HAS_RAW_HDR) {
-      typename Q::RawHdr rh[NR];
-      _Pragma("unroll") for (int r = 0; r < NR; r++) rh[r] = Q::load_raw(wr[r] + ib * Q::BB, sub);
-      _Pragma("unroll") for (int r = 0; r < NR; r++) acc[r] += Q::dot_raw(rh[r], sub, xr);
+      if (q_raw_hdr_enabled<Q>()) {
+        typename Q::RawHdr rh[NR];
+        _Pragma("unroll") for (int r = 0; r < NR; r++) rh[r] = Q::load_raw(wr[r] + ib * Q::BB, sub);
+        _Pragma("unroll") for (int r = 0; r < NR; r++) acc[r] += Q::dot_raw(rh[r], sub, xr);
+      } else {
+        for (int r = 0; r < NR; r++) acc[r] += Q::dot(wr[r] + ib * Q::BB, sub, xr);
+      }
     } else {
       for (int r = 0; r < NR; r++) acc[r] += Q::dot(wr[r] + ib * Q::BB, sub, xr);
     }
