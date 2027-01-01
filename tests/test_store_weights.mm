@@ -29,7 +29,7 @@ int main() {
 
   ms::WeightsOptions o;
   o.filter = [](const ms::TensorInfo& t) {
-    return t.name.rfind("blk.0.", 0) == 0 || t.name.rfind("blk.1.", 0) == 0 || t.name.rfind("blk.", 0) != 0;
+    return t.name.starts_with("blk.0.") || t.name.starts_with("blk.1.") || !t.name.starts_with("blk.");
   };
   o.max_buffer_bytes = std::max<size_t>(600 << 20, g.at("output.weight").nbytes + (32 << 20));  // force several MTLBuffers
   ms::Weights w(g, o);

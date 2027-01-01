@@ -449,7 +449,7 @@ std::set<std::string> scan_runtime_env_vars(std::string_view raw_src) {
     if (i < src.size() && src[i] == '"') i++;
     if (has_escape) continue;
     const std::string_view lit(src.data() + start, end - start);
-    if (lit.size() <= 8 || lit.substr(0, 8) != "MACSEEK_") continue;
+    if (lit.size() <= 8 || !lit.starts_with("MACSEEK_")) continue;
     bool valid = true;
     for (char c : lit) {
       if (!is_env_name_char(c)) { valid = false; break; }
@@ -501,9 +501,9 @@ EnvDocScan scan_documented_env_vars(std::string_view doc_text) {
     }
 
     if (line.size() >= 2 && line[0] == '#') {
-      if (line.rfind("### Test-only variables", 0) == 0) {
+      if (line.starts_with("### Test-only variables")) {
         in_test_only = true;
-      } else if (line.rfind("## ", 0) == 0 || line.rfind("### ", 0) == 0) {
+      } else if (line.starts_with("## ") || line.starts_with("### ")) {
         in_test_only = false;
       }
       continue;
@@ -519,7 +519,7 @@ EnvDocScan scan_documented_env_vars(std::string_view doc_text) {
     while (i < line.size() && is_env_name_char(line[i])) i++;
     if (i < line.size() && line[i] == '`') {
       const std::string_view name = line.substr(start, i - start);
-      if (name.size() > 8 && name.substr(0, 8) == "MACSEEK_") {
+      if (name.size() > 8 && name.starts_with("MACSEEK_")) {
         i++;
         while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) i++;
         if (i < line.size() && line[i] == '|') {

@@ -352,7 +352,7 @@ bool test_find_engram_path(const EnvCwdGuard& guard, const fs::path& root) {
   // 9) Root-level model_path ("/Model.gguf") does not crash or emit "//", falls back to MACSEEK_MODEL_DIR
   set_env_var("MACSEEK_MODEL_DIR", mdir.string());
   const std::string root_res = ms::find_engram_path("/Model.gguf");
-  ok &= check_true("root path no double slash", root_res.rfind("//", 0) != 0);
+  ok &= check_true("root path no double slash", !root_res.starts_with("//"));
   ok &= check_eq("root path fallback to MACSEEK_MODEL_DIR", root_res, mdir_engram.string());
 
   printf("  %-44s %s\n", "find_engram_path", ok ? "ok" : "FAIL");
@@ -393,7 +393,7 @@ bool test_find_mmproj_path(const EnvCwdGuard& guard, const fs::path& root) {
 
   // 4) Root-level model_path ("/Model.gguf") probes "/" safely without "//" and falls back to MACSEEK_MODEL_DIR
   const std::string root_res = ms::find_mmproj_path("/Model.gguf");
-  ok &= check_true("root path no double slash", root_res.rfind("//", 0) != 0);
+  ok &= check_true("root path no double slash", !root_res.starts_with("//"));
   ok &= check_eq("root path fallback to MACSEEK_MODEL_DIR", root_res, mdir_mmproj.string());
 
   // 5) Empty model_path falls back to MACSEEK_MODEL_DIR

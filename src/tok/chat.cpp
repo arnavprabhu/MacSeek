@@ -687,11 +687,11 @@ bool parse_tool_calls(std::string_view text, Value& calls) {
   auto skip_nl = [&]() { while (i < text.size() && text[i] == '\n') i++; };
   while (true) {
     skip_nl();
-    if (text.compare(i, calls_end.size(), calls_end) == 0) return true;
-    if (text.compare(i, invoke_start.size(), invoke_start) != 0) return false;
+    if (text.substr(i).starts_with(calls_end)) return true;
+    if (!text.substr(i).starts_with(invoke_start)) return false;
     i += invoke_start.size();
     const std::string name_pfx = " name=\"";
-    if (text.compare(i, name_pfx.size(), name_pfx) != 0) return false;
+    if (!text.substr(i).starts_with(name_pfx)) return false;
     i += name_pfx.size();
     size_t q = text.find("\">", i);
     if (q == std::string_view::npos) return false;
@@ -701,10 +701,10 @@ bool parse_tool_calls(std::string_view text, Value& calls) {
     bool first = true;
     while (true) {
       skip_nl();
-      if (text.compare(i, invoke_end.size(), invoke_end) == 0) { i += invoke_end.size(); break; }
-      if (text.compare(i, param_start.size(), param_start) != 0) return false;
+      if (text.substr(i).starts_with(invoke_end)) { i += invoke_end.size(); break; }
+      if (!text.substr(i).starts_with(param_start)) return false;
       i += param_start.size();
-      if (text.compare(i, name_pfx.size(), name_pfx) != 0) return false;
+      if (!text.substr(i).starts_with(name_pfx)) return false;
       i += name_pfx.size();
       size_t q2 = text.find('"', i);
       if (q2 == std::string_view::npos) return false;
@@ -712,8 +712,8 @@ bool parse_tool_calls(std::string_view text, Value& calls) {
       i = q2 + 1;
       const std::string s_true = " string=\"true\">", s_false = " string=\"false\">";
       bool is_str;
-      if (text.compare(i, s_true.size(), s_true) == 0) { is_str = true; i += s_true.size(); }
-      else if (text.compare(i, s_false.size(), s_false) == 0) { is_str = false; i += s_false.size(); }
+      if (text.substr(i).starts_with(s_true)) { is_str = true; i += s_true.size(); }
+      else if (text.substr(i).starts_with(s_false)) { is_str = false; i += s_false.size(); }
       else return false;
       size_t q3 = text.find(param_end, i);
       if (q3 == std::string_view::npos) return false;
@@ -748,7 +748,7 @@ Reply parse_reply(std::string_view text, bool thinking) {
   size_t i = 0;
   if (thinking) {
     // the prompt already ends with <think>; tolerate a repeated one
-    if (text.substr(0, 7) == kThinkStart) i = 7;
+    if (text.starts_with(kThinkStart)) i = std::string_view(kThinkStart).size();
     size_t e = text.find(kThinkEnd, i);
     if (e == std::string_view::npos) { r.reasoning = std::string(text.substr(i)); return r; }
     r.reasoning = std::string(text.substr(i, e - i));

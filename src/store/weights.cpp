@@ -33,7 +33,7 @@ WeightsOptions WeightsOptions::from_env() {
 }
 
 bool Weights::is_streamed(const std::string& n) {
-  return n.find("_exps.") != std::string::npos || n.rfind("per_layer_token_embd", 0) == 0;
+  return n.find("_exps.") != std::string::npos || n.starts_with("per_layer_token_embd");
 }
 
 static void wait_request(const IoRequestPtr& r, std::mutex& mu, std::condition_variable& cv, bool& done) {

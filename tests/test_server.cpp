@@ -372,7 +372,7 @@ static std::string make_tool_reply() {
 }
 
 static std::string extract_seq_num(const std::string& id, const std::string& prefix) {
-  if (id.rfind(prefix, 0) != 0) return "";
+  if (!id.starts_with(prefix)) return "";
   return id.substr(prefix.size());
 }
 
@@ -626,7 +626,7 @@ static void test_completion_timings_isolation(int port, ControlledBackend& be, i
 
 static bool is_valid_api_id(const std::string& id, const std::string& prefix) {
   if (id.size() <= prefix.size() || id.size() > 40) return false;
-  if (id.rfind(prefix, 0) != 0) return false;
+  if (!id.starts_with(prefix)) return false;
   for (char c : id) {
     bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
     if (!ok) return false;

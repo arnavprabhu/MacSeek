@@ -20,13 +20,8 @@ bool default_file_exists(const std::string& path) {
   return stat(path.c_str(), &st) == 0 && st.st_size > 0;
 }
 
-bool ends_with(const std::string& s, const char* suf) {
-  const size_t slen = std::strlen(suf);
-  return s.size() >= slen && s.compare(s.size() - slen, slen, suf) == 0;
-}
-
 std::string sibling_metal_source(const std::string& path) {
-  if (!ends_with(path, ".metallib")) return {};
+  if (!path.ends_with(".metallib")) return {};
   return path.substr(0, path.size() - 9) + ".metal";
 }
 
@@ -74,7 +69,7 @@ MetallibResolution resolve_metallib_path(const char* env_path, const std::string
   const bool has_env = env_path != nullptr && env_path[0] != '\0';
   if (has_env) {
     const std::string ep(env_path);
-    const bool env_is_bin = ends_with(ep, ".metallib");
+    const bool env_is_bin = ep.ends_with(".metallib");
     const std::string sib = sibling_metal_source(ep);
     if (!use_precompiled && env_is_bin) {
       if (!sib.empty() && exists(sib)) {
@@ -114,7 +109,7 @@ MetallibResolution resolve_metallib_path(const char* env_path, const std::string
 
   // No $MACSEEK_METALLIB override: use build-time defaults.
   if (use_precompiled) {
-    if (!default_metallib.empty() && ends_with(default_metallib, ".metallib") && exists(default_metallib)) {
+    if (!default_metallib.empty() && default_metallib.ends_with(".metallib") && exists(default_metallib)) {
       res.path = default_metallib;
       res.is_binary = true;
       if (!default_source.empty() && exists(default_source)) {
@@ -131,7 +126,7 @@ MetallibResolution resolve_metallib_path(const char* env_path, const std::string
       return res;
     }
     res.path = !default_metallib.empty() ? default_metallib : default_source;
-    res.is_binary = ends_with(res.path, ".metallib");
+    res.is_binary = res.path.ends_with(".metallib");
     return res;
   }
 
@@ -148,7 +143,7 @@ MetallibResolution resolve_metallib_path(const char* env_path, const std::string
     return res;
   }
   res.path = !default_source.empty() ? default_source : default_metallib;
-  res.is_binary = ends_with(res.path, ".metallib");
+  res.is_binary = res.path.ends_with(".metallib");
   return res;
 }
 

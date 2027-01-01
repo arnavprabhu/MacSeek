@@ -416,7 +416,7 @@ static void test_tokenizer_oracle(const tok::Tokenizer& tk) {
   int files = 0;
   while (dirent* e = readdir(d)) {
     std::string n = e->d_name;
-    if (n.size() < 5 || n.substr(n.size() - 4) != ".ids") continue;
+    if (n.size() < 5 || !n.ends_with(".ids")) continue;
     std::string text, ids_s;
     std::string base = n.substr(0, n.size() - 4);
     CHECK(slurp(dir + "/" + base, text) && slurp(dir + "/" + n, ids_s));

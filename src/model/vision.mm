@@ -1572,7 +1572,7 @@ bool VisionEncoder::prepare_json_block(const json::Value& block, bool allow_loca
   const size_t max_b64_chars = (limits_.max_image_bytes / 3 + 2) * 4 + 4096;
 
   auto prepare_url_or_b64 = [&](const std::string& url, bool is_raw_b64) -> bool {
-    if (is_raw_b64 || url.rfind("data:", 0) == 0) {
+    if (is_raw_b64 || url.starts_with("data:")) {
       std::string_view payload(url);
       if (!is_raw_b64) {
         const size_t comma = payload.find(',');
@@ -1630,7 +1630,7 @@ bool VisionEncoder::prepare_json_block(const json::Value& block, bool allow_loca
                                       payload_key.valid() ? &payload_key : nullptr);
     }
 
-    if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) {
+    if (url.starts_with("http://") || url.starts_with("https://")) {
       if (err) *err = "remote http(s) image URLs are disabled in local mode; send base64 data: URLs";
       return false;
     }
@@ -1638,7 +1638,7 @@ bool VisionEncoder::prepare_json_block(const json::Value& block, bool allow_loca
       if (err) *err = "local file image paths are not allowed over HTTP; send base64 data: URLs";
       return false;
     }
-    std::string path = url.rfind("file://", 0) == 0 ? url.substr(7) : url;
+    std::string path = url.starts_with("file://") ? url.substr(7) : url;
     std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) {
       if (err) *err = "cannot read image file: " + path;

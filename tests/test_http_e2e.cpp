@@ -776,7 +776,7 @@ void test_routes_and_verbs(const tok::Tokenizer& tk) {
       CHECK(r1.body.empty());
       CHECK(read_resp(fd, buf, r2, true));
       CHECK_EQ(r2.status, 200);
-      CHECK(r2.headers.rfind("HTTP/1.1 200 OK", 0) == 0);
+      CHECK(r2.headers.starts_with("HTTP/1.1 200 OK"));
       auto mj = json::parse_or_null(r2.body);
       CHECK_EQ(mj["object"].str(), std::string("list"));
       CHECK_EQ(mj["data"][0]["id"].str(), std::string("route-model"));
@@ -1056,7 +1056,7 @@ void test_routes_and_verbs(const tok::Tokenizer& tk) {
     CHECK(lower_copy(r1.headers).find("www-authenticate: bearer") != std::string::npos);
     CHECK(read_resp(fd, buf, r2, false));
     CHECK_EQ(r2.status, 200);
-    CHECK(r2.headers.rfind("HTTP/1.1 200 OK", 0) == 0);
+    CHECK(r2.headers.starts_with("HTTP/1.1 200 OK"));
     ::close(fd);
 
     srv.stop();
@@ -1451,7 +1451,7 @@ void test_chat_streaming_and_protocol(const tok::Tokenizer& tk) {
     CHECK(content.find("DSML") == std::string::npos);
     CHECK(tc_delta.is_array() && tc_delta.size() == 1);
     CHECK_EQ(tc_delta[0]["index"].as_int(), 0);
-    CHECK(tc_delta[0]["id"].str().rfind("call_", 0) == 0);
+    CHECK(tc_delta[0]["id"].str().starts_with("call_"));
     CHECK_EQ(tc_delta[0]["type"].str(), std::string("function"));
     CHECK_EQ(tc_delta[0]["function"]["name"].str(), std::string("get_weather"));
     CHECK_EQ(tc_delta[0]["function"]["arguments"].str(), std::string("{\"city\": \"Paris\", \"days\": 3}"));
@@ -2471,15 +2471,14 @@ void test_http10_and_http11_sse_framing(const tok::Tokenizer& tk) {
     CHECK(raw_body.find("\r\n") == std::string::npos);
     CHECK(raw_body.find("0\r\n\r\n") == std::string::npos);
     const std::string done_tail = "data: [DONE]\n\n";
-    CHECK(raw_body.size() >= done_tail.size() &&
-          raw_body.compare(raw_body.size() - done_tail.size(), done_tail.size(), done_tail) == 0);
+    CHECK(raw_body.ends_with(done_tail));
     size_t pos = 0;
     while (pos < raw_body.size()) {
       size_t end = raw_body.find("\n\n", pos);
       CHECK(end != std::string::npos);
       if (end == std::string::npos) break;
       std::string frame = raw_body.substr(pos, end - pos);
-      bool ok_frame = (frame.rfind("data: ", 0) == 0) || (allow_keepalive && frame == ": keepalive");
+      bool ok_frame = frame.starts_with("data: ") || (allow_keepalive && frame == ": keepalive");
       CHECK(ok_frame);
       pos = end + 2;
     }
@@ -2510,7 +2509,7 @@ void test_http10_and_http11_sse_framing(const tok::Tokenizer& tk) {
       bool eof = false;
       CHECK(send_raw_until_eof(port, raw_req, hdrs, raw_body, eof));
       CHECK(eof);
-      CHECK(hdrs.rfind("HTTP/1.0 200 OK\r\n", 0) == 0);
+      CHECK(hdrs.starts_with("HTTP/1.0 200 OK\r\n"));
       std::string lh = lower_copy(hdrs);
       CHECK(lh.find("content-type: text/event-stream") != std::string::npos);
       CHECK(lh.find("transfer-encoding") == std::string::npos);
@@ -2545,7 +2544,7 @@ void test_http10_and_http11_sse_framing(const tok::Tokenizer& tk) {
     bool eof = false;
     CHECK(send_raw_until_eof(port, raw_req, hdrs, raw_body, eof));
     CHECK(eof);
-    CHECK(hdrs.rfind("HTTP/1.0 200 OK\r\n", 0) == 0);
+    CHECK(hdrs.starts_with("HTTP/1.0 200 OK\r\n"));
     std::string lh = lower_copy(hdrs);
     CHECK(lh.find("transfer-encoding") == std::string::npos);
     CHECK(lh.find("connection: close") != std::string::npos);
@@ -2571,14 +2570,13 @@ void test_http10_and_http11_sse_framing(const tok::Tokenizer& tk) {
     bool eof = false;
     CHECK(send_raw_until_eof(port, raw_req, hdrs, raw_body, eof));
     CHECK(eof);
-    CHECK(hdrs.rfind("HTTP/1.1 200 OK\r\n", 0) == 0);
+    CHECK(hdrs.starts_with("HTTP/1.1 200 OK\r\n"));
     std::string lh = lower_copy(hdrs);
     CHECK(lh.find("transfer-encoding: chunked") != std::string::npos);
     CHECK(lh.find("connection: close") != std::string::npos);
     CHECK(raw_body.find("\r\ndata: ") != std::string::npos);
     const std::string term = "0\r\n\r\n";
-    CHECK(raw_body.size() >= term.size() &&
-          raw_body.compare(raw_body.size() - term.size(), term.size(), term) == 0);
+    CHECK(raw_body.ends_with(term));
 
     // Keep-alive reuse: HTTP/1.1 chunked SSE stream followed by GET /health on the same socket
     int fd = connect_to(port);
@@ -2627,7 +2625,7 @@ void test_http10_and_http11_sse_framing(const tok::Tokenizer& tk) {
     bool eof = false;
     CHECK(send_raw_until_eof(ksrv.port(), raw_req, hdrs, raw_body, eof));
     CHECK(eof);
-    CHECK(hdrs.rfind("HTTP/1.0 200 OK\r\n", 0) == 0);
+    CHECK(hdrs.starts_with("HTTP/1.0 200 OK\r\n"));
     CHECK(lower_copy(hdrs).find("transfer-encoding") == std::string::npos);
     CHECK(raw_body.find(": keepalive\n\n") != std::string::npos);
     check_unchunked_sse_body(raw_body, true);

@@ -34,7 +34,7 @@ inline std::string find_split1_in_dir(const std::string& dir) {
   std::vector<std::string> split1, any, any_engram;
   while (dirent* ent = readdir(d)) {
     std::string n = ent->d_name;
-    if (n.size() < 6 || n.substr(n.size() - 5) != ".gguf") continue;
+    if (n.size() < 6 || !n.ends_with(".gguf")) continue;
     if (n.find("-00001-of-") != std::string::npos) split1.push_back(n);
     else if (n.find("mmproj") == std::string::npos && n.find("DSpark") == std::string::npos &&
              n.find("dspark") == std::string::npos) {
@@ -126,7 +126,7 @@ inline std::string find_engram_in_dir(const std::string& dir, const std::string&
   std::vector<std::string> hits;
   while (dirent* ent = readdir(d)) {
     std::string n = ent->d_name;
-    if (n == skip_name || n.size() < 6 || n.substr(n.size() - 5) != ".gguf") continue;
+    if (n == skip_name || n.size() < 6 || !n.ends_with(".gguf")) continue;
     std::string lo = n;
     for (char& c : lo) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
     if (lo.find("engram") != std::string::npos && lo.find("-0000") == std::string::npos) hits.push_back(n);
@@ -183,7 +183,7 @@ inline std::string find_mmproj_in_dir(const std::string& dir) {
     std::string n = ent->d_name;
     std::string nl = n;
     for (char& c : nl) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-    if (nl.size() > 5 && nl.substr(nl.size() - 5) == ".gguf" && nl.find("mmproj") != std::string::npos) {
+    if (nl.size() > 5 && nl.ends_with(".gguf") && nl.find("mmproj") != std::string::npos) {
       cands.push_back(n);
     }
   }

@@ -2458,7 +2458,7 @@ bool extract_inline_image_bytes(const Value& block, size_t max_bytes, std::vecto
       }
       return true;
     }
-    if (url.rfind("data:", 0) == 0) {
+    if (url.starts_with("data:")) {
       const std::string_view url_sv(url);
       const size_t comma = url_sv.find(',');
       if (comma == std::string_view::npos || url_sv.substr(0, comma).find(";base64") == std::string_view::npos) {
@@ -2483,7 +2483,7 @@ bool extract_inline_image_bytes(const Value& block, size_t max_bytes, std::vecto
       }
       return true;
     }
-    if (url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0) {
+    if (url.starts_with("http://") || url.starts_with("https://")) {
       if (err) *err = "remote http(s) image URLs are disabled in local mode; send base64 data: URLs or width/height";
       return false;
     }
