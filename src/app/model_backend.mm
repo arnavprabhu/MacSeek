@@ -6,6 +6,7 @@
 
 #include "core/env.hpp"
 #include "core/timer.hpp"
+#include "model/spec_gate.hpp"
 #include "model/telemetry.hpp"
 #include "sample/sampling.hpp"
 #include "store/engram.hpp"
@@ -559,6 +560,12 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   Finish fin = Finish::Length;
   int32_t next_gpu_tok = first_tok;
   const bool use_spec = gpu_greedy && spec_k_ >= 2 && (bool)drafter_;
+  // Opt-in adaptive speculative gating (MACSEEK_SPEC_ADAPT=1, default off): K only pays off when the drafter's
+  // acceptance is high. Measure a short K=1 decode baseline after the cold first step (MACSEEK_SPEC_ADAPT_WARM
+  // timed samples; 0 disables gating), then keep spec only while the rolling window of recent spec verify steps
+  // is not clearly slower in ms/token than that baseline. The next request starts from a fresh gate.
+  ds41::SpecGate spec_gate(ds41::SpecGate::config_from_env());
+  bool spec_enabled = use_spec;
   if (use_spec) {
     const size_t ckpt_pos = (cut > 0 && cut <= prompt.size()) ? cut : prompt.size();
     drafter_->sync_prompt(prompt.data(), prompt.size(), ckpt_pos);
@@ -602,23 +609,31 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
       hist_.push_back(t);
       context_used_.store(hist_.size(), std::memory_order_relaxed);
       sampler_.observe_token(t, evicted_rep_tok);
-    } else if (use_spec) {
+    } else if (use_spec && spec_enabled) {
       drafter_->observe_one(t, true, last_m);
       int32_t in_buf[8], out_buf[8];
       float pred_p[8], out_m[8];
       int tier = 0;
-      int k = drafter_->propose(t, in_buf, tier, pred_p);
-      k = std::min(k, max_ctx_ - 1 - (int)hist_.size());
-      k = std::min(k, max_tokens - (int)gen.size());
-      for (int j = 1; j < k; j++) if (tok_.is_eog(in_buf[j])) { k = j; break; }
+      int k = 1;
+      if (spec_gate.warming()) {
+        // Forced K=1 warm-up step: measures the real decode ms/token on this machine.
+      } else {
+        k = drafter_->propose(t, in_buf, tier, pred_p);
+        k = std::min(k, max_ctx_ - 1 - (int)hist_.size());
+        k = std::min(k, max_tokens - (int)gen.size());
+        for (int j = 1; j < k; j++) if (tok_.is_eog(in_buf[j])) { k = j; break; }
+      }
       Timer tstep;
       if (k <= 1) {
+        const bool cold_step = decode_steps_done == 0;
         next_gpu_tok = m_->decode(t);
         decode_steps_done++;
         hist_.push_back(t);
         context_used_.store(hist_.size(), std::memory_order_relaxed);
         last_m = m_->last_margin();
         drafter_->record_step(1, 1, tstep.ms(), 0);
+        // Helper only accumulates during warm-up; post-warm k<=1 fallbacks are ignored.
+        spec_gate.record_k1_step(tstep.ms(), cold_step);
       } else {
         float reach[8];
         reach[0] = 1.0f;
@@ -634,6 +649,17 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
           spec_steps_ = spec_steps;
           drafts_prop_ = drafts_prop;
           drafts_acc_ = drafts_acc;
+        }
+        const ds41::SpecGateDecision gate_decision = spec_gate.record_spec_step(tstep.ms(), keep);
+        if (gate_decision.disable) {
+          spec_enabled = false;
+          {
+            std::lock_guard<std::mutex> g(smu_);
+            spec_active_ = false;
+          }
+          fprintf(stderr,
+                  "serve: spec adapt: disabled for this request (%.1f ms/tok vs decode baseline %.1f ms/tok, %d spec steps)\n",
+                  gate_decision.window_ms_per_tok, gate_decision.baseline_ms_per_tok, spec_steps);
         }
         for (int j = 0; j < keep; j++) hist_.push_back(in_buf[j]);
         context_used_.store(hist_.size(), std::memory_order_relaxed);

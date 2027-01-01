@@ -1583,11 +1583,21 @@ void Server::stop() {
     stopping_ = true;
     return;
   }
+  std::vector<int> pending_to_close;
   {
     std::lock_guard<std::mutex> plk(pool_mu_);
     stopping_ = true;
-    for (int fd : active_fds_) ::shutdown(fd, SHUT_RDWR);
+    // Half-close reads so blocked request readers wake, while keeping the write side open so active SSE
+    // streams can emit their final server_shutdown + [DONE] frames.
+    for (int fd : active_fds_) ::shutdown(fd, SHUT_RD);
+    while (!pending_fds_.empty()) {
+      int fd = pending_fds_.front();
+      pending_fds_.pop_front();
+      active_fds_.erase(fd);
+      pending_to_close.push_back(fd);
+    }
   }
+  for (int fd : pending_to_close) ::close(fd);
   pool_cv_.notify_all();
   if (wake_pipe_[1] >= 0) {
     char b = 1;
@@ -1600,19 +1610,19 @@ void Server::stop() {
     ::close(listen_fd_);
     listen_fd_ = -1;
   }
+  // Keep the write side open briefly so active SSE streams can flush their final shutdown event, but bound
+  // teardown for stalled/slow clients by forcing SHUT_RDWR once the grace period expires.
+  {
+    constexpr auto kShutdownWriteGrace = std::chrono::milliseconds(250);
+    const auto deadline = SteadyClock::now() + kShutdownWriteGrace;
+    std::unique_lock<std::mutex> plk(pool_mu_);
+    pool_cv_.wait_until(plk, deadline, [&] { return active_fds_.empty(); });
+    for (int fd : active_fds_) ::shutdown(fd, SHUT_RDWR);
+  }
   for (auto& w : workers_) {
     if (w.joinable()) w.join();
   }
   workers_.clear();
-  {
-    std::lock_guard<std::mutex> plk(pool_mu_);
-    while (!pending_fds_.empty()) {
-      int fd = pending_fds_.front();
-      pending_fds_.pop_front();
-      active_fds_.erase(fd);
-      ::close(fd);
-    }
-  }
 }
 
 void Server::wait() {
@@ -1656,6 +1666,7 @@ void Server::close_client_fd(int fd) {
     std::lock_guard<std::mutex> plk(pool_mu_);
     active_fds_.erase(fd);
   }
+  pool_cv_.notify_all();
   ::close(fd);
 }
 
@@ -3060,16 +3071,23 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
   }
 
   bool skipped = false;
+  bool shutdown_aborted = false;
   Finish fin = Finish::Cancelled;
   GenStats stats;
   GenError gen_err;
   {
     std::lock_guard<std::mutex> lk(gen_mu_);
-    if (stopping_.load(std::memory_order_relaxed) || (stream && !sse.ok())) {
+    if (stopping_.load(std::memory_order_relaxed)) {
+      skipped = true;
+      shutdown_aborted = true;
+    } else if (stream && !sse.ok()) {
       skipped = true;
     } else {
       fin = be_.generate(ids, gp, [&](int32_t tok) {
-        if (stopping_.load(std::memory_order_relaxed)) return false;
+        if (stopping_.load(std::memory_order_relaxed)) {
+          shutdown_aborted = true;
+          return false;
+        }
         if (tok_.is_eog(tok)) return true;  // do not render EOS; backend returns Stop
         n_gen++;
         bool go = ts.push(tok);
@@ -3081,7 +3099,15 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
       if (fin == Finish::Error) gen_err = be_.last_error();
     }
   }
-  if (skipped) return stream ? sse.end() : false;
+  if (skipped) {
+    if (stream) {
+      if (shutdown_aborted && sse.ok()) {
+        sse.event(error_json("server shutting down", "server_error", "server_shutdown"));
+      }
+      return sse.end();
+    }
+    return false;
+  }
   if (fin == Finish::Error) {
     int status = 500;
     std::string payload = format_gen_error(gen_err, status);
@@ -3090,6 +3116,15 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
       return sse.end();
     }
     return send_response(fd, status, payload, keep_alive, cors_hdrs, wto);
+  }
+  if (shutdown_aborted || (fin == Finish::Cancelled && !ts.stopped && stopping_.load(std::memory_order_relaxed))) {
+    if (stream) {
+      if (sse.ok()) {
+        sse.event(error_json("server shutting down", "server_error", "server_shutdown"));
+      }
+      return sse.end();
+    }
+    return false;
   }
   if (stream && !sse.ok()) return sse.end();
   ts.finish();
@@ -3340,6 +3375,7 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
   std::vector<PromptResult> results;
   if (!stream) results.reserve(prompts.size());
   bool aborted = false;
+  bool shutdown_aborted = false;
   bool has_error = false;
   GenStats total_stats;
   GenError gen_err;
@@ -3348,7 +3384,12 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
   {
     std::lock_guard<std::mutex> lk(gen_mu_);
     for (size_t i = 0; i < prompts.size(); ++i) {
-      if (stopping_.load(std::memory_order_relaxed) || (stream && !sse.ok())) {
+      if (stopping_.load(std::memory_order_relaxed)) {
+        aborted = true;
+        shutdown_aborted = true;
+        break;
+      }
+      if (stream && !sse.ok()) {
         aborted = true;
         break;
       }
@@ -3363,7 +3404,10 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
         }
       };
       Finish fin = be_.generate(ids, gp, [&](int32_t tok) {
-        if (stopping_.load(std::memory_order_relaxed)) return false;
+        if (stopping_.load(std::memory_order_relaxed)) {
+          shutdown_aborted = true;
+          return false;
+        }
         if (tok_.is_eog(tok)) return true;
         total_completion_tokens++;
         bool go = ts.push(tok);
@@ -3382,6 +3426,11 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
       if (fin == Finish::Error) {
         gen_err = be_.last_error();
         has_error = true;
+        break;
+      }
+      if (shutdown_aborted || (fin == Finish::Cancelled && !ts.stopped && stopping_.load(std::memory_order_relaxed))) {
+        shutdown_aborted = true;
+        aborted = true;
         break;
       }
       if (stream && !sse.ok()) {
@@ -3405,7 +3454,10 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
         results.push_back({std::move(ts.text), fin});
       }
       if (stopping_.load(std::memory_order_relaxed)) {
-        if (i + 1 < prompts.size()) aborted = true;
+        if (i + 1 < prompts.size()) {
+          aborted = true;
+          shutdown_aborted = true;
+        }
         break;
       }
     }
@@ -3419,7 +3471,15 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
     }
     return send_response(fd, status, payload, keep_alive, cors_hdrs, wto);
   }
-  if (aborted) return stream ? sse.end() : false;
+  if (aborted) {
+    if (stream) {
+      if (shutdown_aborted && sse.ok()) {
+        sse.event(error_json("server shutting down", "server_error", "server_shutdown"));
+      }
+      return sse.end();
+    }
+    return false;
+  }
   if (stream) {
     if (include_usage) {
       Value u = Value::object();
