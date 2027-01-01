@@ -416,6 +416,8 @@ bool read_headers(int fd, std::string& buf, HttpRequest& rq, size_t& content_len
   int cl_count = 0;
   int te_count = 0;
   int host_count = 0;
+  int origin_count = 0;
+  int auth_count = 0;
   std::string cl_val;
   std::string te_val;
   while (pos < head.size()) {
@@ -447,11 +449,31 @@ bool read_headers(int fd, std::string& buf, HttpRequest& rq, size_t& content_len
       te_val = val;
     } else if (name == "host") {
       host_count++;
+    } else if (name == "origin") {
+      origin_count++;
+    } else if (name == "authorization") {
+      auth_count++;
     }
-    rq.headers[std::move(name)] = std::move(val);
+    if (name == "connection") {
+      auto it = rq.headers.find(name);
+      if (it == rq.headers.end()) {
+        rq.headers.emplace(std::move(name), std::move(val));
+      } else if (!val.empty()) {
+        if (!it->second.empty()) it->second += ", ";
+        it->second += val;
+      }
+    } else {
+      rq.headers[std::move(name)] = std::move(val);
+    }
   }
   if (host_count > 1) {
     return fail(400, ReadError::BadRequest, "duplicate Host header");
+  }
+  if (origin_count > 1) {
+    return fail(400, ReadError::BadRequest, "duplicate Origin header");
+  }
+  if (auth_count > 1) {
+    return fail(400, ReadError::BadRequest, "duplicate Authorization header");
   }
   if (cl_count > 1) {
     return fail(400, ReadError::BadRequest, "duplicate Content-Length header");
@@ -1807,6 +1829,32 @@ static RouteKind classify_route(std::string_view path) {
   return RouteKind::NotFound;
 }
 
+struct ConnectionTokens {
+  bool close = false;
+  bool keep_alive = false;
+};
+
+// RFC 9110 §7.6.1: Connection is a comma-separated list of case-insensitive tokens.
+static ConnectionTokens parse_connection_header(std::string_view value) {
+  ConnectionTokens out;
+  size_t pos = 0;
+  while (pos <= value.size()) {
+    size_t comma = value.find(',', pos);
+    std::string_view seg = (comma == std::string_view::npos) ? value.substr(pos) : value.substr(pos, comma - pos);
+    std::string_view tok = trim_ows(seg);
+    if (!tok.empty()) {
+      if (iequals_ascii(tok, "close")) {
+        out.close = true;
+      } else if (iequals_ascii(tok, "keep-alive")) {
+        out.keep_alive = true;
+      }
+    }
+    if (comma == std::string_view::npos) break;
+    pos = comma + 1;
+  }
+  return out;
+}
+
 void Server::serve_conn(int fd) {
   std::string buf;
   bool first_req = true;
@@ -1846,8 +1894,8 @@ void Server::serve_conn(int fd) {
       return;
     }
     first_req = false;
-    std::string conn = lower(rq.header("connection"));
-    bool keep_alive = rq.version == "HTTP/1.1" ? conn != "close" : conn == "keep-alive";
+    const ConnectionTokens conn = parse_connection_header(rq.header("connection"));
+    bool keep_alive = (rq.version == "HTTP/1.1") ? !conn.close : (conn.keep_alive && !conn.close);
     if (keep_alive) {
       std::lock_guard<std::mutex> lk(pool_mu_);
       if (!pending_fds_.empty()) keep_alive = false;
@@ -1971,7 +2019,23 @@ void Server::serve_conn(int fd) {
       continue;
     }
 
-    // Authenticated POST to a known body-accepting endpoint
+    // Authenticated POST to a known body-accepting endpoint: validate Origin and Content-Type
+    // before buffering any request body (check Origin first so cross-origin non-JSON gets 403).
+    if (!request_origin_allowed(rq, bound_host_, port_, cfg_.cors_origins)) {
+      const bool ka = keep_alive && !has_unread_body;
+      if (!send_response(fd, 403, error_json("origin not allowed"), ka, cors_hdrs, wto) || !ka) {
+        return;
+      }
+      continue;
+    }
+    if (!is_json_content_type(rq.header("content-type"))) {
+      const bool ka = keep_alive && !has_unread_body;
+      if (!send_response(fd, 415, error_json("Content-Type must be application/json"), ka, cors_hdrs, wto) || !ka) {
+        return;
+      }
+      continue;
+    }
+
     if (!read_body(fd, buf, rq, content_length, cfg_.max_body_bytes, &err, &status, rt, &err_kind)) {
       send_read_error(cors_hdrs);
       return;
