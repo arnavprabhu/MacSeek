@@ -2783,8 +2783,28 @@ function setSettingsOpen(open) {
   else m.classList.toggle("nosettings", !open);
   $("#togglesettings").setAttribute("aria-expanded", String(open));
 }
+function isZoomModalOpen() {
+  const zModal = $("#zoom-modal");
+  return Boolean(zModal && (zModal.open || (typeof zModal.getAttribute === "function" && zModal.getAttribute("open") !== null) || (zModal.classList && zModal.classList.contains("show"))));
+}
+function isEditableTarget(el) {
+  if (!el || typeof el !== "object") return false;
+  if (el.isContentEditable) return true;
+  const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
 mobileMQ.addEventListener("change", () => { setSettingsOpen(!mobileMQ.matches); renderBudget(); autosize(); });
 $("#togglesettings").addEventListener("click", () => setSettingsOpen(!settingsOpen));
+const skipLink = $(".skip-link");
+if (skipLink) {
+  skipLink.addEventListener("click", (e) => {
+    e.preventDefault();
+    if (isZoomModalOpen()) return;
+    if (mobileMQ.matches && settingsOpen) setSettingsOpen(false);
+    const inp = $("#input");
+    if (inp && typeof inp.focus === "function") inp.focus();
+  });
+}
 const sidebarTabList = $("#sidebar-tabs");
 const sidebarTabs = [...document.querySelectorAll("#sidebar-tabs button[role='tab']")];
 function setSidebarTab(tab, moveFocus = false) {
@@ -5074,7 +5094,8 @@ document.addEventListener("keydown", (e) => {
       }
     }
   }
-  if (!busy && e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && (e.key.toLowerCase() === "n" || e.code === "KeyN")) {
+  if (!busy && !e.isComposing && e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && ((e.key && e.key.toLowerCase() === "n") || e.code === "KeyN")) {
+    if (isZoomModalOpen() || isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
     e.preventDefault();
     newchat.click();
   }
