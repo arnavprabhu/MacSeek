@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -236,6 +237,7 @@ bool run_vision_pipeline(size_t count, size_t lookahead_depth, PrepareFn&& prepa
     bool ok = false;
     PreparedT value{};
     std::string err;
+    const char* fallback_err = nullptr;
     bool over_budget = false;
   };
 
@@ -256,9 +258,31 @@ bool run_vision_pipeline(size_t count, size_t lookahead_depth, PrepareFn&& prepa
 
       Slot slot;
       slot.index = i;
-      slot.ok = prepare_fn(i, slot.value, slot.err, slot.over_budget);
+      try {
+        slot.ok = prepare_fn(i, slot.value, slot.err, slot.over_budget);
+      } catch (const std::exception& e) {
+        slot.ok = false;
+        slot.over_budget = false;
+        slot.fallback_err = "vision pipeline producer failed with exception";
+        try {
+          const char* what = e.what();
+          slot.err = (what && *what) ? std::string("vision pipeline producer failed: ") + what
+                                     : std::string(slot.fallback_err);
+        } catch (...) {
+          slot.err.clear();
+        }
+      } catch (...) {
+        slot.ok = false;
+        slot.over_budget = false;
+        slot.fallback_err = "vision pipeline producer failed with unknown exception";
+        try {
+          slot.err = slot.fallback_err;
+        } catch (...) {
+          slot.err.clear();
+        }
+      }
 
-      {
+      try {
         std::lock_guard<std::mutex> lk(mu);
         if (cancelled) break;
         const bool failed = !slot.ok;
@@ -268,6 +292,8 @@ bool run_vision_pipeline(size_t count, size_t lookahead_depth, PrepareFn&& prepa
           producer_done = true;
           break;
         }
+      } catch (...) {
+        break;
       }
     }
     {
@@ -310,7 +336,13 @@ bool run_vision_pipeline(size_t count, size_t lookahead_depth, PrepareFn&& prepa
     }
 
     if (!slot.ok) {
-      if (err) *err = std::move(slot.err);
+      if (err) {
+        if (!slot.err.empty() || !slot.fallback_err) {
+          *err = std::move(slot.err);
+        } else {
+          *err = slot.fallback_err;
+        }
+      }
       if (over_budget) *over_budget = slot.over_budget;
       return false;
     }
