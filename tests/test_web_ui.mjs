@@ -5690,6 +5690,44 @@ test("mobile Escape closes the settings drawer and focuses #togglesettings while
   assert.equal(aborted, true, "Escape with no dialog/drawer open should abort generation");
 });
 
+test("desktop .msg role column scales with rem units and guards .msg .who against overflow across desktop and mobile", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(styleMatch, "Expected <style> block");
+  const css = styleMatch[1];
+
+  // Desktop .msg uses clamp(112px, 7rem, 192px) for the role column so it stays 112px at 100% and scales cleanly up to 192px.
+  const msgRule = css.match(/\.msg\s*\{[^}]*\}/);
+  assert.ok(msgRule, "Expected desktop .msg rule");
+  assert.match(
+    msgRule[0],
+    /grid-template-columns:\s*clamp\(112px,\s*7rem,\s*192px\)\s+minmax\(0,\s*1fr\);/,
+    "Desktop .msg must use clamp(112px, 7rem, 192px) minmax(0, 1fr)"
+  );
+
+  // Desktop .msg .who includes min-width: 0 and overflow-wrap: anywhere to prevent divider crossing / body overlap.
+  const whoRule = css.match(/\.msg\s+\.who\s*\{[^}]*\}/);
+  assert.ok(whoRule, "Expected desktop .msg .who rule");
+  assert.match(whoRule[0], /\bmin-width:\s*0;/, ".msg .who must set min-width: 0");
+  assert.match(whoRule[0], /\boverflow-wrap:\s*anywhere;/, ".msg .who must set overflow-wrap: anywhere");
+
+  // Preserve role contrast/shading and forced-colors rules.
+  assert.match(css, /\.msg\.user\s+\.who\s*\{\s*background:\s*var\(--ink\);\s*color:\s*var\(--paper\);\s*\}/);
+  assert.match(css, /\.msg\.tool\s+\.who\s*\{\s*background:\s*var\(--code-bg\);\s*color:\s*var\(--ink\);\s*\}/);
+  const forcedMatch = css.match(/@media\s*\(forced-colors:\s*active\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(forcedMatch && forcedMatch[1].includes(".msg.user .who"), "Expected forced-colors .msg.user .who rule to remain intact");
+
+  // Mobile @media (max-width: 860px) preserves single-column stacking and adds flex-wrap: wrap on .msg .who.
+  const mobileMatch = css.match(/@media\s*\(max-width:\s*860px\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(mobileMatch, "Expected @media (max-width: 860px) block");
+  const mobileBlock = mobileMatch[1];
+  assert.match(mobileBlock, /\.msg\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\);\s*\}/);
+  const mobileWho = mobileBlock.match(/\.msg\s+\.who\s*\{[^}]*\}/);
+  assert.ok(mobileWho, "Expected mobile .msg .who rule");
+  assert.match(mobileWho[0], /\bflex-direction:\s*row;/, "Mobile .msg .who must keep row header layout");
+  assert.match(mobileWho[0], /\bflex-wrap:\s*wrap;/, "Mobile .msg .who must set flex-wrap: wrap");
+});
+
 test("hidden #api-curl defers serialization and timers across collapsed sidebar, Engine tab, and hidden document, then flushes on reveal", () => {
   const h = createHarness([{ role: "user", content: "Initial message" }]);
   const curlEl = h.byId.get("api-curl");
