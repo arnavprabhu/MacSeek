@@ -330,17 +330,33 @@ class MockElement extends MockNode {
 function makeMockIndexedDB(opts = {}) {
   const stores = new Map();
   const pendingOpenResolvers = [];
+  const txLog = [];
   let putError = opts.putError || null;
   let openError = opts.openError || null;
   let maxPutBytes = opts.maxPutBytes || 0;
   const deferOpen = Boolean(opts.deferOpen);
-  if (opts.initialData !== undefined) {
+  if (opts.initialData !== undefined || opts.initialEntries !== undefined) {
     const m = new Map();
-    m.set("active", opts.initialData);
+    if (opts.initialData !== undefined) m.set("active", opts.initialData);
+    if (opts.initialEntries) {
+      for (const [k, v] of Object.entries(opts.initialEntries)) m.set(k, v);
+    }
     stores.set("transcripts", m);
   }
   const api = {
     stores,
+    txLog,
+    getPutStats() {
+      const puts = [];
+      const deletes = [];
+      let totalPutBytes = 0;
+      for (const t of txLog) {
+        for (const p of t.puts) { puts.push(p); totalPutBytes += p.bytes; }
+        for (const d of t.deletes) deletes.push(d);
+      }
+      return { txCount: txLog.length, putCount: puts.length, puts, deletes, totalPutBytes };
+    },
+    resetPutStats() { txLog.length = 0; },
     setPutError(err) { putError = err; },
     setMaxPutBytes(n) { maxPutBytes = n; },
     setOpenError(err) { openError = err; },
@@ -359,41 +375,98 @@ function makeMockIndexedDB(opts = {}) {
           const db = {
             objectStoreNames: { contains: (n) => stores.has(n) },
             createObjectStore: (n) => { if (!stores.has(n)) stores.set(n, new Map()); },
-            transaction: (storeName) => {
+            transaction: (storeName, mode = "readonly") => {
               const map = stores.get(storeName) || new Map();
               stores.set(storeName, map);
+              const isWrite = mode === "readwrite";
+              const staged = isWrite ? new Map(map) : null;
+              const txRecord = isWrite ? { puts: [], deletes: [], totalPutBytes: 0 } : null;
+              let pendingOps = 0;
+              let failed = false;
+              let finalized = false;
               const tx = { oncomplete: null, onerror: null, onabort: null, error: null };
+              const finalizeIfDone = () => {
+                if (finalized || failed || pendingOps > 0) return;
+                finalized = true;
+                if (isWrite) {
+                  if (maxPutBytes > 0) {
+                    let totalBytes = 0;
+                    for (const v of staged.values()) totalBytes += JSON.stringify(v).length;
+                    if (totalBytes > maxPutBytes) {
+                      const qErr = new Error("QuotaExceededError");
+                      qErr.name = "QuotaExceededError";
+                      tx.error = qErr;
+                      failed = true;
+                      if (tx.onerror) tx.onerror();
+                      else if (tx.onabort) tx.onabort();
+                      return;
+                    }
+                  }
+                  map.clear();
+                  for (const [k, v] of staged.entries()) map.set(k, v);
+                  txLog.push(txRecord);
+                }
+                if (tx.oncomplete) tx.oncomplete();
+              };
+              const scheduleOp = (fn) => {
+                pendingOps++;
+                queueMicrotask(() => {
+                  try {
+                    if (!failed) fn();
+                  } finally {
+                    pendingOps--;
+                    finalizeIfDone();
+                  }
+                });
+              };
               tx.objectStore = () => ({
                 get: (key) => {
                   const greq = { result: undefined, error: null, onsuccess: null, onerror: null };
-                  queueMicrotask(() => {
-                    greq.result = map.get(key);
+                  scheduleOp(() => {
+                    const src = staged || map;
+                    const raw = src.get(key);
+                    greq.result = raw !== undefined ? JSON.parse(JSON.stringify(raw)) : undefined;
                     if (greq.onsuccess) greq.onsuccess();
                   });
                   return greq;
                 },
+                getAllKeys: () => {
+                  const kreq = { result: [], error: null, onsuccess: null, onerror: null };
+                  scheduleOp(() => {
+                    const src = staged || map;
+                    kreq.result = Array.from(src.keys());
+                    if (kreq.onsuccess) kreq.onsuccess();
+                  });
+                  return kreq;
+                },
                 put: (val, key) => {
-                  const preq = { error: null, onerror: null };
-                  queueMicrotask(() => {
+                  const preq = { result: key, error: null, onsuccess: null, onerror: null };
+                  scheduleOp(() => {
                     if (putError) {
+                      failed = true;
                       preq.error = putError;
                       tx.error = putError;
                       if (preq.onerror) preq.onerror();
+                      else if (tx.onerror) tx.onerror();
                       return;
                     }
                     const serialized = JSON.stringify(val);
-                    if (maxPutBytes > 0 && serialized.length > maxPutBytes) {
-                      const qErr = new Error("QuotaExceededError");
-                      qErr.name = "QuotaExceededError";
-                      preq.error = qErr;
-                      tx.error = qErr;
-                      if (preq.onerror) preq.onerror();
-                      return;
-                    }
-                    map.set(key, JSON.parse(serialized));
-                    if (tx.oncomplete) tx.oncomplete();
+                    const bytes = Buffer.byteLength(serialized, "utf8");
+                    txRecord.puts.push({ key, bytes });
+                    txRecord.totalPutBytes += bytes;
+                    staged.set(key, JSON.parse(serialized));
+                    if (preq.onsuccess) preq.onsuccess();
                   });
                   return preq;
+                },
+                delete: (key) => {
+                  const dreq = { result: undefined, error: null, onsuccess: null, onerror: null };
+                  scheduleOp(() => {
+                    staged.delete(key);
+                    txRecord.deletes.push(key);
+                    if (dreq.onsuccess) dreq.onsuccess();
+                  });
+                  return dreq;
                 },
               });
               return tx;
@@ -410,6 +483,33 @@ function makeMockIndexedDB(opts = {}) {
     },
   };
   return api;
+}
+
+function readMockV3Tree(idb) {
+  const map = idb.stores.get("transcripts");
+  if (!map) return null;
+  const manifest = map.get("active");
+  if (!manifest || manifest.version !== 3) return manifest || null;
+  const nodes = {};
+  for (const id of manifest.nodeIds) {
+    const rec = map.get("node:" + id);
+    if (!rec) continue;
+    const node = JSON.parse(JSON.stringify(rec));
+    if (Array.isArray(node.images)) {
+      node.images = node.images.map(({ blobId, ...meta }) => {
+        const blob = blobId ? map.get("blob:" + blobId) : null;
+        return Object.assign({}, meta, blob ? { dataUrl: blob.data } : {});
+      });
+    }
+    if (Array.isArray(node.attachments)) {
+      node.attachments = node.attachments.map(({ blobId, ...meta }) => {
+        const blob = blobId ? map.get("blob:" + blobId) : null;
+        return Object.assign({}, meta, blob ? { text: blob.data } : {});
+      });
+    }
+    nodes[id] = node;
+  }
+  return { version: 2, nodes, rootIds: manifest.rootIds, activeLeafId: manifest.activeLeafId };
 }
 
 function createHarness(initialMsgs = [], opts = {}) {
@@ -1522,8 +1622,9 @@ test("legacy localStorage macseek.chat is removed once persisted to IndexedDB ev
   await h.api.getPersistQueue();
 
   assert.equal(h.storage.has("macseek.chat"), false, "Legacy macseek.chat must be removed after IndexedDB persistence");
-  const persisted = idb.stores.get("transcripts").get("active");
-  assert.equal(persisted.version, 2);
+  const manifest = idb.stores.get("transcripts").get("active");
+  assert.equal(manifest.version, 3);
+  const persisted = readMockV3Tree(idb);
   const persistedNodes = Object.values(persisted.nodes);
   assert.deepEqual(persistedNodes.map((n) => [n.role, n.content]), [
     ["user", "Legacy turn"],
@@ -2266,7 +2367,7 @@ test("save() handles IndexedDB QuotaExceededError by stripping raw attachment te
 
   await h.api.save();
   assert.equal(h.api.getStorageState().mode, "idb");
-  const storedTree = idb.stores.get("transcripts").get("active");
+  const storedTree = readMockV3Tree(idb);
   const storedNodes = Object.values(storedTree.nodes);
   assert.equal(storedNodes.length, 1);
   assert.equal(storedNodes[0].attachments[0].name, "big.txt");
@@ -3372,7 +3473,7 @@ test("stripAttachmentTextFromTreeData() on quota fallback updates storageState.b
   }
 
   assert.equal(h.api.getStorageState().mode, "idb");
-  const storedTree = idb.stores.get("transcripts").get("active");
+  const storedTree = readMockV3Tree(idb);
   const expectedCompactBytes = new TextEncoder().encode(JSON.stringify(storedTree)).length;
   assert.equal(h.api.getStorageState().bytes, expectedCompactBytes, "storageState.bytes must match compacted payload");
   for (const raw of serializedPayloads) {
@@ -3923,8 +4024,11 @@ test("JSON export and import round-trip restores branching tree, sibling branche
   assert.equal(activePath[0].content, "First question");
   assert.equal(activePath[1].content, "Answer branch 2");
   // Persisted to IndexedDB
-  const stored = idb.stores.get("transcripts").get("active");
-  assert.equal(stored.activeLeafId, a2.id);
+  const manifest = idb.stores.get("transcripts").get("active");
+  assert.equal(manifest.version, 3);
+  assert.equal(manifest.activeLeafId, a2.id);
+  assert.equal(manifest.nodeIds.length, 4);
+  const stored = readMockV3Tree(idb);
   assert.equal(Object.keys(stored.nodes).length, 4);
 });
 
@@ -4065,7 +4169,7 @@ test("reloaded attachment chips with textOmitted render OMITTED badge and access
   await h1.api.save();
 
   // Simulate reload from IndexedDB where textOmitted: true was stored.
-  const storedTree = idb.stores.get("transcripts").get("active");
+  const storedTree = readMockV3Tree(idb);
   const h2 = createHarness(storedTree);
   const firstMsgHtml = h2.log.children[0].innerHTML;
   assert.ok(firstMsgHtml.includes('class="msg-text-att-chip omitted"'), "Omitted attachment chip should have omitted class");
@@ -5344,8 +5448,10 @@ test("legacy migration compacts oversized attachment text on QuotaExceededError 
   assert.equal(h.byId.get("text-attach-notice").classList.contains("visible"), true);
   assert.ok(h.byId.get("text-attach-notice-text").textContent.includes("STORAGE QUOTA EXCEEDED"));
 
-  const stored = idb.stores.get("transcripts")?.get("active");
-  assert.ok(stored, "Compacted legacy transcript must be persisted in IndexedDB");
+  const manifest = idb.stores.get("transcripts")?.get("active");
+  assert.ok(manifest, "Compacted legacy transcript must be persisted in IndexedDB");
+  assert.equal(manifest.version, 3);
+  const stored = readMockV3Tree(idb);
   const storedNode = Object.values(stored.nodes)[0];
   assert.equal(storedNode.attachments[0].name, "huge.log");
   assert.equal(storedNode.attachments[0].text, undefined);
@@ -5519,14 +5625,14 @@ test("same-length edits to system prompt, tools JSON, schema, and input invalida
 });
 
 test("monotonic persist sequence prevents an earlier save() completion from overwriting newer storageState.bytes", async () => {
-  const puts = [];
+  const writeTxs = [];
   const customIdb = {
     open() {
       const req = { result: null, onupgradeneeded: null, onsuccess: null, onerror: null };
       queueMicrotask(() => {
         req.result = {
           objectStoreNames: { contains: () => true },
-          transaction() {
+          transaction(_storeName, mode = "readonly") {
             const tx = {
               oncomplete: null,
               onerror: null,
@@ -5538,14 +5644,34 @@ test("monotonic persist sequence prevents an earlier save() completion from over
                     queueMicrotask(() => { if (gr.onsuccess) gr.onsuccess(); });
                     return gr;
                   },
-                  put(val) {
+                  getAllKeys() {
+                    const kr = { result: [], onsuccess: null, onerror: null };
+                    queueMicrotask(() => { if (kr.onsuccess) kr.onsuccess(); });
+                    return kr;
+                  },
+                  put(val, key) {
                     const pr = { onsuccess: null, onerror: null };
-                    puts.push({ val, finish: () => { if (pr.onsuccess) pr.onsuccess(); if (tx.oncomplete) tx.oncomplete(); } });
+                    txEntry.puts.push({ key, val, pr });
                     return pr;
+                  },
+                  delete(key) {
+                    const dr = { onsuccess: null, onerror: null };
+                    txEntry.deletes.push({ key, dr });
+                    return dr;
                   },
                 };
               },
             };
+            const txEntry = {
+              puts: [],
+              deletes: [],
+              finish: () => {
+                for (const d of txEntry.deletes) { if (d.dr.onsuccess) d.dr.onsuccess(); }
+                for (const p of txEntry.puts) { if (p.pr.onsuccess) p.pr.onsuccess(); }
+                if (tx.oncomplete) tx.oncomplete();
+              },
+            };
+            if (mode === "readwrite") writeTxs.push(txEntry);
             return tx;
           },
         };
@@ -5572,15 +5698,15 @@ test("monotonic persist sequence prevents an earlier save() completion from over
 
   // Let save #1 complete while save #2 is still pending.
   await new Promise((r) => setImmediate(r));
-  assert.equal(puts.length, 1);
-  puts[0].finish();
+  assert.equal(writeTxs.length, 1);
+  writeTxs[0].finish();
   await p1;
   assert.equal(h.api.getStorageState().bytes, smallBytes, "Stale save #1 must not overwrite newer storageState.bytes");
 
   // Now let save #2 complete.
   await new Promise((r) => setImmediate(r));
-  assert.equal(puts.length, 2);
-  puts[1].finish();
+  assert.equal(writeTxs.length, 2);
+  writeTxs[1].finish();
   await p2;
   assert.equal(h.api.getStorageState().bytes, smallBytes);
 });
@@ -5930,6 +6056,369 @@ test("mobile Escape closes the settings drawer and focuses #togglesettings while
   h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
   await genPromise;
   assert.equal(aborted, true, "Escape with no dialog/drawer open should abort generation");
+});
+
+test("v2-to-v3 IndexedDB hydration migrates on next save() and rehydrates cleanly without leaking blobId", async () => {
+  const imgUrl = "data:image/png;base64," + "A".repeat(4096);
+  const attText = "log line\n".repeat(512);
+  const legacyV2 = {
+    version: 2,
+    rootIds: ["u1"],
+    activeLeafId: "a1",
+    nodes: {
+      u1: {
+        id: "u1",
+        parentId: null,
+        children: ["a1"],
+        lastChildId: "a1",
+        role: "user",
+        content: "Inspect media",
+        images: [{ id: 1, name: "shot.png", type: "image/png", bytes: 3072, width: 100, height: 80, dataUrl: imgUrl }],
+        attachments: [{ name: "trace.log", size: attText.length, text: attText, tokens: 200, exact: true }],
+      },
+      a1: {
+        id: "a1",
+        parentId: "u1",
+        children: [],
+        lastChildId: null,
+        role: "assistant",
+        content: "Looks good",
+      },
+    },
+  };
+
+  const idb = makeMockIndexedDB({ initialData: legacyV2 });
+  const h1 = createHarness([], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // Legacy v2 hydrated cleanly into memory; storage stays v2 until next save().
+  assert.equal(h1.api.getMsgs().length, 2);
+  assert.equal(h1.api.getMsgs()[0].images[0].dataUrl, imgUrl);
+  assert.equal(h1.api.getMsgs()[0].attachments[0].text, attText);
+  assert.equal(idb.stores.get("transcripts").get("active").version, 2);
+
+  // Next save() migrates to v3 manifest + node:* + blob:* records.
+  h1.api.addNode("a1", { role: "user", content: "Follow-up" });
+  await h1.api.save();
+
+  const storeMap = idb.stores.get("transcripts");
+  const manifest = storeMap.get("active");
+  assert.equal(manifest.version, 3);
+  assert.equal(manifest.nodeIds.length, 3);
+  const u1Rec = storeMap.get("node:u1");
+  assert.equal(u1Rec.images[0].dataUrl, undefined, "v3 node record must store blobId, not inline dataUrl");
+  assert.ok(typeof u1Rec.images[0].blobId === "string" && u1Rec.images[0].blobId.length > 0);
+  assert.equal(u1Rec.attachments[0].text, undefined, "v3 node record must store blobId, not inline text");
+  assert.ok(typeof u1Rec.attachments[0].blobId === "string" && u1Rec.attachments[0].blobId.length > 0);
+  assert.equal(storeMap.get("blob:" + u1Rec.images[0].blobId).data, imgUrl);
+  assert.equal(storeMap.get("blob:" + u1Rec.attachments[0].blobId).data, attText);
+
+  // Reload a fresh harness from the v3 store and verify exact in-memory shape without leaked blobId.
+  const h2 = createHarness([], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const msgs = h2.api.getMsgs();
+  assert.equal(msgs.length, 3);
+  assert.equal(msgs[0].images[0].dataUrl, imgUrl);
+  assert.equal(msgs[0].images[0].blobId, undefined, "In-memory image object must not expose internal blobId");
+  assert.equal(msgs[0].attachments[0].text, attText);
+  assert.equal(msgs[0].attachments[0].blobId, undefined, "In-memory attachment object must not expose internal blobId");
+  assert.equal(msgs[2].content, "Follow-up");
+});
+
+test("branch-switch save() clones zero image or attachment bytes both in-session and after v3 reload", async () => {
+  const bigImg = "data:image/png;base64," + "B".repeat(65536);
+  const bigAtt = "C".repeat(65536);
+  const idb = makeMockIndexedDB();
+  const h1 = createHarness([], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+
+  const u1 = h1.api.addNode(null, {
+    role: "user",
+    content: "Compare branches",
+    images: [{ id: 1, name: "big.png", type: "image/png", bytes: 49152, width: 1024, height: 1024, dataUrl: bigImg }],
+    attachments: [{ name: "big.txt", size: bigAtt.length, text: bigAtt, tokens: 16000, exact: true }],
+  });
+  const a1 = h1.api.addNode(u1.id, { role: "assistant", content: "Branch 1" });
+  const a2 = h1.api.addNode(u1.id, { role: "assistant", content: "Branch 2" });
+  await h1.api.save();
+
+  // In-session branch switch from a2 -> a1: must write only manifest + u1 pointer update, zero blobs.
+  idb.resetPutStats();
+  h1.api.getTree().activeLeafId = a1.id;
+  h1.api.markPathToRoot(a1.id);
+  await h1.api.save();
+
+  const stats1 = idb.getPutStats();
+  assert.equal(stats1.txCount, 1);
+  assert.equal(stats1.puts.some((p) => p.key.startsWith("blob:")), false, "Branch switch must not put any blob records");
+  assert.ok(stats1.totalPutBytes < 1024, `Expected sub-1KB metadata write, got ${stats1.totalPutBytes} bytes`);
+
+  // Reload fresh harness from v3 IndexedDB, then switch branch back to a2: still zero blob puts!
+  const h2 = createHarness([], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h2.api.getTree().activeLeafId, a1.id);
+
+  idb.resetPutStats();
+  h2.api.getTree().activeLeafId = a2.id;
+  h2.api.markPathToRoot(a2.id);
+  await h2.api.save();
+
+  const stats2 = idb.getPutStats();
+  assert.equal(stats2.txCount, 1);
+  assert.equal(stats2.puts.some((p) => p.key.startsWith("blob:")), false, "Post-reload branch switch must not re-put blobs");
+  assert.ok(stats2.totalPutBytes < 1024, `Expected sub-1KB metadata write after reload, got ${stats2.totalPutBytes} bytes`);
+});
+
+test("inline-edit commitInlineEdit() deduplicates shared image and attachment blobs without re-putting payloads", async () => {
+  const bigImg = "data:image/png;base64," + "D".repeat(32768);
+  const bigAtt = "E".repeat(32768);
+  const idb = makeMockIndexedDB();
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+
+  const u1 = h.api.addNode(null, {
+    role: "user",
+    content: "Original prompt",
+    images: [{ id: 1, name: "pic.png", type: "image/png", bytes: 24576, width: 512, height: 512, dataUrl: bigImg }],
+    attachments: [{ name: "notes.txt", size: bigAtt.length, text: bigAtt, tokens: 8000, exact: true }],
+  });
+  await h.api.save();
+  h.api.render();
+
+  const storeMap = idb.stores.get("transcripts");
+  const origImgBlobId = storeMap.get("node:" + u1.id).images[0].blobId;
+  const origAttBlobId = storeMap.get("node:" + u1.id).attachments[0].blobId;
+
+  // Trigger inline edit on u1 and save sibling branch.
+  idb.resetPutStats();
+  h.log.dispatchEvent({
+    type: "click",
+    target: { closest: (sel) => (sel === "button[data-act]" ? { dataset: { act: "edit", id: u1.id } } : null) },
+  });
+  // Attach mock inline-edit textarea so findInlineEditor(u1.id) finds it.
+  const ta = h.document.createElement("textarea");
+  ta.className = "inline-edit";
+  ta.dataset.editId = u1.id;
+  ta.value = "Edited prompt";
+  h.log.appendChild(ta);
+
+  h.log.dispatchEvent({
+    type: "click",
+    target: { closest: (sel) => (sel === "button[data-act]" ? { dataset: { act: "save-edit", id: u1.id } } : null) },
+  });
+  await h.api.getPersistQueue();
+
+  const stats = idb.getPutStats();
+  assert.equal(stats.puts.some((p) => p.key.startsWith("blob:")), false, "Inline edit must reuse existing image and attachment blobs");
+  assert.ok(stats.totalPutBytes < 1024, `Expected sub-1KB metadata write on inline edit, got ${stats.totalPutBytes} bytes`);
+
+  const siblingId = h.api.getTree().activeLeafId;
+  assert.notEqual(siblingId, u1.id);
+  const siblingRec = storeMap.get("node:" + siblingId);
+  assert.equal(siblingRec.images[0].blobId, origImgBlobId, "Sibling node must reference the exact same image blobId");
+  assert.equal(siblingRec.attachments[0].blobId, origAttBlobId, "Sibling node must reference the exact same attachment blobId");
+  const blobKeys = Array.from(storeMap.keys()).filter((k) => k.startsWith("blob:"));
+  assert.equal(blobKeys.length, 2, "Must not duplicate blobs in IndexedDB");
+});
+
+test("subtree delete, trimOldestTurn, applyImportedTree, and newchat sweep orphaned node and blob records", async () => {
+  const imgShared = { id: 1, name: "shared.png", type: "image/png", bytes: 128, width: 10, height: 10, dataUrl: "data:image/png;base64,AAAA" };
+  const imgUnique = { id: 2, name: "unique.png", type: "image/png", bytes: 128, width: 10, height: 10, dataUrl: "data:image/png;base64,BBBB" };
+  const attTurn2 = { name: "turn2.txt", size: 20, text: "turn 2 payload", tokens: 5, exact: true };
+
+  const idb = makeMockIndexedDB();
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+
+  const u1 = h.api.addNode(null, { role: "user", content: "Root 1", images: [imgShared] });
+  const a1 = h.api.addNode(u1.id, { role: "assistant", content: "Reply 1" });
+  const u2 = h.api.addNode(a1.id, { role: "user", content: "Turn 2", attachments: [attTurn2] });
+  const a2 = h.api.addNode(u2.id, { role: "assistant", content: "Reply 2" });
+  // Sibling root sharing imgShared plus a unique image.
+  const u1b = h.api.addNode(null, { role: "user", content: "Root 1b", images: [imgShared, imgUnique] });
+  await h.api.save();
+
+  const storeMap = idb.stores.get("transcripts");
+  const sharedBlobId = storeMap.get("node:" + u1.id).images[0].blobId;
+  const uniqueBlobId = storeMap.get("node:" + u1b.id).images[1].blobId;
+  const turn2BlobId = storeMap.get("node:" + u2.id).attachments[0].blobId;
+  assert.ok(storeMap.has("blob:" + sharedBlobId));
+  assert.ok(storeMap.has("blob:" + uniqueBlobId));
+  assert.ok(storeMap.has("blob:" + turn2BlobId));
+
+  // 1. Delete u1b: uniqueBlobId must be deleted, sharedBlobId must remain (still referenced by u1).
+  h.api.deleteSubtree(u1b.id);
+  await h.api.save();
+  assert.equal(storeMap.has("node:" + u1b.id), false);
+  assert.equal(storeMap.has("blob:" + uniqueBlobId), false, "Unreferenced unique blob must be garbage-collected");
+  assert.equal(storeMap.has("blob:" + sharedBlobId), true, "Shared blob still referenced by u1 must be preserved");
+
+  // 2. trimOldestTurn() removes u1 + a1 (and sharedBlobId), keeping u2 + a2 (and turn2BlobId).
+  h.api.getTree().activeLeafId = a2.id;
+  h.api.markPathToRoot(a2.id);
+  h.api.trimOldestTurn();
+  await h.api.save();
+  assert.equal(storeMap.has("node:" + u1.id), false);
+  assert.equal(storeMap.has("node:" + a1.id), false);
+  assert.equal(storeMap.has("blob:" + sharedBlobId), false, "Trimmed root blob must be garbage-collected");
+  assert.equal(storeMap.has("node:" + u2.id), true);
+  assert.equal(storeMap.has("blob:" + turn2BlobId), true);
+
+  // 3. applyImportedTree (via importTranscriptFile) sweeps old u2/a2 and turn2BlobId.
+  const importedPayload = JSON.stringify([{ role: "user", content: "Imported fresh" }]);
+  await h.api.importTranscriptFile({ size: importedPayload.length, text: async () => importedPayload });
+  h.byId.get("storage-import-confirm-ok").click();
+  await h.api.getPersistQueue();
+  assert.equal(storeMap.has("node:" + u2.id), false);
+  assert.equal(storeMap.has("node:" + a2.id), false);
+  assert.equal(storeMap.has("blob:" + turn2BlobId), false, "Replaced tree blobs must be swept on import");
+  assert.equal(storeMap.get("active").nodeIds.length, 1);
+
+  // 4. Two-step newchat clear sweeps every remaining node:* and blob:* record.
+  h.byId.get("newchat").click();
+  h.byId.get("newchat").click();
+  await h.api.getPersistQueue();
+  assert.deepEqual(Array.from(storeMap.keys()), ["active"], "newchat clear must delete all node:* and blob:* records");
+  assert.deepEqual(storeMap.get("active"), { version: 3, rootIds: [], activeLeafId: null, nodeIds: [] });
+});
+
+test("v3 hydration handles missing or corrupt blob records gracefully without crashing initStorage()", async () => {
+  const validPng = "data:image/png;base64,iVBORw0KGgo=";
+  const idb = makeMockIndexedDB({
+    initialEntries: {
+      active: { version: 3, rootIds: ["u1"], activeLeafId: "u1", nodeIds: ["u1", "missing_node"] },
+      "node:u1": {
+        id: "u1",
+        parentId: null,
+        children: [],
+        lastChildId: null,
+        role: "user",
+        content: "Partial blobs",
+        images: [
+          { id: 1, name: "good.png", type: "image/png", bytes: 10, width: 1, height: 1, blobId: "b_good_img" },
+          { id: 2, name: "missing.png", type: "image/png", bytes: 10, width: 1, height: 1, blobId: "b_missing_img" },
+          { id: 3, name: "evil.svg", type: "image/svg+xml", bytes: 10, width: 1, height: 1, blobId: "b_svg_img" },
+        ],
+        attachments: [
+          { name: "present.txt", size: 5, blobId: "b_good_att", tokens: 2, exact: true },
+          { name: "lost.txt", size: 500, blobId: "b_missing_att", tokens: 100, exact: false },
+        ],
+      },
+      "blob:b_good_img": { kind: "image", data: validPng },
+      "blob:b_svg_img": { kind: "image", data: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=" },
+      "blob:b_good_att": { kind: "attachment", data: "hello" },
+      "blob:stale_orphan": { kind: "attachment", data: "should be swept" },
+    },
+  });
+
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(h.api.getStorageState().mode, "idb");
+  const msgs = h.api.getMsgs();
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0].images.length, 1, "Broken and unsafe images must be skipped gracefully");
+  assert.equal(msgs[0].images[0].name, "good.png");
+  assert.equal(msgs[0].images[0].dataUrl, validPng);
+  assert.equal(msgs[0].attachments.length, 2);
+  assert.equal(msgs[0].attachments[0].text, "hello");
+  assert.equal(msgs[0].attachments[1].name, "lost.txt");
+  assert.equal(msgs[0].attachments[1].text, undefined);
+  assert.equal(msgs[0].attachments[1].textOmitted, true, "Missing attachment blob must be marked textOmitted: true");
+
+  // Next save() repairs the manifest and sweeps stale orphan/corrupt blobs.
+  await h.api.save();
+  const storeMap = idb.stores.get("transcripts");
+  assert.equal(storeMap.has("blob:stale_orphan"), false);
+  assert.equal(storeMap.has("blob:b_svg_img"), false);
+  assert.deepEqual(storeMap.get("active").nodeIds, ["u1"]);
+});
+
+test("JSON and Markdown exports are byte-for-byte identical before and after v3 IndexedDB reload", async () => {
+  const validPng = "data:image/png;base64,iVBORw0KGgo=";
+  const idb = makeMockIndexedDB();
+  const h1 = createHarness([], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+
+  const u1 = h1.api.addNode(null, {
+    role: "user",
+    content: "Analyze this",
+    images: [{ id: 7, name: "chart.png", type: "image/png", bytes: 12, width: 64, height: 64, dataUrl: validPng }],
+    attachments: [
+      { name: "code.js", size: 24, text: "console.log('hi');\n", tokens: 6, exact: true },
+      { name: "skipped.log", size: 9999, textOmitted: true, tokens: 2000, exact: false },
+    ],
+  });
+  h1.api.addNode(u1.id, { role: "assistant", content: "Inactive branch reply" });
+  const a2 = h1.api.addNode(u1.id, {
+    role: "assistant",
+    reasoning: "Step-by-step",
+    content: "Active reply",
+    tool_calls: [{ id: "call_1", type: "function", function: { name: "ping", arguments: '{"ok":true}' } }],
+  });
+  const t1 = h1.api.addNode(a2.id, { role: "tool", tool_call_id: "call_1", content: '{"pong":1}' });
+  h1.api.addNode(t1.id, { role: "assistant", content: "Done!" });
+  await h1.api.save();
+
+  h1.byId.get("sidebar-export-json").click();
+  h1.byId.get("sidebar-export-md").click();
+  const jsonBefore = await h1.downloads[0].blob.text();
+  const mdBefore = await h1.downloads[1].blob.text();
+
+  // Reload fresh harness from v3 IndexedDB and export again.
+  const h2 = createHarness([], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  h2.byId.get("sidebar-export-json").click();
+  h2.byId.get("sidebar-export-md").click();
+  const jsonAfter = await h2.downloads[0].blob.text();
+  const mdAfter = await h2.downloads[1].blob.text();
+
+  assert.deepEqual(JSON.parse(jsonAfter), JSON.parse(jsonBefore), "JSON export after v3 reload must be structurally identical to pre-reload export");
+  assert.equal(mdAfter, mdBefore, "Markdown export after v3 reload must match pre-reload export exactly");
+});
+
+test("quota fallback deletes previously persisted attachment blobs while preserving image blobs", async () => {
+  const imgUrl = "data:image/png;base64," + "F".repeat(512);
+  const idb = makeMockIndexedDB();
+  const h = createHarness([], { indexedDB: idb.indexedDB });
+  await new Promise((r) => setImmediate(r));
+
+  const u1 = h.api.addNode(null, {
+    role: "user",
+    content: "Turn 1",
+    images: [{ id: 1, name: "keep.png", type: "image/png", bytes: 384, width: 10, height: 10, dataUrl: imgUrl }],
+    attachments: [{ name: "first.txt", size: 2000, text: "a".repeat(2000), tokens: 500, exact: true }],
+  });
+  await h.api.save();
+
+  const storeMap = idb.stores.get("transcripts");
+  const imgBlobId = storeMap.get("node:" + u1.id).images[0].blobId;
+  const att1BlobId = storeMap.get("node:" + u1.id).attachments[0].blobId;
+  assert.ok(storeMap.has("blob:" + imgBlobId));
+  assert.ok(storeMap.has("blob:" + att1BlobId));
+
+  // Tighten quota so adding another large attachment triggers QuotaExceededError.
+  idb.setMaxPutBytes(2200);
+  h.api.addNode(u1.id, {
+    role: "user",
+    content: "Turn 2",
+    attachments: [{ name: "second.txt", size: 4000, text: "b".repeat(4000), tokens: 1000, exact: true }],
+  });
+  await h.api.save();
+
+  assert.equal(h.api.getStorageState().mode, "idb");
+  assert.equal(storeMap.has("blob:" + imgBlobId), true, "Image blob must remain persisted after quota compaction");
+  assert.equal(storeMap.has("blob:" + att1BlobId), false, "Previously persisted attachment blob must be deleted on quota compaction");
+  const remainingBlobKeys = Array.from(storeMap.keys()).filter((k) => k.startsWith("blob:"));
+  assert.deepEqual(remainingBlobKeys, ["blob:" + imgBlobId]);
+  assert.equal(storeMap.get("node:" + u1.id).attachments[0].textOmitted, true);
 });
 
 function totalInnerHTMLWrites(node) {

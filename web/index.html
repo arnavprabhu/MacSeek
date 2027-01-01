@@ -1367,6 +1367,7 @@ if ($("#text-attach-notice-close")) $("#text-attach-notice-close").addEventListe
 
 // ---------- IndexedDB transcript storage ----------
 const IDB_NAME = "macseek", IDB_STORE = "transcripts", IDB_KEY = "active";
+const IDB_NODE_PREFIX = "node:", IDB_BLOB_PREFIX = "blob:", IDB_SCHEMA_VERSION = 3;
 let idbConn = null;
 let transcriptDirty = false;
 let legacyChatPresent = false;
@@ -1380,19 +1381,69 @@ function formatBytes(n) {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
+function isV3Manifest(raw) {
+  return Boolean(raw && typeof raw === "object" && !Array.isArray(raw) && raw.version === IDB_SCHEMA_VERSION && Array.isArray(raw.nodeIds));
+}
 function hasPersistedChat(raw) {
   if (Array.isArray(raw)) return raw.length > 0;
-  return Boolean(raw && typeof raw === "object" && raw.nodes && typeof raw.nodes === "object" && Object.keys(raw.nodes).length > 0);
+  if (!raw || typeof raw !== "object") return false;
+  if (isV3Manifest(raw)) return raw.nodeIds.length > 0;
+  return Boolean(raw.nodes && typeof raw.nodes === "object" && Object.keys(raw.nodes).length > 0);
 }
 const utf8Encoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
 const nodeBytesCache = new WeakMap();
 const cleanTreeSourceNodes = new WeakMap();
+let nodeMutationSeq = 0;
+const nodeMutationVersion = new WeakMap();
+let blobSeq = 0;
+const blobIdByObj = new WeakMap();
+const persistedState = {
+  initialized: false,
+  needsFullSweep: false,
+  manifest: null,
+  nodes: new Map(),
+  blobs: new Map(),
+  orphanKeys: new Set(),
+};
 
+function resetPersistedState() {
+  persistedState.initialized = false;
+  persistedState.needsFullSweep = true;
+  persistedState.manifest = null;
+  persistedState.nodes.clear();
+  persistedState.blobs.clear();
+  persistedState.orphanKeys.clear();
+}
+function arraysShallowEqual(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+function getOrAssignBlobId(obj, kind, value) {
+  if (obj && typeof obj === "object") {
+    const cached = blobIdByObj.get(obj);
+    if (cached && cached.valueRef === value) return cached.blobId;
+  }
+  let blobId;
+  do {
+    blobId = `${kind === "image" ? "img" : "att"}_${Date.now().toString(36)}_${++blobSeq}`;
+  } while (persistedState.blobs.has(blobId));
+  if (obj && typeof obj === "object") {
+    blobIdByObj.set(obj, { blobId, valueRef: value });
+  }
+  return blobId;
+}
 function utf8ByteLength(str) {
   return utf8Encoder ? utf8Encoder.encode(str).length : str.length;
 }
 function invalidateNodeBytes(node) {
-  if (node && typeof node === "object") nodeBytesCache.delete(node);
+  if (node && typeof node === "object") {
+    nodeBytesCache.delete(node);
+    nodeMutationVersion.set(node, ++nodeMutationSeq);
+  }
 }
 function measureNodePointerBytes(node) {
   return utf8ByteLength(JSON.stringify({
@@ -1568,21 +1619,518 @@ function idbPut(db, key, val) {
     }
   });
 }
+function capturePersistSnapshot(data) {
+  const sourceNodes = cleanTreeSourceNodes.get(data) || data.nodes || {};
+  const origNodes = data.nodes || {};
+  const nodeIds = Object.keys(origNodes);
+  const nodes = new Map();
+  let hasAttachmentText = false;
+  for (let i = 0; i < nodeIds.length; i++) {
+    const id = nodeIds[i];
+    const cleanNode = origNodes[id];
+    const sourceNode = sourceNodes[id] || cleanNode;
+    if (Array.isArray(cleanNode.attachments) && cleanNode.attachments.some((a) => a && typeof a.text === "string")) {
+      hasAttachmentText = true;
+    }
+    nodes.set(id, {
+      id,
+      cleanNode,
+      sourceNode,
+      parentId: cleanNode.parentId,
+      lastChildId: cleanNode.lastChildId,
+      children: Array.isArray(cleanNode.children) ? cleanNode.children.slice() : [],
+      mutationVersion: nodeMutationVersion.get(sourceNode) || 0,
+    });
+  }
+  return {
+    rootIds: Array.isArray(data.rootIds) ? data.rootIds.slice() : [],
+    activeLeafId: data.activeLeafId || null,
+    nodeIds,
+    nodes,
+    hasAttachmentText,
+  };
+}
+function buildV3NodeRecord(snap, { omitAttachments = false } = {}) {
+  const src = snap.cleanNode;
+  const record = {
+    id: snap.id,
+    parentId: snap.parentId,
+    role: src.role,
+    content: src.content,
+    children: snap.children,
+    lastChildId: snap.lastChildId,
+  };
+  const blobs = [];
+  if (Array.isArray(src.images) && src.images.length) {
+    const v3Imgs = [];
+    for (const img of src.images) {
+      if (!img || typeof img !== "object" || typeof img.dataUrl !== "string") continue;
+      const blobId = getOrAssignBlobId(img, "image", img.dataUrl);
+      blobs.push({ blobId, kind: "image", data: img.dataUrl });
+      const { dataUrl, ...meta } = img;
+      v3Imgs.push(Object.assign({}, meta, { blobId }));
+    }
+    if (v3Imgs.length) record.images = v3Imgs;
+  }
+  if (Array.isArray(src.attachments) && src.attachments.length) {
+    const v3Atts = [];
+    for (const a of src.attachments) {
+      if (!a || typeof a !== "object") continue;
+      const { text, ...meta } = a;
+      if (typeof text === "string") {
+        if (omitAttachments) {
+          v3Atts.push(Object.assign({}, meta, { textOmitted: true }));
+        } else {
+          const blobId = getOrAssignBlobId(a, "attachment", text);
+          blobs.push({ blobId, kind: "attachment", data: text });
+          v3Atts.push(Object.assign({}, meta, { blobId }));
+        }
+      } else {
+        v3Atts.push(Object.assign({}, meta));
+      }
+    }
+    if (v3Atts.length) record.attachments = v3Atts;
+  }
+  if (src.reasoning) record.reasoning = src.reasoning;
+  if (Array.isArray(src.tool_calls) && src.tool_calls.length) record.tool_calls = src.tool_calls;
+  if (typeof src.tool_call_id === "string") record.tool_call_id = src.tool_call_id;
+  if (src.meta) record.meta = src.meta;
+  if (src.error) record.error = src.error;
+  if (typeof src.errorOverflow === "boolean") record.errorOverflow = src.errorOverflow;
+  return { record, blobs };
+}
+function isNodeSnapshotClean(prev, snap, omitAttachments) {
+  if (!prev) return false;
+  if (prev.nodeRef !== snap.sourceNode) return false;
+  if (prev.mutationVersion !== snap.mutationVersion) return false;
+  if (prev.parentId !== snap.parentId) return false;
+  if (prev.lastChildId !== snap.lastChildId) return false;
+  if (!arraysShallowEqual(prev.children, snap.children)) return false;
+  if (prev.hasAttachmentText && prev.omittedAttachments !== omitAttachments) return false;
+  return true;
+}
+function computeV3PersistDelta(snapshot, { omitAttachments = false } = {}) {
+  const puts = [];
+  const deletes = [];
+  const liveKeys = new Set([IDB_KEY]);
+  const nextNodes = new Map();
+  const nextBlobs = new Map();
+  const newBlobsToPut = new Map();
+
+  for (const [id, snap] of snapshot.nodes.entries()) {
+    liveKeys.add(IDB_NODE_PREFIX + id);
+    const prev = persistedState.initialized ? persistedState.nodes.get(id) : null;
+    if (isNodeSnapshotClean(prev, snap, omitAttachments)) {
+      nextNodes.set(id, prev);
+      for (const blobId of prev.blobIds) {
+        liveKeys.add(IDB_BLOB_PREFIX + blobId);
+        const prevBlob = persistedState.blobs.get(blobId);
+        if (prevBlob) nextBlobs.set(blobId, prevBlob);
+      }
+      continue;
+    }
+    const { record, blobs } = buildV3NodeRecord(snap, { omitAttachments });
+    puts.push([IDB_NODE_PREFIX + id, record]);
+    const blobIds = new Set();
+    for (const b of blobs) {
+      blobIds.add(b.blobId);
+      liveKeys.add(IDB_BLOB_PREFIX + b.blobId);
+      nextBlobs.set(b.blobId, { kind: b.kind });
+      if (!persistedState.initialized || !persistedState.blobs.has(b.blobId)) {
+        if (!newBlobsToPut.has(b.blobId)) newBlobsToPut.set(b.blobId, { kind: b.kind, data: b.data });
+      }
+    }
+    const nodeHasAttText = Array.isArray(snap.cleanNode.attachments) && snap.cleanNode.attachments.some((a) => a && typeof a.text === "string");
+    nextNodes.set(id, {
+      nodeRef: snap.sourceNode,
+      mutationVersion: snap.mutationVersion,
+      parentId: snap.parentId,
+      lastChildId: snap.lastChildId,
+      children: snap.children,
+      hasAttachmentText: nodeHasAttText,
+      omittedAttachments: omitAttachments,
+      blobIds,
+    });
+  }
+
+  for (const [blobId, payload] of newBlobsToPut.entries()) {
+    puts.push([IDB_BLOB_PREFIX + blobId, payload]);
+  }
+
+  if (persistedState.initialized) {
+    for (const oldId of persistedState.nodes.keys()) {
+      if (!nextNodes.has(oldId)) deletes.push(IDB_NODE_PREFIX + oldId);
+    }
+    for (const oldBlobId of persistedState.blobs.keys()) {
+      if (!nextBlobs.has(oldBlobId)) deletes.push(IDB_BLOB_PREFIX + oldBlobId);
+    }
+    for (const orphanKey of persistedState.orphanKeys) {
+      if (!liveKeys.has(orphanKey)) deletes.push(orphanKey);
+    }
+  }
+
+  const manifest = {
+    version: IDB_SCHEMA_VERSION,
+    rootIds: snapshot.rootIds,
+    activeLeafId: snapshot.activeLeafId,
+    nodeIds: snapshot.nodeIds,
+  };
+  puts.push([IDB_KEY, manifest]);
+
+  return {
+    puts,
+    deletes,
+    liveKeys,
+    manifest,
+    nextNodes,
+    nextBlobs,
+    sweepUnknown: !persistedState.initialized || persistedState.needsFullSweep,
+  };
+}
+function idbWriteDelta(db, delta) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err || new Error("IndexedDB write failed"));
+    };
+    try {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      const os = tx.objectStore(IDB_STORE);
+      tx.oncomplete = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      tx.onerror = () => fail(tx.error || new Error("IndexedDB write failed"));
+      tx.onabort = () => fail(tx.error || new Error("IndexedDB write aborted"));
+
+      const issueWrites = (extraDeletes) => {
+        const deleteSet = new Set(delta.deletes);
+        if (extraDeletes) {
+          for (const k of extraDeletes) deleteSet.add(k);
+        }
+        if (typeof os.delete === "function") {
+          for (const key of deleteSet) {
+            const dreq = os.delete(key);
+            if (dreq) dreq.onerror = () => fail(dreq.error || tx.error || new Error("IndexedDB delete failed"));
+          }
+        }
+        for (const [key, val] of delta.puts) {
+          const preq = os.put(val, key);
+          if (preq) preq.onerror = () => fail(preq.error || tx.error || new Error("IndexedDB write failed"));
+        }
+      };
+
+      if (delta.sweepUnknown && typeof os.getAllKeys === "function") {
+        const kreq = os.getAllKeys();
+        kreq.onerror = () => fail(kreq.error || tx.error || new Error("IndexedDB key scan failed"));
+        kreq.onsuccess = () => {
+          const extra = [];
+          const existing = Array.isArray(kreq.result) ? kreq.result : [];
+          for (const k of existing) {
+            if (typeof k !== "string") continue;
+            if ((k.startsWith(IDB_NODE_PREFIX) || k.startsWith(IDB_BLOB_PREFIX)) && !delta.liveKeys.has(k)) {
+              extra.push(k);
+            }
+          }
+          issueWrites(extra);
+        };
+      } else {
+        issueWrites(null);
+      }
+    } catch (e) {
+      fail(e);
+    }
+  });
+}
+function commitPersistedDelta(delta) {
+  persistedState.initialized = true;
+  persistedState.needsFullSweep = false;
+  persistedState.manifest = delta.manifest;
+  persistedState.nodes = delta.nextNodes;
+  persistedState.blobs = delta.nextBlobs;
+  persistedState.orphanKeys.clear();
+}
+function idbReadV3Tree(db, manifest) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err || new Error("IndexedDB read failed"));
+    };
+    try {
+      const tx = db.transaction(IDB_STORE, "readonly");
+      const os = tx.objectStore(IDB_STORE);
+      tx.onerror = () => fail(tx.error || new Error("IndexedDB read failed"));
+      tx.onabort = () => fail(tx.error || new Error("IndexedDB read aborted"));
+
+      const seenNodeIds = new Set();
+      const nodeIds = [];
+      for (const id of manifest.nodeIds) {
+        if (typeof id === "string" && id && !seenNodeIds.has(id)) {
+          seenNodeIds.add(id);
+          nodeIds.push(id);
+        }
+      }
+
+      const rawNodes = new Map();
+      const loadedBlobs = new Map();
+      let allKeys = null;
+      let pendingNodes = nodeIds.length;
+      let pendingBlobs = 0;
+      let blobsStarted = false;
+      let pendingAllKeys = typeof os.getAllKeys === "function" ? 1 : 0;
+
+      const finishIfReady = () => {
+        if (settled || !blobsStarted || pendingBlobs > 0 || pendingAllKeys > 0) return;
+        settled = true;
+        resolve({ rawNodes, loadedBlobs, allKeys, nodeIds });
+      };
+
+      const startBlobReads = () => {
+        blobsStarted = true;
+        const blobIds = new Set();
+        for (const rec of rawNodes.values()) {
+          if (!rec || typeof rec !== "object") continue;
+          if (Array.isArray(rec.images)) {
+            for (const img of rec.images) {
+              if (img && typeof img.blobId === "string" && img.blobId) blobIds.add(img.blobId);
+            }
+          }
+          if (Array.isArray(rec.attachments)) {
+            for (const a of rec.attachments) {
+              if (a && typeof a.blobId === "string" && a.blobId) blobIds.add(a.blobId);
+            }
+          }
+        }
+        pendingBlobs = blobIds.size;
+        if (pendingBlobs === 0) {
+          finishIfReady();
+          return;
+        }
+        for (const blobId of blobIds) {
+          const breq = os.get(IDB_BLOB_PREFIX + blobId);
+          breq.onerror = () => fail(breq.error || tx.error || new Error("IndexedDB blob read failed"));
+          breq.onsuccess = () => {
+            if (breq.result !== undefined) loadedBlobs.set(blobId, breq.result);
+            pendingBlobs--;
+            finishIfReady();
+          };
+        }
+      };
+
+      if (pendingAllKeys) {
+        const kreq = os.getAllKeys();
+        kreq.onerror = () => fail(kreq.error || tx.error || new Error("IndexedDB key scan failed"));
+        kreq.onsuccess = () => {
+          allKeys = Array.isArray(kreq.result) ? kreq.result : [];
+          pendingAllKeys = 0;
+          finishIfReady();
+        };
+      }
+
+      if (pendingNodes === 0) {
+        startBlobReads();
+        return;
+      }
+
+      for (const id of nodeIds) {
+        const nreq = os.get(IDB_NODE_PREFIX + id);
+        nreq.onerror = () => fail(nreq.error || tx.error || new Error("IndexedDB node read failed"));
+        nreq.onsuccess = () => {
+          if (nreq.result && typeof nreq.result === "object") rawNodes.set(id, nreq.result);
+          pendingNodes--;
+          if (pendingNodes === 0) startBlobReads();
+        };
+      }
+    } catch (e) {
+      fail(e);
+    }
+  });
+}
+function extractBlobData(rawBlob) {
+  if (typeof rawBlob === "string") return rawBlob;
+  if (rawBlob && typeof rawBlob === "object" && typeof rawBlob.data === "string") return rawBlob.data;
+  return null;
+}
+function hydrateV3Tree(manifest, { rawNodes, loadedBlobs, allKeys, nodeIds }) {
+  const rehydratedNodes = {};
+  const nodeBlobBindings = new Map();
+  let hadRepair = false;
+
+  for (const id of nodeIds) {
+    const rec = rawNodes.get(id);
+    if (!rec) {
+      hadRepair = true;
+      continue;
+    }
+    const hydrated = Object.assign({}, rec);
+    const imgBindings = [];
+    const attBindings = [];
+
+    if (Array.isArray(rec.images)) {
+      const imgs = [];
+      for (const img of rec.images) {
+        if (!img || typeof img !== "object") { hadRepair = true; continue; }
+        let dataUrl = null;
+        let blobId = null;
+        if (typeof img.blobId === "string" && img.blobId) {
+          blobId = img.blobId;
+          dataUrl = extractBlobData(loadedBlobs.get(blobId));
+        } else if (typeof img.dataUrl === "string") {
+          dataUrl = img.dataUrl;
+        }
+        const safeUrl = dataUrl ? safeImageUrl(dataUrl) : null;
+        if (!safeUrl) {
+          hadRepair = true;
+          continue;
+        }
+        const { blobId: _dropBlobId, ...meta } = img;
+        imgs.push(Object.assign({}, meta, { dataUrl: safeUrl }));
+        imgBindings.push({ blobId, value: safeUrl });
+      }
+      if (imgs.length) hydrated.images = imgs;
+      else delete hydrated.images;
+    }
+
+    if (Array.isArray(rec.attachments)) {
+      const atts = [];
+      for (const a of rec.attachments) {
+        if (!a || typeof a !== "object" || typeof a.name !== "string" || !a.name) { hadRepair = true; continue; }
+        const { blobId: rawBlobId, ...meta } = a;
+        if (typeof rawBlobId === "string" && rawBlobId) {
+          const text = extractBlobData(loadedBlobs.get(rawBlobId));
+          if (typeof text === "string") {
+            atts.push(Object.assign({}, meta, { text }));
+            attBindings.push({ blobId: rawBlobId, value: text });
+          } else {
+            hadRepair = true;
+            atts.push(Object.assign({}, meta, { textOmitted: true }));
+            attBindings.push({ blobId: null, value: null });
+          }
+        } else {
+          atts.push(Object.assign({}, meta));
+          attBindings.push({ blobId: null, value: typeof a.text === "string" ? a.text : null });
+        }
+      }
+      if (atts.length) hydrated.attachments = atts;
+      else delete hydrated.attachments;
+    }
+
+    rehydratedNodes[id] = hydrated;
+    nodeBlobBindings.set(id, { imgBindings, attBindings });
+  }
+
+  const loaded = loadTree({
+    version: 2,
+    nodes: rehydratedNodes,
+    rootIds: manifest.rootIds,
+    activeLeafId: manifest.activeLeafId,
+  });
+  const hydratedTree = loaded.tree;
+
+  const persistedNodes = new Map();
+  const persistedBlobs = new Map();
+  const liveKeys = new Set([IDB_KEY]);
+
+  for (const [id, node] of Object.entries(hydratedTree.nodes)) {
+    const bindings = nodeBlobBindings.get(id);
+    const nodeBlobIds = new Set();
+    let allNodeBlobsBound = Boolean(bindings && rawNodes.has(id));
+
+    if (Array.isArray(node.images)) {
+      for (let i = 0; i < node.images.length; i++) {
+        const img = node.images[i];
+        const b = bindings && bindings.imgBindings[i];
+        if (b && b.blobId && b.value === img.dataUrl) {
+          blobIdByObj.set(img, { blobId: b.blobId, valueRef: img.dataUrl });
+          nodeBlobIds.add(b.blobId);
+          persistedBlobs.set(b.blobId, { kind: "image" });
+          liveKeys.add(IDB_BLOB_PREFIX + b.blobId);
+        } else {
+          allNodeBlobsBound = false;
+        }
+      }
+    }
+    if (Array.isArray(node.attachments)) {
+      for (let i = 0; i < node.attachments.length; i++) {
+        const att = node.attachments[i];
+        const b = bindings && bindings.attBindings[i];
+        if (typeof att.text === "string") {
+          if (b && b.blobId && b.value === att.text) {
+            blobIdByObj.set(att, { blobId: b.blobId, valueRef: att.text });
+            nodeBlobIds.add(b.blobId);
+            persistedBlobs.set(b.blobId, { kind: "attachment" });
+            liveKeys.add(IDB_BLOB_PREFIX + b.blobId);
+          } else {
+            allNodeBlobsBound = false;
+          }
+        }
+      }
+    }
+
+    liveKeys.add(IDB_NODE_PREFIX + id);
+    if (!hadRepair && allNodeBlobsBound) {
+      const hasAttText = Array.isArray(node.attachments) && node.attachments.some((a) => a && typeof a.text === "string");
+      persistedNodes.set(id, {
+        nodeRef: node,
+        mutationVersion: nodeMutationVersion.get(node) || 0,
+        parentId: node.parentId,
+        lastChildId: node.lastChildId,
+        children: Array.isArray(node.children) ? node.children.slice() : [],
+        hasAttachmentText: hasAttText,
+        omittedAttachments: false,
+        blobIds: nodeBlobIds,
+      });
+    }
+  }
+
+  const orphanKeys = new Set();
+  if (Array.isArray(allKeys)) {
+    for (const k of allKeys) {
+      if (typeof k !== "string") continue;
+      if ((k.startsWith(IDB_NODE_PREFIX) || k.startsWith(IDB_BLOB_PREFIX)) && !liveKeys.has(k)) {
+        orphanKeys.add(k);
+      }
+    }
+  }
+
+  return {
+    tree: hydratedTree,
+    persistedSnapshot: {
+      initialized: true,
+      needsFullSweep: hadRepair,
+      manifest,
+      nodes: persistedNodes,
+      blobs: persistedBlobs,
+      orphanKeys,
+    },
+  };
+}
 function enqueuePersistTreeData(data, bytes) {
   const seq = ++persistSeq;
+  const snapshot = capturePersistSnapshot(data);
   const run = async () => {
     try {
       const db = await idbOpen();
       let persistedBytes = bytes;
       let compacted = false;
+      const delta = computeV3PersistDelta(snapshot, { omitAttachments: false });
       try {
-        await idbPut(db, IDB_KEY, data);
+        await idbWriteDelta(db, delta);
+        commitPersistedDelta(delta);
       } catch (putErr) {
         const msg = String((putErr && putErr.name) || "") + " " + String((putErr && putErr.message) || putErr || "");
-        const compact = /quota/i.test(msg) ? stripAttachmentTextFromTreeData(data) : null;
-        if (!compact) throw putErr;
-        await idbPut(db, IDB_KEY, compact.data);
-        persistedBytes = compact.bytes;
+        const canCompact = /quota/i.test(msg) && snapshot.hasAttachmentText;
+        if (!canCompact) throw putErr;
+        const compactDelta = computeV3PersistDelta(snapshot, { omitAttachments: true });
+        await idbWriteDelta(db, compactDelta);
+        commitPersistedDelta(compactDelta);
+        const compact = stripAttachmentTextFromTreeData(data);
+        persistedBytes = compact ? compact.bytes : bytes;
         compacted = true;
         showTextNotice("STORAGE QUOTA EXCEEDED · SAVED CHAT HISTORY WITHOUT OVERSIZED ATTACHMENT TEXT (KEPT IN MEMORY THIS SESSION)");
       }
@@ -1657,7 +2205,24 @@ async function initStorage() {
       return;
     }
     if (hasPersistedChat(saved)) {
-      tree = loadTree(saved).tree;
+      if (isV3Manifest(saved)) {
+        const rawV3 = await idbReadV3Tree(db, saved);
+        if (transcriptDirty) {
+          await save();
+          return;
+        }
+        const hydrated = hydrateV3Tree(saved, rawV3);
+        tree = hydrated.tree;
+        persistedState.initialized = hydrated.persistedSnapshot.initialized;
+        persistedState.needsFullSweep = hydrated.persistedSnapshot.needsFullSweep;
+        persistedState.manifest = hydrated.persistedSnapshot.manifest;
+        persistedState.nodes = hydrated.persistedSnapshot.nodes;
+        persistedState.blobs = hydrated.persistedSnapshot.blobs;
+        persistedState.orphanKeys = hydrated.persistedSnapshot.orphanKeys;
+      } else {
+        resetPersistedState();
+        tree = loadTree(saved).tree;
+      }
       clearLegacyChatStorage();
       storageState.mode = "idb";
       storageState.reason = "";
@@ -1669,6 +2234,7 @@ async function initStorage() {
       renderStorageBar();
       scheduleBudget(true);
     } else if (hasLegacy) {
+      resetPersistedState();
       const loadedTree = loadTree(legacy).tree;
       const { data, bytes } = serializeTree(loadedTree);
       const res = await enqueuePersistTreeData(data, bytes);
@@ -1694,6 +2260,12 @@ async function initStorage() {
         scheduleBudget(true);
       }
     } else {
+      persistedState.initialized = true;
+      persistedState.needsFullSweep = false;
+      persistedState.manifest = isV3Manifest(saved) ? saved : null;
+      persistedState.nodes.clear();
+      persistedState.blobs.clear();
+      persistedState.orphanKeys.clear();
       clearLegacyChatStorage();
       storageState.mode = "idb";
       storageState.reason = "";
