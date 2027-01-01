@@ -250,7 +250,6 @@ class Server {
   std::mutex pool_mu_;
   std::condition_variable pool_cv_;
   std::atomic<bool> stopping_{false};
-  std::atomic<int> active_{0};
   std::string id_nonce_;
   std::atomic<uint64_t> req_counter_{0};
   std::mutex gen_mu_;
