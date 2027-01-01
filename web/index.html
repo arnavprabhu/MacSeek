@@ -1655,7 +1655,7 @@ function formatTranscriptMarkdown(path = getActivePath()) {
     if (m.role === "user") {
       const parts = [`## ${num} · User`];
       if (Array.isArray(m.images) && m.images.length) {
-        const validImgs = m.images.filter((img) => img && safeImageUrl(img.dataUrl));
+        const validImgs = m.images.filter((img) => safeImageFor(img));
         if (validImgs.length) {
           parts.push(validImgs.map((img) => {
             const dims = Number(img.width) && Number(img.height) ? ` (${Number(img.width)}x${Number(img.height)})` : "";
@@ -1901,8 +1901,18 @@ let attachErrFromValidation = false;
 let lastRenderedStagedKey = null;
 let nextImgId = 1;
 
+const safeImageUrlCache = new WeakMap();
 function safeImageUrl(url) {
   return typeof url === "string" && SAFE_IMAGE_DATA_URL_RE.test(url) ? url : "";
+}
+function safeImageFor(img) {
+  if (!img || typeof img !== "object") return "";
+  const url = img.dataUrl;
+  const cached = safeImageUrlCache.get(img);
+  if (cached && cached.dataUrl === url) return cached.safeUrl;
+  const safeUrl = safeImageUrl(url);
+  safeImageUrlCache.set(img, { dataUrl: url, safeUrl });
+  return safeUrl;
 }
 function fmtBytes(b) {
   if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + " MB";
@@ -1915,7 +1925,7 @@ function historyImageStats() {
   for (const m of getActivePath()) {
     if (m.role === "user" && Array.isArray(m.images)) {
       for (const img of m.images) {
-        if (!img || !safeImageUrl(img.dataUrl)) continue;
+        if (!safeImageFor(img)) continue;
         count++;
         pixels += (Number(img.width) || 0) * (Number(img.height) || 0);
         bytes += img.dataUrl.length;
@@ -1982,9 +1992,10 @@ function syncComposerState() {
       : (serverDown ? "Server unavailable" : "Attach images");
   }
   const sendBtn = $("#send");
-  if (!sendBtn) return;
+  if (!sendBtn) return "";
   if (busy) {
     sendBtn.disabled = false;
+    return "";
   } else {
     const blocked = validateStagedForSend();
     sendBtn.disabled = Boolean(blocked) || isOverflow();
@@ -1993,6 +2004,7 @@ function syncComposerState() {
     } else if (!blocked && attachErrFromValidation) {
       setAttachError("");
     }
+    return blocked;
   }
 }
 function renderTray() {
@@ -2013,7 +2025,7 @@ function renderTray() {
   if (tilesEl && stagedKey !== lastRenderedStagedKey) {
     lastRenderedStagedKey = stagedKey;
     tilesEl.innerHTML = staged.map((img, idx) => {
-      const safeUrl = safeImageUrl(img.dataUrl);
+      const safeUrl = safeImageFor(img);
       const w = Number(img.width) || 0, h = Number(img.height) || 0;
       return `<div class="tile" data-staged="${idx}">` +
         `<div class="tile-box">` +
@@ -2030,7 +2042,7 @@ function renderTray() {
 }
 let zoomReturnEl = null;
 function openZoom(img, triggerEl) {
-  const safeUrl = img ? safeImageUrl(img.dataUrl) : "";
+  const safeUrl = safeImageFor(img);
   if (!safeUrl) return;
   const zImg = $("#zoom-img");
   const zCap = $("#zoom-caption");
@@ -2093,6 +2105,15 @@ async function addImageFiles(fileList) {
   }
   const lim = visionLimits;
   const errs = [];
+  const hist = historyImageStats();
+  let stagedPx = staged.reduce((s, img) => s + (Number(img.width) || 0) * (Number(img.height) || 0), 0);
+  let baseBytes = estimateRequestBodyBytes(null);
+  const draftText = serializeUserText(($("#input") && $("#input").value) || "", attachments);
+  if (draftText) baseBytes += draftText.length + 48;
+  for (const img of staged) {
+    const safeUrl = safeImageFor(img);
+    if (safeUrl) baseBytes += safeUrl.length + 64;
+  }
   for (const file of files) {
     const name = file.name || `paste-${nextImgId}.png`;
     const mime = resolveAllowedImageMime(file);
@@ -2104,7 +2125,6 @@ async function addImageFiles(fileList) {
       errs.push(`${name}: SIZE ${fmtBytes(file.size)} EXCEEDS MAX ${fmtBytes(lim.max_image_bytes)}`);
       continue;
     }
-    const hist = historyImageStats();
     if (hist.count + staged.length + 1 > lim.max_images_per_request) {
       errs.push(`${name}: MAX ${lim.max_images_per_request} IMAGES PER REQUEST EXCEEDED`);
       continue;
@@ -2131,18 +2151,20 @@ async function addImageFiles(fileList) {
       errs.push(`${name}: ${fmtMp(px)} MP EXCEEDS MAX ${fmtMp(lim.max_image_pixels)} MP PER IMAGE`);
       continue;
     }
-    const stagedPx = staged.reduce((s, img) => s + (Number(img.width) || 0) * (Number(img.height) || 0), 0);
     if (hist.pixels + stagedPx + px > lim.max_request_pixels) {
       errs.push(`${name}: CUMULATIVE ${fmtMp(hist.pixels + stagedPx + px)} MP EXCEEDS MAX ${fmtMp(lim.max_request_pixels)} MP`);
       continue;
     }
     const candidate = { id: nextImgId++, name, type: mime, bytes: file.size, width: dims.width, height: dims.height, dataUrl };
-    const estBytes = estimateRequestBodyBytes(staged.concat([candidate]));
+    safeImageUrlCache.set(candidate, { dataUrl, safeUrl: dataUrl });
+    const estBytes = baseBytes + dataUrl.length + 64;
     if (estBytes > lim.max_body_bytes) {
       errs.push(`${name}: REQUEST BODY ${fmtBytes(estBytes)} EXCEEDS MAX ${fmtBytes(lim.max_body_bytes)}`);
       continue;
     }
     staged.push(candidate);
+    stagedPx += px;
+    baseBytes += dataUrl.length + 64;
   }
   setAttachError(errs.length ? errs[0] + (errs.length > 1 ? ` (+${errs.length - 1} MORE)` : "") : "");
   renderTray();
@@ -2260,16 +2282,21 @@ function sanitizeNodeData(raw) {
   };
   if (raw.role === "user" && Array.isArray(raw.images) && raw.images.length) {
     const cleanImgs = raw.images
-      .filter((img) => img && typeof img === "object" && safeImageUrl(img.dataUrl))
-      .map((img) => ({
-        id: img.id || nextImgId++,
-        name: typeof img.name === "string" ? img.name : "image",
-        type: typeof img.type === "string" ? img.type : "image/png",
-        bytes: Number(img.bytes) || 0,
-        width: Number(img.width) || 0,
-        height: Number(img.height) || 0,
-        dataUrl: safeImageUrl(img.dataUrl),
-      }));
+      .filter((img) => safeImageFor(img))
+      .map((img) => {
+        const dataUrl = safeImageFor(img);
+        const clean = {
+          id: img.id || nextImgId++,
+          name: typeof img.name === "string" ? img.name : "image",
+          type: typeof img.type === "string" ? img.type : "image/png",
+          bytes: Number(img.bytes) || 0,
+          width: Number(img.width) || 0,
+          height: Number(img.height) || 0,
+          dataUrl,
+        };
+        safeImageUrlCache.set(clean, { dataUrl, safeUrl: dataUrl });
+        return clean;
+      });
     if (cleanImgs.length) n.images = cleanImgs;
   }
   if (raw.role === "user" && Array.isArray(raw.attachments) && raw.attachments.length) {
@@ -3355,7 +3382,7 @@ function createMsgNode(m, idx, live, isLatest = false, path = getActivePath()) {
   if (m.role === "user") {
     let html = "";
     if (Array.isArray(m.images) && m.images.length) {
-      const validImgs = m.images.map((img, j) => ({ img, j, url: safeImageUrl(img && img.dataUrl) })).filter((x) => x.url);
+      const validImgs = m.images.map((img, j) => ({ img, j, url: safeImageFor(img) })).filter((x) => x.url);
       if (validImgs.length) {
         html += `<div class="msg-imgs">` + validImgs.map(({ img, j, url }) =>
           `<button class="msg-thumb" type="button" data-zoom-msg="${idx}" data-zoom-img="${j}" title="${esc(img.name || "image")} (${Number(img.width) || 0}x${Number(img.height) || 0})">` +
@@ -4380,7 +4407,7 @@ function fmtTokShort(n) {
   return n.toLocaleString();
 }
 
-function renderBudget() {
+function renderBudget({ stagedBlocked } = {}) {
   const prompt = budgetState.count;
   const replyMax = Math.max(0, Number(prefs.max_tokens) || 0);
   const hasMax = contextMax > 0;
@@ -4448,7 +4475,7 @@ function renderBudget() {
 
   const sendBtn = $("#send");
   if (!busy) {
-    if (sendBtn) sendBtn.disabled = Boolean(validateStagedForSend()) || overflow;
+    if (sendBtn) sendBtn.disabled = Boolean(stagedBlocked !== undefined ? stagedBlocked : validateStagedForSend()) || overflow;
     const nc = $("#newchat");
     const confirmArmed = nc && nc.dataset.confirm === "true";
     const toolsOk = parseTools().valid;
@@ -4605,8 +4632,8 @@ function setBusy(b) {
   });
   const warnTrim = $("#warn-trim");
   if (warnTrim) warnTrim.disabled = b || !getActivePath().length;
-  syncComposerState();
-  if (!b) renderBudget();
+  const stagedBlocked = syncComposerState();
+  if (!b) renderBudget({ stagedBlocked });
 }
 function validateBeforeSend() {
   if (prefs.output_format === "json_schema") {
@@ -4653,7 +4680,7 @@ function serializeUserMessage(mOrText, atts, { imageMode = "full", redactState =
     const m = mOrText;
     const text = serializeUserText(m.content || "", m.attachments);
     const validImgs = Array.isArray(m.images)
-      ? m.images.filter((img) => img && (safeImageUrl(img.dataUrl) || (imageMode === "dimensions" && Number(img.width) > 0 && Number(img.height) > 0)))
+      ? m.images.filter((img) => img && (safeImageFor(img) || (imageMode === "dimensions" && Number(img.width) > 0 && Number(img.height) > 0)))
       : [];
     if (validImgs.length) {
       const blocks = validImgs.map((img) => {
@@ -5278,6 +5305,8 @@ function refreshStats({ fromTimer = false } = {}) {
           const s = await r.json();
           if (!s || typeof s !== "object") throw new Error("bad stats");
           const wasUnreachable = serverReachability === "offline" || serverReachability === "authRequired";
+          const prevAuthRequired = authRequired;
+          const prevContextMax = contextMax;
           serverReachability = "online";
           if (authRequired) {
             authRequired = false;
@@ -5463,7 +5492,9 @@ function refreshStats({ fromTimer = false } = {}) {
       setText("#d-comp", "—");
       if (alertEl) alertEl.hidden = true;
     }
-    renderBudget();
+    if (contextMax !== prevContextMax || authRequired !== prevAuthRequired) {
+      renderBudget();
+    }
         } catch {
           serverReachability = "offline";
           $("#dot").className = "dot off";

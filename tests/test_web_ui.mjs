@@ -650,7 +650,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;const __initPropsInFlight = propsInFlight; globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeMeta, sanitizeNodeData, buildCleanTreeData, serializeTree, invalidateNodeBytes, stripAttachmentTextFromTreeData, deleteSubtree, markPathToRoot, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getServerProps: () => serverProps, getServerReachability: () => serverReachability, currentModel, isVisionLoaded, clearInitProps: () => { if (propsInFlight === __initPropsInFlight) { propsInFlight = null; propsSeq++; } }, applyVisionProps, getBudgetState: () => budgetState, computeDraftKey, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, renderFields, getBusy: () => busy, setBusy, findNextUserTurnIndex, trimOldestTurn, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback, exportTranscript, exportMarkdown, formatTranscriptMarkdown, parseAndValidateImportedTree, importTranscriptFile };`;
+  const instrumented = `${script}\n;const __initPropsInFlight = propsInFlight; globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeMeta, sanitizeNodeData, buildCleanTreeData, serializeTree, invalidateNodeBytes, stripAttachmentTextFromTreeData, deleteSubtree, markPathToRoot, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getServerProps: () => serverProps, getServerReachability: () => serverReachability, currentModel, isVisionLoaded, clearInitProps: () => { if (propsInFlight === __initPropsInFlight) { propsInFlight = null; propsSeq++; } }, applyVisionProps, getBudgetState: () => budgetState, computeDraftKey, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, renderFields, getBusy: () => busy, setBusy, findNextUserTurnIndex, trimOldestTurn, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, safeImageFor, SAFE_IMAGE_DATA_URL_RE, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback, exportTranscript, exportMarkdown, formatTranscriptMarkdown, parseAndValidateImportedTree, importTranscriptFile };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -5610,4 +5610,225 @@ test("mobile Escape closes the settings drawer and focuses #togglesettings while
   h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
   await genPromise;
   assert.equal(aborted, true, "Escape with no dialog/drawer open should abort generation");
+});
+
+test("safeImageFor caches per object, rejects unsafe URLs, and re-validates on in-place dataUrl mutation", () => {
+  const h = createHarness([]);
+  const re = h.api.SAFE_IMAGE_DATA_URL_RE;
+  const origTest = re.test.bind(re);
+  let testCalls = 0;
+  re.test = (str) => {
+    testCalls++;
+    return origTest(str);
+  };
+
+  const validPng = "data:image/png;base64,iVBORw0KGgo=";
+  const validJpeg = "data:image/jpeg;base64,/9j/4AAQSkZJRg==";
+  const unsafeSvg = "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=";
+
+  assert.equal(h.api.safeImageFor(null), "");
+  assert.equal(h.api.safeImageFor(undefined), "");
+  assert.equal(h.api.safeImageFor("not-an-object"), "");
+  assert.equal(testCalls, 0, "Non-object inputs should short-circuit before regex");
+
+  const img = { id: 1, name: "a.png", dataUrl: validPng };
+  assert.equal(h.api.safeImageFor(img), validPng);
+  assert.equal(testCalls, 1);
+
+  // Repeated calls with unchanged dataUrl hit the WeakMap cache.
+  assert.equal(h.api.safeImageFor(img), validPng);
+  assert.equal(h.api.safeImageFor(img), validPng);
+  assert.equal(testCalls, 1, "Cached valid dataUrl must not re-run SAFE_IMAGE_DATA_URL_RE.test");
+
+  // Mutating img.dataUrl in place to an unsafe URL invalidates the cache entry and rejects it.
+  img.dataUrl = unsafeSvg;
+  assert.equal(h.api.safeImageFor(img), "");
+  assert.equal(testCalls, 2, "Mutated dataUrl must re-run SAFE_IMAGE_DATA_URL_RE.test");
+  assert.equal(h.api.safeImageFor(img), "");
+  assert.equal(testCalls, 2, "Cached rejected dataUrl must not re-run SAFE_IMAGE_DATA_URL_RE.test");
+
+  // Mutating img.dataUrl in place to a different valid URL re-validates and accepts it.
+  img.dataUrl = validJpeg;
+  assert.equal(h.api.safeImageFor(img), validJpeg);
+  assert.equal(testCalls, 3);
+  assert.equal(h.api.safeImageFor(img), validJpeg);
+  assert.equal(testCalls, 3);
+
+  // Raw string helper remains uncached and enforces the same allowlist.
+  assert.equal(h.api.safeImageUrl(unsafeSvg), "");
+  assert.equal(h.api.safeImageUrl(validPng), validPng);
+  assert.equal(testCalls, 5);
+});
+
+test("idle refreshStats skips renderBudget when contextMax and authRequired are unchanged, and redraws when either changes", async () => {
+  const validPng = "data:image/png;base64,iVBORw0KGgo=";
+  const h = createHarness([
+    {
+      role: "user",
+      content: "Inspect image",
+      images: [{ id: 1, name: "img.png", bytes: 100, width: 64, height: 64, dataUrl: validPng }],
+    },
+  ]);
+
+  let statsStatus = 200;
+  let statsContextMax = 32768;
+  h.setFetch(async (url) => {
+    if (String(url).includes("/v1/stats")) {
+      if (statsStatus === 401) return { ok: false, status: 401, json: async () => ({}) };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          phase: "idle",
+          model: "test-model",
+          context_max: statsContextMax,
+          context_used: 128,
+          requests: 1,
+          vision: { loaded: true },
+        }),
+      };
+    }
+    if (String(url).includes("/props")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ model: "test-model", context_max: statsContextMax, vision_loaded: true }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ count: 64, context_max: statsContextMax }) };
+  });
+
+  await h.api.loadProps();
+  await h.api.refreshStats();
+
+  const re = h.api.SAFE_IMAGE_DATA_URL_RE;
+  const origTest = re.test.bind(re);
+  let regexCalls = 0;
+  re.test = (str) => {
+    regexCalls++;
+    return origTest(str);
+  };
+
+  const budgetText = h.byId.get("budget-text");
+  budgetText.textContent = "UNCHANGED_SENTINEL";
+
+  // Idle polls with unchanged contextMax and authRequired must skip renderBudget() and avoid regex scans.
+  await h.api.refreshStats();
+  await h.api.refreshStats();
+  assert.equal(budgetText.textContent, "UNCHANGED_SENTINEL", "Idle refreshStats must skip renderBudget when contextMax and authRequired are unchanged");
+  assert.equal(regexCalls, 0, "Idle refreshStats must not run SAFE_IMAGE_DATA_URL_RE.test");
+
+  // When context_max changes, refreshStats must invoke renderBudget().
+  statsContextMax = 65536;
+  await h.api.refreshStats();
+  assert.ok(budgetText.textContent.includes("65,536"), `Expected renderBudget() to update #budget-text on contextMax change, got: ${budgetText.textContent}`);
+  assert.equal(regexCalls, 0, "Cached history images must not re-run SAFE_IMAGE_DATA_URL_RE.test even when renderBudget() runs");
+
+  // When authRequired transitions true -> false with unchanged context_max, refreshStats must invoke renderBudget().
+  statsStatus = 401;
+  await h.api.refreshStats();
+  budgetText.textContent = "AUTH_RECOVERY_SENTINEL";
+  statsStatus = 200;
+  await h.api.refreshStats();
+  assert.notEqual(budgetText.textContent, "AUTH_RECOVERY_SENTINEL", "Auth recovery transition must invoke renderBudget()");
+  assert.equal(regexCalls, 0);
+});
+
+test("setBusy(false) and multi-file addImageFiles avoid redundant base64 regex scans and enforce exact body byte limits", async () => {
+  const validPngA = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ";
+  const validPngB = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0k";
+
+  class MockFileReader {
+    readAsDataURL(file) {
+      queueMicrotask(() => {
+        this.result = file._dataUrl;
+        if (this.onload) this.onload();
+      });
+    }
+  }
+  class MockImage {
+    set src(v) {
+      this._src = v;
+      queueMicrotask(() => {
+        this.naturalWidth = 64;
+        this.naturalHeight = 64;
+        if (this.onload) this.onload();
+      });
+    }
+  }
+
+  const h = createHarness([
+    {
+      role: "user",
+      content: "History turn",
+      images: [
+        { id: 1, name: "h1.png", bytes: 40, width: 64, height: 64, dataUrl: validPngA },
+        { id: 2, name: "h2.png", bytes: 40, width: 64, height: 64, dataUrl: validPngB },
+      ],
+    },
+  ], { FileReader: MockFileReader, Image: MockImage });
+
+  h.api.applyVisionProps({
+    vision_loaded: true,
+    vision_limits: {
+      max_images_per_request: 10,
+      max_image_bytes: 1024 * 1024,
+      max_image_edge: 4096,
+      max_image_pixels: 4_000_000,
+      max_request_pixels: 16_000_000,
+      max_body_bytes: 1024 * 1024,
+    },
+  });
+
+  const re = h.api.SAFE_IMAGE_DATA_URL_RE;
+  const origTest = re.test.bind(re);
+  let regexCalls = 0;
+  re.test = (str) => {
+    regexCalls++;
+    return origTest(str);
+  };
+
+  // setBusy(false) must not re-run SAFE_IMAGE_DATA_URL_RE.test on cached history images.
+  h.api.setBusy(true);
+  h.api.setBusy(false);
+  assert.equal(regexCalls, 0, "setBusy(false) must not rescan cached history images");
+
+  // Multi-file addImageFiles should scan each newly attached file exactly once (O(N), not O(N^2)).
+  const files = [0, 1, 2, 3].map((i) => ({
+    name: `new_${i}.png`,
+    type: "image/png",
+    size: 40,
+    _dataUrl: validPngA,
+  }));
+  await h.api.addImageFiles(files);
+  assert.equal(h.api.getStaged().length, 4);
+  assert.equal(regexCalls, 4, `Expected exactly 1 regex test per attached file (4), got ${regexCalls}`);
+
+  // Subsequent setBusy(false) with 2 history + 4 staged images must still perform 0 regex scans.
+  h.api.setBusy(true);
+  h.api.setBusy(false);
+  assert.equal(regexCalls, 4, "setBusy(false) with staged + history images must not re-run regex");
+
+  // Incremental body byte limit in addImageFiles must still reject an image that pushes total bytes over max_body_bytes.
+  h.byId.get("input").value = "Some composer draft text";
+  h.api.applyVisionProps({
+    vision_loaded: true,
+    max_body_bytes: 1200,
+    vision_limits: {
+      max_images_per_request: 10,
+      max_image_bytes: 1024 * 1024,
+      max_image_edge: 4096,
+      max_image_pixels: 4_000_000,
+      max_request_pixels: 16_000_000,
+    },
+  });
+  await h.api.addImageFiles([
+    { name: "too_big_body.png", type: "image/png", size: 40, _dataUrl: validPngB },
+  ]);
+  assert.equal(h.api.getStaged().length, 4, "Image exceeding max_body_bytes must be rejected");
+  assert.ok(
+    h.byId.get("attach-err-msg").textContent.includes("REQUEST BODY"),
+    `Expected REQUEST BODY limit error, got: ${h.byId.get("attach-err-msg").textContent}`
+  );
+  assert.equal(regexCalls, 5, "Only the 1 newly attempted file should have been regex-tested");
 });
