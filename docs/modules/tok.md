@@ -95,13 +95,19 @@ serializer matching Python `json.dumps(ensure_ascii=False)`; also used by the se
 `Server(tokenizer, backend, ServerConfig{...})`, `start()`, `stop()`, `wait()`. Dependency-free POSIX sockets with a
 bounded fixed worker pool (`min(worker_threads, max_connections)` joinable worker threads; default `worker_threads = 64`,
 `max_connections = 64`, rejecting excess connections with HTTP `503 Service Unavailable`), HTTP/1.1 keep-alive (disabled
-when queued connections are pending), opt-in constant-time Bearer API-key auth, same-origin-by-default exact-match CORS
-(rejecting wildcard `*`), and one generation at a time (`gen_mu_` mutex around the backend). Streamed SSE responses use
-an asynchronous bounded `SseWriter` over HTTP/1.1 chunked transfer encoding: a per-request writer thread drains queued
+when queued connections are pending), HTTP/1.1 `Transfer-Encoding: chunked` request bodies on `POST` endpoints (bounded
+by `max_body_bytes` and body read timeout), RFC 9112 absolute-form target normalization, `HEAD` support and `Allow`
+headers on all known routes, opt-in constant-time Bearer API-key auth, `Host` (`allowed_hosts` / loopback) and `Origin`
+validation (`403`), `Content-Type: application/json` enforcement on `POST` routes (`415`), same-origin-by-default
+exact-match CORS (rejecting wildcard `*`, echoing sanitized `Access-Control-Request-Headers` with `Vary`), baseline
+security response headers plus API/UI `Content-Security-Policy`, and one generation at a time (`gen_mu_` mutex around
+the backend). Streamed SSE responses use an asynchronous bounded `SseWriter` over HTTP/1.1 chunked transfer encoding (or
+unchunked `HTTP/1.0 200 OK` with `Connection: close` for HTTP/1.0 clients): a per-request writer thread drains queued
 frames (batched up to 64 KiB) with `sse_max_queued_chunks = 1024`, `sse_max_queued_bytes = 2 MiB`, a `200 ms`
 backpressure wait before overflow cancellation, an effective write deadline of `min(sse_write_timeout_ms,
-send_timeout_ms)` (`5000 ms` default), and periodic `: keepalive\n\n` SSE comment heartbeats every `sse_keepalive_ms`
-(`10000 ms` default, `<= 0` disables) during silent stretches.
+send_timeout_ms)` (`5000 ms` default), periodic `: keepalive\n\n` SSE comment heartbeats every `sse_keepalive_ms`
+(`10000 ms` default, `<= 0` disables) during silent stretches, and mid-stream `data: {"error": ...}\n\n` error frames
+followed by `data: [DONE]\n\n` on `Finish::Error`.
 
 **`ServerConfig` fields (`src/server/http.hpp`):**
 
@@ -115,6 +121,7 @@ send_timeout_ms)` (`5000 ms` default), and periodic `: keepalive\n\n` SSE commen
 | `max_body_bytes` | `64 MiB` (`64u << 20`) | Max HTTP request body size (`413` if exceeded) |
 | `api_key` | `""` | Empty = no auth; non-empty = require `Authorization: Bearer <api_key>` on protected routes |
 | `cors_origins` | `{}` | Exact-match CORS origin allowlist (empty omits `Access-Control-Allow-Origin`; `*` rejected) |
+| `allowed_hosts` | `{}` | Optional extra allowed `Host` values (`host` or `host:port`) for loopback or non-loopback reverse proxies (`403` otherwise) |
 | `max_ui_bytes` | `4 MiB` (`4u << 20`) | Max UI HTML file size (`413` if exceeded) |
 | `max_prompt_bytes` | `4 MiB` (`4u << 20`) | Fallback formatted prompt byte cap when `backend.max_context() == 0` |
 | `max_header_bytes` | `64 KiB` (`64u << 10`) | Max HTTP header block size (`431` if exceeded) |
@@ -133,24 +140,29 @@ send_timeout_ms)` (`5000 ms` default), and periodic `: keepalive\n\n` SSE commen
 | `sse_max_queued_bytes` | `2 MiB` (`2u << 20`) | Per-request async `SseWriter` queue byte limit (`0` = unbounded) |
 
 **Routes** (see `docs/serve.md` for full schemas and HTTP hardening / error-code rules):
-- `OPTIONS *` (CORS preflight, `204`), `GET /` and `GET /index.html` (web UI from `ui_path`), `GET /health` (and
-  `/v1/health`), `GET /v1/models` (and `/models`).
-- `GET /props` (and `/v1/props`): returns `model`, `n_ctx`, `default_max_tokens`, `max_body_bytes`, `tokenize`,
+- `OPTIONS *` (CORS preflight, `204`), `GET`/`HEAD` `/` and `/index.html` (web UI from `ui_path`), `GET`/`HEAD`
+  `/health` (and `/v1/health`), `GET`/`HEAD` `/v1/models` (and `/models`).
+- `GET`/`HEAD` `/props` (and `/v1/props`): returns `model`, `n_ctx`, `default_max_tokens`, `max_body_bytes`, `tokenize`,
   `supported_params`, `modalities.vision`, `vision_loaded`, optional `vision_limits`, `speculation` (`enabled`,
   `spec_k`), and `props_extra()` telemetry (`quant_profile`, optional `engram`, optional `dense_weights`).
-- `GET /v1/stats` (and `/stats`): returns `backend.status_json()` — live runtime fields (`model`, `phase`,
-  `prefill_done`, `prefill_total`, `generated`, `decode_tok_s`, `context_used`, `context_max`, `requests`) plus nested
-  `last`, `cache`, `arena`, `io`, `spec`, optional `engram`, and optional `memory` objects (`{}` on `EchoBackend`).
+- `GET`/`HEAD` `/v1/stats` (and `/stats`): returns `backend.status_json()` — live runtime fields (`model`, `phase`
+  `"idle" | "vision_encoding" | "prefill" | "decode"`, `prefill_done`, `prefill_total`, `generated`, `decode_tok_s`,
+  `context_used`, `context_max`, `requests`) plus nested `last`, `vision` (`loaded`, `proj_dim`, `max_image_tokens`,
+  `last_images`, `last_tokens`, `last_encode_ms`, `total_images`, `total_encode_ms`), `cache`, `arena`, `io`, `spec`,
+  optional `engram`, and optional `memory` objects (`{}` on `EchoBackend`).
 - `POST /v1/tokenize` (and `/tokenize`): accepts mutually exclusive `messages` (formatted via `chat::format_request`) or
   `content` (string with optional `parse_special` default `true`, `add_special` default `false`) plus optional
-  `return_tokens` (default `false`); returns `{count, context_max, remaining}` and optional `tokens`.
+  `return_tokens` (default `false`); returns `{count, context_max, remaining}`, optional `image_tokens`, and optional
+  `tokens`. For multimodal `messages`, counts SigLIP2 vision tokens on CPU via explicit `width`/`height` metadata or
+  inline base64 header inspection (`inspect_image_header` / `count_image_tokens`), expands `<｜deepseek_image｜>`
+  placeholders when `return_tokens: true`, and enforces vision/prompt limits (`400` / `413`).
 - `POST /v1/chat/completions` (and `/chat/completions`): messages -> `chat::format_request` -> `encode` (+ multimodal
   image attachment expansion when `mmproj` is loaded) -> backend; non-stream returns `message.{content,
   reasoning_content (thinking mode), tool_calls}` + usage + llama.cpp-style `timings`; stream sends `role` chunk,
   `reasoning_content` deltas until the `</think>` token, then `content` deltas, a final `tool_calls` delta if the reply
   contains a DSML block (content is held back only while its tail could still be the `\n\n<｜DSML｜ calls>` marker),
   `finish_reason` (`stop` | `length` | `tool_calls`), optional usage (`stream_options.include_usage`), `[DONE]`.
-- `POST /v1/completions` (and `/completions`): `prompt` string (special tokens parsed, no BOS added) or token-id array.
+- `POST /v1/completions` (and `/completions`): `prompt` string (special tokens parsed, no BOS added), flat token-id array, or bounded batch (`string[]` or nested `number[][]`, capped by `ServerConfig::max_completion_batch`).
 - Params: `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`,
   `frequency_penalty`, `repetition_penalty` (alias `repeat_penalty`), `repeat_last_n`, `seed`, `logit_bias`,
   `ignore_eos`, `stop` (string or list; streamed text never contains a prefix of a pending stop string).

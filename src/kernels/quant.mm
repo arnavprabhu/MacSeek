@@ -1,6 +1,7 @@
 // Host encode functions of the quant module.
 #import <Metal/Metal.h>
 #include "kernels/quant.hpp"
+#include "kernels/quant_support.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -243,16 +244,11 @@ void encode_matmul(Enc& e, QType t, const Buffer& W, int rows, int cols, const B
                    bool accumulate);
 namespace {
 struct QMmArgs { uint32_t n, rows, cols, row_bytes, x_stride, y_stride, accumulate, y_f16; };
-struct MmTile { int tm, tn, nsg, nbuf; };
 // fused dequant-tile kernel shape: 64-token tiles for small n, 128-token tiles otherwise (bench_qmatmul)
 MmTile mm_tile(int n) {
   static const std::string env = env_str("MACSEEK_MM_TILE", "");
   MmTile r = n <= 32 ? MmTile{32, 64, 4, 2} : n <= 96 ? MmTile{64, 64, 4, 2} : MmTile{128, 64, 4, 2};
-  if (!env.empty() && sscanf(env.c_str(), "%dx%d_b%d", &r.tm, &r.tn, &r.nbuf) == 3) {
-    r.nsg = (r.tm == 128 && r.tn == 128) ? 8 : 4;
-    int sg = 0;
-    if (sscanf(env.c_str(), "%*dx%*d_b%*d_s%d", &sg) == 1) r.nsg = sg;
-  }
+  if (!env.empty()) parse_mm_tile(env, r);
   return r;
 }
 constexpr size_t kDeqScratchMin = (size_t)80 << 20;  // covers L.q_b (32768x1280) and L.o_b (5120x8192) without growing
@@ -794,7 +790,6 @@ int moe_tm() { static const int v = (int)env_int("MACSEEK_MOEP_TM", 64); return 
 int moe_env_path() { static const int v = (int)env_int("MACSEEK_MOEP_PATH", 1); return v; }
 // Startup cooperative-tensor layout probe: 1 = probe once and fall back to path 0 on mismatch (default), 0 = skip probe
 bool moe_layout_check_enabled() { static const bool v = env_int("MACSEEK_MOEP_LAYOUT_CHECK", 1) != 0; return v; }
-struct MoeRKern { int tm, tn, tk, nsg; };
 // shared expert through pre-dequantized half weights + dense GEMMs (1, default) or the grouped kernels (0)
 bool moe_shared_dense() { static const bool v = env_int("MACSEEK_MOEP_SHDENSE", 1) != 0; return v; }
 // optimized register-path QDeqq (2 KB TG-staged IQ2_S, vectorized loads, 4 specializations) and TK=64 down (0 = baseline default, 1 = opt-in)
@@ -816,7 +811,7 @@ MoeRKern moe_rk(QType t, bool down, int cls) {
   if (d.tm) d.tk = down ? tk_dn : tk_gu;
   std::string v = env_str(envs[down][cls], "");
   if (v == "0") return MoeRKern{0, 0, 0, 0};
-  if (!v.empty()) sscanf(v.c_str(), "%dx%dk%ds%d", &d.tm, &d.tn, &d.tk, &d.nsg);
+  if (!v.empty()) parse_moe_rk(v, d);
   return d;
 }
 struct QMoePArgs { uint32_t n, total, dim, inter, rb_gu, rb_d, k_per_token; };

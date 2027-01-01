@@ -34,6 +34,8 @@ struct Options {
   int key_chunk = 16384;   // prefill indexer key chunk (multiple of 64). env MACSEEK_ATTN_KCHUNK
   int dec_rows_split = 64; // decode split-K rows per threadgroup (multiple of 16). env MACSEEK_ATTN_DEC_SPLIT
   int dec_heads_tg = 8;    // heads per sparse-attention threadgroup, decode (8|16). env MACSEEK_ATTN_DEC_HEADS
+  bool dec_sparse_packed = false;  // opt-in 8-row staged <= 16 KiB threadgroup SRAM decode/verify sparse kernels
+                                   // (attn_sparse_{,lc_}h8{,_n}_packed; hg == 8 only). env MACSEEK_ATTN_DEC_PACKED
   bool dec_fast_index = true;  // tensor-op decode scorer + histogram/compaction top-k (0: simdgroup scorer +
                                // single-threadgroup radix select). env MACSEEK_ATTN_DEC_FAST
   bool dec_list_opt = true;    // 32-key aliased TG SRAM candidate-list decode scorer (1: default, 0: 64-key baseline).
@@ -111,6 +113,19 @@ inline bool pf2_packed_from_env(bool dflt = false) {
 }
 inline int pf2_qblock_from_env(int dflt = 64) {
   return parse_pf2_qblock_str(std::getenv("MACSEEK_ATTN_PF2_QBLOCK"), dflt);
+}
+
+// Portable parser for MACSEEK_ATTN_DEC_PACKED (shared by Options::from_env and CPU tests).
+inline bool parse_dec_sparse_packed_str(const char* v, bool dflt = false) {
+  if (!v || !*v) return dflt;
+  errno = 0;
+  char* end = nullptr;
+  long parsed = std::strtol(v, &end, 10);
+  if (errno == ERANGE || end == v || *end != '\0') return dflt;
+  return parsed != 0;
+}
+inline bool dec_sparse_packed_from_env(bool dflt = false) {
+  return parse_dec_sparse_packed_str(std::getenv("MACSEEK_ATTN_DEC_PACKED"), dflt);
 }
 
 // All attention-side state + scratch. Layouts (all row-major, little endian):

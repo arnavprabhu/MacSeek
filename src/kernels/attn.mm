@@ -44,6 +44,7 @@ Options Options::from_env() {
   o.key_chunk = (int)env_int("MACSEEK_ATTN_KCHUNK", o.key_chunk);
   o.dec_rows_split = (int)env_int("MACSEEK_ATTN_DEC_SPLIT", o.dec_rows_split);
   o.dec_heads_tg = (int)env_int("MACSEEK_ATTN_DEC_HEADS", o.dec_heads_tg);
+  o.dec_sparse_packed = dec_sparse_packed_from_env(o.dec_sparse_packed);
   o.pf_heads_tg = (int)env_int("MACSEEK_ATTN_PF_HEADS", o.pf_heads_tg);
   o.dec_fast_index = env_int("MACSEEK_ATTN_DEC_FAST", 1) != 0;
   o.dec_list_opt = env_int("MACSEEK_IDX_DEC_LIST_OPT", 1) != 0;
@@ -792,8 +793,10 @@ void encode_sparse(Enc& e, State& s, int L, const Buffer& q, const Buffer& sinks
   const Buffer& ckv = r ? s.ckv[src_slot(kv_source_of(L))] : s.win[L];
   if (n == 1 && !(s.opt.dec_mpp && s.pfQ)) {
     static void* p_sp_h8 = Device::get().pipeline("attn_sparse_h8");
+    static void* p_sp_h8_p = Device::get().pipeline("attn_sparse_h8_packed");
     static void* p_sp_h16 = Device::get().pipeline("attn_sparse_h16");
     static void* p_sp_lc8 = Device::get().pipeline("attn_sparse_lc_h8");
+    static void* p_sp_lc8_p = Device::get().pipeline("attn_sparse_lc_h8_packed");
     static void* p_sp_lc16 = Device::get().pipeline("attn_sparse_lc_h16");
     static void* p_comb = Device::get().pipeline("attn_sparse_combine");
     const int rps = std::max(16, s.opt.dec_rows_split / 16 * 16);
@@ -801,7 +804,9 @@ void encode_sparse(Enc& e, State& s, int L, const Buffer& q, const Buffer& sinks
     SparseArgs a{start, 1, start + 1, ntop, splits, rps, 1.0f / std::sqrt((float)kD)};
     const int hg = s.opt.dec_heads_tg == 16 ? 16 : 8;
     const bool lc = fused_combine && splits > 1;
-    e.set_pipeline(lc ? (hg == 16 ? p_sp_lc16 : p_sp_lc8) : (hg == 16 ? p_sp_h16 : p_sp_h8));
+    const bool packed = hg == 8 && s.opt.dec_sparse_packed;
+    e.set_pipeline(lc ? (hg == 16 ? p_sp_lc16 : (packed ? p_sp_lc8_p : p_sp_lc8))
+                      : (hg == 16 ? p_sp_h16 : (packed ? p_sp_h8_p : p_sp_h8)));
     e.set_buffer(0, q); e.set_buffer(1, s.win[L]); e.set_buffer(2, s.win[L]); e.set_buffer(3, ckv);
     e.set_buffer(4, s.topk); e.set_buffer(5, sinks); e.set_buffer(6, tab_of(s, L)); e.set_buffer(7, out);
     e.set_buffer(8, s.part); e.set_buffer(9, s.ml); e.set_value(10, a);
@@ -900,16 +905,20 @@ void encode_sparse_verify(Enc& e, State& s, int L, const Buffer& q, const Buffer
   const int R = kWin + ntop;
   const Buffer& ckv = r ? s.ckv[src_slot(kv_source_of(L))] : s.win[L];
   static void* p_sp_h8 = Device::get().pipeline("attn_sparse_h8");
+  static void* p_sp_h8_p = Device::get().pipeline("attn_sparse_h8_packed");
   static void* p_sp_h16 = Device::get().pipeline("attn_sparse_h16");
   static void* p_sp_lc8 = Device::get().pipeline("attn_sparse_lc_h8");
+  static void* p_sp_lc8_p = Device::get().pipeline("attn_sparse_lc_h8_packed");
   static void* p_sp_lc16 = Device::get().pipeline("attn_sparse_lc_h16");
   static void* p_sp_lc8_n = Device::get().pipeline("attn_sparse_lc_h8_n");
+  static void* p_sp_lc8_n_p = Device::get().pipeline("attn_sparse_lc_h8_n_packed");
   static void* p_sp_lc16_n = Device::get().pipeline("attn_sparse_lc_h16_n");
   static void* p_comb = Device::get().pipeline("attn_sparse_combine");
   const int rps = std::max(16, s.opt.dec_rows_split / 16 * 16);
   const int splits = (R + rps - 1) / rps;
   const int hg = s.opt.dec_heads_tg == 16 ? 16 : 8;
   const bool lc = fused_combine && splits > 1;
+  const bool packed = hg == 8 && s.opt.dec_sparse_packed;
   const float scale = 1.0f / std::sqrt((float)kD);
   const int max_splits = (kWin + kTopk + 15) / 16;
   const size_t part_stride = (size_t)max_splits * kH * kD * 4;
@@ -918,7 +927,7 @@ void encode_sparse_verify(Enc& e, State& s, int L, const Buffer& q, const Buffer
   if (lc && batch_sp && n >= 2 && n <= 8) {
     // Single 3D dispatch (head_groups, n, splits): schedules all n tokens on the same KV split together for L2 reuse!
     SparseArgs a{start, n, start, ntop, splits, rps, scale};
-    e.set_pipeline(hg == 16 ? p_sp_lc16_n : p_sp_lc8_n);
+    e.set_pipeline(hg == 16 ? p_sp_lc16_n : (packed ? p_sp_lc8_n_p : p_sp_lc8_n));
     e.set_buffer(0, q); e.set_buffer(1, s.win[L]); e.set_buffer(2, chunk_kv); e.set_buffer(3, ckv);
     e.set_buffer(4, s.topk); e.set_buffer(5, sinks); e.set_buffer(6, tab_of(s, L)); e.set_buffer(7, out);
     e.set_buffer(8, s.part); e.set_buffer(9, s.ml); e.set_value(10, a);
@@ -937,7 +946,8 @@ void encode_sparse_verify(Enc& e, State& s, int L, const Buffer& q, const Buffer
     const Buffer ml_t = s.ml.sub((size_t)t * ml_stride, ml_stride);
     const Buffer cnt_t = s.dec_cnt.sub((size_t)t * 64, 64);
     SparseArgs a{pos, 1, start, ntop, splits, rps, scale};
-    e.set_pipeline(lc ? (hg == 16 ? p_sp_lc16 : p_sp_lc8) : (hg == 16 ? p_sp_h16 : p_sp_h8));
+    e.set_pipeline(lc ? (hg == 16 ? p_sp_lc16 : (packed ? p_sp_lc8_p : p_sp_lc8))
+                      : (hg == 16 ? p_sp_h16 : (packed ? p_sp_h8_p : p_sp_h8)));
     e.set_buffer(0, q_t); e.set_buffer(1, s.win[L]); e.set_buffer(2, chunk_kv); e.set_buffer(3, ckv);
     e.set_buffer(4, topk_t); e.set_buffer(5, sinks); e.set_buffer(6, tab_of(s, L)); e.set_buffer(7, out_t);
     e.set_buffer(8, part_t); e.set_buffer(9, ml_t); e.set_value(10, a);
