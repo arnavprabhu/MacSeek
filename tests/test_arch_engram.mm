@@ -98,7 +98,7 @@ int main() {
     std::vector<uint8_t> raw(n_rows * stride);
     for (int i = 0; i < n_rows; i++) rand_blocks(r, &raw[i * stride], 8, 18, 0);
     Buffer bs = up(raw.data(), raw.size()), bd = d.alloc(n_rows * 256 * 4);
-    { Enc e; arch::encode_iq4nl_rows(e, bs, stride, bd, n_rows); e.wait(); }
+    { Enc e; arch::encode_engram_rows(e, 20, bs, stride, bd, n_rows); e.wait(); }
     std::vector<float> ref(n_rows * 256);
     for (int i = 0; i < n_rows; i++) ref_arch::iq4nl_row(&raw[i * stride], &ref[i * 256], 256);
     printf("iq4nl_rows synthetic\n");
@@ -110,7 +110,7 @@ int main() {
       bool rd = true;
       for (int i = 0; i < 6; i++) rd &= arch_test::read_tensor_bytes(t, rows[i] * 144, 144, &rr[i * 144]);
       Buffer bs2 = up(rr.data(), rr.size()), bd2 = d.alloc(6 * 256 * 4);
-      { Enc e; arch::encode_iq4nl_rows(e, bs2, 144, bd2, 6); e.wait(); }
+      { Enc e; arch::encode_engram_rows(e, 20, bs2, 144, bd2, 6); e.wait(); }
       std::vector<float> ref2(6 * 256);
       for (int i = 0; i < 6; i++) ref_arch::iq4nl_row(&rr[i * 144], &ref2[i * 256], 256);
       printf("iq4nl_rows real per_layer_token_embd rows (read %s), row0[0..3] = %g %g %g %g\n", rd ? "ok" : "FAILED",
@@ -133,8 +133,8 @@ int main() {
     Buffer bs = up(raw.data(), raw.size()), bh = d.alloc(n * 20480 * 4), b1 = d.alloc(n * 5120 * 4);
     {
       Enc e;
-      arch::encode_embed_q6k(e, bs, stride, bh, n, 4);
-      arch::encode_embed_q6k(e, bs, stride, b1, n, 1);
+      arch::encode_embed(e, 14, bs, stride, bh, n, 4);
+      arch::encode_embed(e, 14, bs, stride, b1, n, 1);
       e.wait();
     }
     std::vector<float> ref(n * 20480), ref1(n * 5120);

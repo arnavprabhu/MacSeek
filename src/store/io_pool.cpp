@@ -14,7 +14,8 @@ namespace ms {
 
 IoPool::IoPool(int threads, size_t scratch_bytes) : scratch_(scratch_bytes) {
   if (threads < 1) threads = 1;
-  batch_scope_ = env_bool("MACSEEK_IOPOOL_BATCH_SCOPE", true);
+  batch_scope_ = env_bool("MACSEEK_IOPOOL_BATCH_SCOPE", false);
+  bounce_ = env_bool("MACSEEK_IO_BOUNCE", false);
   for (int i = 0; i < threads; i++) workers_.emplace_back([this, i] { run(i); });
 }
 
@@ -138,32 +139,6 @@ size_t IoPool::inflight_prefetch_requests() const {
   return inflight_pf_;
 }
 
-void IoPool::promote(IoRequest* r, uint64_t batch_id) {
-  if (!r) return;
-  std::lock_guard<std::mutex> g(mu_);
-  if (r->priority == 0 || r->cancelled.load(std::memory_order_acquire)) return;
-  if (r->queued) {
-    for (auto it = q_[1].begin(); it != q_[1].end(); ++it) {
-      if (it->get() == r) {
-        IoRequestPtr p = *it;
-        q_[1].erase(it);
-        p->priority = 0;
-        p->batch_id = batch_id ? batch_id : next_batch_id();
-        if (p->pf_tracked) {
-          p->pf_tracked = false;
-          inflight_pf_--;
-        }
-        q_[0].push_back(std::move(p));
-        return;
-      }
-    }
-  } else if (r->pf_tracked) {
-    r->priority = 0;
-    r->pf_tracked = false;
-    inflight_pf_--;
-  }
-}
-
 void IoPool::cancel(IoRequest* r) {
   if (!r) return;
   r->cancelled.store(true, std::memory_order_release);
@@ -206,7 +181,7 @@ void IoPool::run(int id) {
   char* scratch = (char*)mmap(nullptr, sb, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
   if (scratch == MAP_FAILED) { perror("io scratch"); abort(); }
   // MACSEEK_IO_BOUNCE=1 (diagnostic): DMA into a private bounce buffer, then CPU-copy into the destination
-  static const bool bounce = env_bool("MACSEEK_IO_BOUNCE", false);
+  const bool bounce = bounce_;
   char* bb = nullptr; size_t bbn = 0;
   for (;;) {
     IoRequestPtr r; size_t idx; bool wake;
@@ -246,8 +221,16 @@ void IoPool::run(int id) {
       if (bounce && c.dst) {
         if (c.len > bbn) {
           if (bb) munmap(bb, bbn);
-          bbn = ((size_t)c.len + 16383) & ~(size_t)16383;
-          bb = (char*)mmap(nullptr, bbn, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+          bb = nullptr;
+          bbn = 0;
+          const size_t new_bbn = ((size_t)c.len + 16383) & ~(size_t)16383;
+          char* new_bb = (char*)mmap(nullptr, new_bbn, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+          if (new_bb == MAP_FAILED) {
+            perror("io bounce");
+            abort();
+          }
+          bb = new_bb;
+          bbn = new_bbn;
         }
         got = pread_full(c.fd, bb, c.len, c.off);
         if (got > 0) memcpy(dst, bb, (size_t)got);

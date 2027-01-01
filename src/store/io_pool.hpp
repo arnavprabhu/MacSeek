@@ -55,7 +55,6 @@ class IoPool {
   uint64_t next_batch_id();          // allocate a unique non-zero batch_id to group promote/submit calls
   void submit(IoRequestPtr r, uint64_t batch_id = 0);       // r->priority selects the queue
   void submit(std::vector<IoRequestPtr>& rs, uint64_t batch_id = 0);   // batch: one lock + one wake-up for all (cleared on return)
-  void promote(IoRequest* r, uint64_t batch_id = 0);        // move a queued low-priority request to the demand queue (no-op otherwise)
   // Atomically promote queued low-priority requests and submit new requests under one shared batch_id (both vectors cleared).
   void promote_and_submit(std::vector<IoRequestPtr>& to_promote, std::vector<IoRequestPtr>& to_submit,
                           uint64_t batch_id = 0);
@@ -75,7 +74,8 @@ class IoPool {
   bool stop_ = false;
   int idle_ = 0;
   std::atomic<uint64_t> next_batch_{0};
-  bool batch_scope_ = true;
+  bool batch_scope_ = false;
+  bool bounce_ = false;
   size_t scratch_;
   std::vector<std::thread> workers_;
   std::atomic<uint64_t> reads_{0}, bytes_{0};

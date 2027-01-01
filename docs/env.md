@@ -3,7 +3,7 @@
 MacSeek reads `MACSEEK_*` environment variables through the helpers in `src/core/env.hpp` (`env_int`, `env_bool`, `env_f`, `env_str`) and a small number of direct `getenv()` lookups.
 
 - **Boolean flags**: parsed as integers (`0` = off, non-zero integer = on; unset or empty string uses the default). `MACSEEK_VERBOSE` uses `env_bool()` consistently across `src/model/ds41.mm` (default `true`), `src/app/main.cpp` (default `false`), and `src/store/experts.mm` (default `false`), so `MACSEEK_VERBOSE=0` disables verbose logs everywhere and `MACSEEK_VERBOSE=1` enables them everywhere.
-- **Scope**: this document covers all **227** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
+- **Scope**: this document covers all **226** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
   1. [Tier 1: User-facing runtime variables](#tier-1-user-facing-runtime-variables)
   2. [Tier 2: Advanced tuning variables](#tier-2-advanced-tuning-variables)
   3. [Tier 3: Internal debug, profiling, and test variables](#tier-3-internal-debug-profiling-and-test-variables)
@@ -86,13 +86,12 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_LFU_DECAY` | `0.5` | `src/store/experts.mm` | Aging multiplier applied to LFU counts every `MACSEEK_LFU_PERIOD` demand accesses. |
 | `MACSEEK_LFU_PERIOD` | `262144` | `src/store/experts.mm` | Number of demand accesses between LFU aging passes. |
 | `MACSEEK_LFU_COST_ALPHA` | `0.0` | `src/model/ds41.mm` | Stall-weighted per-layer LFU cost weight (`0.0` = uniform). |
-| `MACSEEK_RING_SLOTS` | `0` | `src/store/experts.mm` | Number of bulk-stream staging ring slots (`0` disables `stream()`). |
 | `MACSEEK_IO_THREADS` | `8` | `src/store/experts.mm` | Number of `pread` worker threads in the expert `IoPool`. |
 | `MACSEEK_READ_CHUNK_KB` | `384` | `src/store/experts.mm` | Split size in KiB for each expert matrix SSD read (`0` = one `pread` per matrix). |
 | `MACSEEK_IO_ALIGN` | `16384` | `src/store/experts.mm` | Byte alignment for SSD read ranges (power of 2 `<= 16384`, `1` = exact). |
 | `MACSEEK_IO_BOUNCE` | `0` | `src/store/io_pool.cpp` | Read into a bounce buffer before copying to the GPU slot (`1` = enabled). |
 | `MACSEEK_IO_PF_GU2` | `0` | `src/store/io_pool.cpp` | Enable two-phase gate+up I/O splitting during prefill reads (`1` = enabled). |
-| `MACSEEK_IOPOOL_BATCH_SCOPE` | `1` | `src/store/io_pool.cpp` | Restrict demand-queue gate+up-first chunk reordering in `IoPool` to requests sharing the head request's `batch_id` (`1` = batch-scoped, `0` = legacy cross-batch global lookahead). |
+| `MACSEEK_IOPOOL_BATCH_SCOPE` | `0` | `src/store/io_pool.cpp` | Restrict demand-queue gate+up-first chunk reordering in `IoPool` to requests sharing the head request's `batch_id` (`0` = legacy cross-batch global lookahead, `1` = opt-in batch-scoped). |
 | `MACSEEK_PF_COLD` | `1` | `src/store/experts.mm` | Insert prefetched experts as cold candidates so unused prefetches evict first. |
 | `MACSEEK_PF_QDEPTH_CAP` | `0` (uncapped; `4` when `MACSEEK_PF_SLOT_AUTO=1` on large slots) | `src/store/prefetch_policy.hpp` | Maximum in-flight prefetch queue depth (`0` = no cap). |
 | `MACSEEK_PF_SLOT_AUTO` | `0` | `src/store/prefetch_policy.hpp` | Opt-in slot-size-aware decode/verify prefetch caps when slot size exceeds `MACSEEK_PF_LARGE_SLOT_MB` (`0` = legacy defaults; `1` = enable). |

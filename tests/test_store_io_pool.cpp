@@ -2,6 +2,7 @@
 // queued_prefetch_requests, global & batch-scoped tag==0 priority scheduling, mixed promote+submit shared
 // batch_id two-phase wait_gu() ordering, on_chunk / scratch path, error accounting, multi-threaded integrity,
 // and parallel multi-chunk single-request worker wake-up.
+#include "store/experts.hpp"
 #include "store/io_pool.hpp"
 #include "store/prefetch_policy.hpp"
 
@@ -13,6 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -398,11 +401,13 @@ bool test_promote_and_queued_prefetch(const TempFile& tf) {
   pool.submit(batch);
   ok &= pool.queued_prefetch_requests() == 2;
 
-  // Promote pf2 from q_[1] to q_[0]; calling promote again should be a no-op.
-  pool.promote(pf2.get());
+  // Promote pf2 from q_[1] to q_[0]; calling promote_and_submit again should be a no-op.
+  std::vector<IoRequestPtr> to_promote = {pf2}, to_submit;
+  pool.promote_and_submit(to_promote, to_submit);
   ok &= pool.queued_prefetch_requests() == 1;
   ok &= pf2->priority == 0;
-  pool.promote(pf2.get());
+  to_promote = {pf2};
+  pool.promote_and_submit(to_promote, to_submit);
   ok &= pool.queued_prefetch_requests() == 1;
 
   gate.release();
@@ -558,10 +563,10 @@ bool test_scratch_on_chunk_and_errors(const TempFile& tf) {
   return ok;
 }
 
-// MACSEEK_IOPOOL_BATCH_SCOPE=1 (and unset default) finishes all Group 0 tag==1 chunks before popping Group 1 tag==0 chunks.
-bool test_batch_scoped_two_groups(const TempFile& tf, bool unset_env) {
+// MACSEEK_IOPOOL_BATCH_SCOPE=1 finishes all Group 0 tag==1 chunks before popping Group 1 tag==0 chunks.
+bool test_batch_scoped_two_groups(const TempFile& tf) {
   bool ok = true;
-  ScopedEnv env("MACSEEK_IOPOOL_BATCH_SCOPE", unset_env ? nullptr : "1");
+  ScopedEnv env("MACSEEK_IOPOOL_BATCH_SCOPE", "1");
   IoPool pool(1);
 
   Gate gate;
@@ -606,7 +611,7 @@ bool test_batch_scoped_two_groups(const TempFile& tf, bool unset_env) {
   ok &= last_g0_tag1 < first_g1_tag0;
   ok &= last_g1_tag0 < first_g1_tag1;
 
-  printf("batch_scoped_two_groups(%s): %s\n", unset_env ? "unset" : "1", ok ? "ok" : "FAIL");
+  printf("batch_scoped_two_groups(1): %s\n", ok ? "ok" : "FAIL");
   return ok;
 }
 
@@ -649,7 +654,7 @@ bool test_single_decode_batch_gu_parity(const TempFile& tf) {
   return ok;
 }
 
-// Two ungrouped promote() calls (default batch_id=0) on requests from one q_[1] batch receive distinct batch_ids.
+// Two ungrouped promote_and_submit() calls (default batch_id=0) on requests from one q_[1] batch receive distinct batch_ids.
 bool test_promoted_prefetch_distinct_batch_ids(const TempFile& tf) {
   bool ok = true;
   ScopedEnv env("MACSEEK_IOPOOL_BATCH_SCOPE", "1");
@@ -675,8 +680,10 @@ bool test_promoted_prefetch_distinct_batch_ids(const TempFile& tf) {
   const uint64_t pf_bid1 = r1->batch_id;
   ok &= pf_bid0 != 0 && pf_bid0 == pf_bid1;
 
-  pool.promote(r0.get());
-  pool.promote(r1.get());
+  std::vector<IoRequestPtr> to_promote = {r0}, to_submit;
+  pool.promote_and_submit(to_promote, to_submit);
+  to_promote = {r1};
+  pool.promote_and_submit(to_promote, to_submit);
   ok &= r0->batch_id != pf_bid0 && r1->batch_id != pf_bid1;
   ok &= r0->batch_id != r1->batch_id;
 
@@ -773,7 +780,7 @@ bool test_mixed_promote_and_submit_shared_batch(const TempFile& tf) {
     ok &= last_g1_tag0 == 19 && first_g1_tag1 == 20;
   }
 
-  // 2. Explicit shared batch_id via next_batch_id() + promote(r, bid) + submit(rs, bid)
+  // 2. Explicit shared batch_id via next_batch_id() + promote_and_submit({pf}, {}, bid) + submit(rs, bid)
   {
     IoPool pool(1);
     Gate gate;
@@ -790,7 +797,8 @@ bool test_mixed_promote_and_submit_shared_batch(const TempFile& tf) {
     pool.submit(pf);
 
     const uint64_t bid = pool.next_batch_id();
-    pool.promote(pf.get(), bid);
+    std::vector<IoRequestPtr> to_promote = {pf}, to_submit;
+    pool.promote_and_submit(to_promote, to_submit, bid);
     auto miss = make_tagged_request(tf.fd, 0, 1, 2, 2, 0, bufs[1], log_mu, log, gu_done, latch);
     std::vector<IoRequestPtr> misses = {miss};
     pool.submit(misses, bid);
@@ -821,10 +829,10 @@ bool test_mixed_promote_and_submit_shared_batch(const TempFile& tf) {
   return ok;
 }
 
-// MACSEEK_IOPOOL_BATCH_SCOPE=0 preserves legacy cross-batch global tag==0 lookahead.
-bool test_legacy_global_scan(const TempFile& tf) {
+// MACSEEK_IOPOOL_BATCH_SCOPE=0 (and unset default) preserves legacy cross-batch global tag==0 lookahead.
+bool test_legacy_global_scan(const TempFile& tf, bool unset_env) {
   bool ok = true;
-  ScopedEnv env("MACSEEK_IOPOOL_BATCH_SCOPE", "0");
+  ScopedEnv env("MACSEEK_IOPOOL_BATCH_SCOPE", unset_env ? nullptr : "0");
   IoPool pool(1);
 
   Gate gate;
@@ -857,7 +865,7 @@ bool test_legacy_global_scan(const TempFile& tf) {
   }
   ok &= last_g1_tag0 < first_g0_tag1;
 
-  printf("legacy_global_scan(0): %s\n", ok ? "ok" : "FAIL");
+  printf("legacy_global_scan(%s): %s\n", unset_env ? "unset" : "0", ok ? "ok" : "FAIL");
   return ok;
 }
 
@@ -1120,11 +1128,16 @@ bool test_inflight_prefetch_tracking(const TempFile& tf) {
     ok &= pool.queued_prefetch_requests() == 0;
     ok &= pool.inflight_prefetch_requests() == 2;
 
+    auto promote_one = [&](const IoRequestPtr& r) {
+      std::vector<IoRequestPtr> to_promote = {r}, to_submit;
+      pool.promote_and_submit(to_promote, to_submit);
+    };
+
     // Promote active pf0 (no longer in q_[1]) -> decrements inflight_pf_ once; repeat promote is a no-op.
-    pool.promote(pf0.get());
+    promote_one(pf0);
     ok &= pf0->priority == 0;
     ok &= pool.inflight_prefetch_requests() == 1;
-    pool.promote(pf0.get());
+    promote_one(pf0);
     ok &= pool.inflight_prefetch_requests() == 1;
 
     // Cancel active pf1 while its chunks are still running -> stays 1 until workers finish, then 0 (no underflow).
@@ -1135,14 +1148,14 @@ bool test_inflight_prefetch_tracking(const TempFile& tf) {
     ok &= pool.inflight_prefetch_requests() == 1;
 
     // Promoting a cancelled prefetch must be a no-op.
-    pool.promote(pf1.get());
+    promote_one(pf1);
     ok &= pool.inflight_prefetch_requests() == 1;
 
     release_gate.release();
     ok &= done_latch.wait_for_ms(5000);
     ok &= pool.inflight_prefetch_requests() == 0;
     // Post-completion promote/cancel must never underflow.
-    pool.promote(pf0.get());
+    promote_one(pf0);
     pool.cancel(pf1.get());
     ok &= pool.inflight_prefetch_requests() == 0;
   }
@@ -1223,6 +1236,92 @@ bool test_inflight_prefetch_tracking(const TempFile& tf) {
   return ok;
 }
 
+bool test_bounce_and_short_reads(const TempFile& tf) {
+  bool ok = true;
+  ScopedEnv bounce_env("MACSEEK_IO_BOUNCE", "1");
+  IoPool pool(2);
+
+  // 1. Valid reads through MACSEEK_IO_BOUNCE=1 (including growing the bounce buffer across chunk sizes)
+  {
+    Latch latch(1);
+    std::vector<char> buf1(1024, 0), buf2(24576, 0);
+    auto req = std::make_shared<IoRequest>();
+    req->priority = 0;
+    req->chunks.push_back({tf.fd, 512, (uint32_t)buf1.size(), buf1.data(), 0});
+    req->chunks.push_back({tf.fd, 4096, (uint32_t)buf2.size(), buf2.data(), 1});
+    req->on_done = [&](IoRequest&) { latch.count_down(); };
+    pool.submit(req);
+    latch.wait();
+
+    ok &= req->errors.load() == 0;
+    ok &= req->bytes.load() == buf1.size() + buf2.size();
+    ok &= memcmp(buf1.data(), tf.data.data() + 512, buf1.size()) == 0;
+    ok &= memcmp(buf2.data(), tf.data.data() + 4096, buf2.size()) == 0;
+  }
+
+  // 2. Short read (straddling EOF), zero-byte EOF read, and bad fd error accounting under bounce mode
+  {
+    Latch latch(1);
+    std::vector<char> short_buf(256, 0), eof_buf(128, 0), err_buf(64, 0);
+    const uint64_t near_eof = tf.data.size() - 64;
+    auto req = std::make_shared<IoRequest>();
+    req->priority = 0;
+    req->chunks.push_back({tf.fd, near_eof, 256, short_buf.data(), 0});
+    req->chunks.push_back({tf.fd, (uint64_t)tf.data.size(), 128, eof_buf.data(), 0});
+    req->chunks.push_back({-1, 0, 64, err_buf.data(), 1});
+    req->on_done = [&](IoRequest&) { latch.count_down(); };
+    pool.submit(req);
+    latch.wait();
+
+    ok &= req->errors.load() == 3;
+    ok &= req->bytes.load() == 64;
+    ok &= memcmp(short_buf.data(), tf.data.data() + near_eof, 64) == 0;
+  }
+
+  printf("bounce_and_short_reads: %s\n", ok ? "ok" : "FAIL");
+  return ok;
+}
+
+bool test_parse_routing_stats() {
+  bool ok = true;
+  const std::string path = "/tmp/macseek_test_rstats_" + std::to_string((long)getpid()) + ".txt";
+  auto write_file = [&](const std::string& content) {
+    std::ofstream out(path, std::ios::trunc);
+    out << content;
+    return out.good();
+  };
+
+  std::vector<double> out;
+  // Valid file with comments and blank lines
+  ok &= write_file("# routing stats\n\n10 20 30\n# second layer\n0 5.5 100\n");
+  ok &= parse_routing_stats(path, 2, 3, out);
+  ok &= out.size() == 6 && out[0] == 10.0 && out[2] == 30.0 && out[4] == 5.5 && out[5] == 100.0;
+
+  // Invalid dimensions: nl <= 0, ne <= 0, nl * ne > INT_MAX
+  ok &= !parse_routing_stats(path, 0, 3, out);
+  ok &= !parse_routing_stats(path, -1, 3, out);
+  ok &= !parse_routing_stats(path, 2, 0, out);
+  ok &= !parse_routing_stats(path, 2, -4, out);
+  ok &= !parse_routing_stats(path, 100000, 100000, out);
+
+  // Non-finite and negative values must be rejected
+  for (const char* bad : {"10 NaN 30\n0 1 2\n", "10 inf 30\n0 1 2\n", "10 -inf 30\n0 1 2\n", "10 -1 30\n0 1 2\n"}) {
+    ok &= write_file(bad);
+    ok &= !parse_routing_stats(path, 2, 3, out);
+  }
+
+  // Truncated line / missing rows / nonexistent path
+  ok &= write_file("10 20\n0 1 2\n");
+  ok &= !parse_routing_stats(path, 2, 3, out);
+  ok &= write_file("10 20 30\n");
+  ok &= !parse_routing_stats(path, 2, 3, out);
+  unlink(path.c_str());
+  ok &= !parse_routing_stats(path, 2, 3, out);
+
+  printf("parse_routing_stats: %s\n", ok ? "ok" : "FAIL");
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1233,15 +1332,17 @@ int main() {
   ok &= test_promote_and_queued_prefetch(tf);
   ok &= test_global_tag0_priority(tf);
   ok &= test_scratch_on_chunk_and_errors(tf);
-  ok &= test_batch_scoped_two_groups(tf, false);
-  ok &= test_batch_scoped_two_groups(tf, true);
+  ok &= test_batch_scoped_two_groups(tf);
   ok &= test_single_decode_batch_gu_parity(tf);
   ok &= test_promoted_prefetch_distinct_batch_ids(tf);
   ok &= test_mixed_promote_and_submit_shared_batch(tf);
-  ok &= test_legacy_global_scan(tf);
+  ok &= test_legacy_global_scan(tf, false);
+  ok &= test_legacy_global_scan(tf, true);
   ok &= test_multithreaded_batch_scoped_integrity(tf);
   ok &= test_multi_chunk_single_request_wakeup(tf);
   ok &= test_inflight_prefetch_tracking(tf);
+  ok &= test_bounce_and_short_reads(tf);
+  ok &= test_parse_routing_stats();
   printf(ok ? "test_store_io_pool: ALL OK\n" : "test_store_io_pool: FAILED\n");
   return ok ? 0 : 1;
 }
