@@ -222,10 +222,11 @@ void test_env_flag() {
   }
   unsetenv("MACSEEK_SPEC_RESET_TIER_ON_SYNC");
 
+  // Default (unset) is 0 (opt-in); explicit 1 enables; explicit 0 disables.
   unsetenv("MACSEEK_SPEC_EXTRAP_COST");
   {
     SpecDrafter d;
-    CHECK(d.extrap_cost_enabled() == true);
+    CHECK(d.extrap_cost_enabled() == false);
   }
   setenv("MACSEEK_SPEC_EXTRAP_COST", "1", 1);
   {

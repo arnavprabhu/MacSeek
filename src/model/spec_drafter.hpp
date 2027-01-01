@@ -37,7 +37,7 @@ class SpecDrafter {
     bool adaptive = true;    // enable live cost-model DP & per-tier calibration
     int norm_curve = -1;     // -1 = MACSEEK_SPEC_NORM_CURVE env (default 1), 0 = legacy fixed ms, 1 = ratio scaling
     int warmup_steps = -1;   // -1 = MACSEEK_SPEC_WARMUP_STEPS env (default 4), 0 = legacy immediate EMA lock
-    int extrap_cost = -1;    // -1 = MACSEEK_SPEC_EXTRAP_COST env (default 1), 0 = legacy priors & binary reach, 1 = extrapolated costs & continuous acceptance
+    int extrap_cost = -1;    // -1 = MACSEEK_SPEC_EXTRAP_COST env (default 0, opt-in), 0 = legacy priors & binary reach, 1 = extrapolated costs & continuous acceptance
     size_t max_undo_tokens = 8192; // cap post-checkpoint undo log growth; disables rollback if exceeded
     bool raw_prob_cal = (ms::env_int("MACSEEK_SPEC_RAW_CAL", 1) != 0);  // accumulate raw_p in tier calibration
     bool reset_tier_on_sync = (ms::env_int("MACSEEK_SPEC_RESET_TIER_ON_SYNC", 1) != 0);  // reset tier priors on sync_prompt
@@ -233,7 +233,7 @@ class SpecDrafter {
   void reset_stats() {
     norm_curve_ = (o_.norm_curve >= 0) ? (o_.norm_curve != 0) : (ms::env_int("MACSEEK_SPEC_NORM_CURVE", 1) != 0);
     warmup_steps_ = (o_.warmup_steps >= 0) ? o_.warmup_steps : (int)std::max<long>(0, ms::env_int("MACSEEK_SPEC_WARMUP_STEPS", 4));
-    extrap_cost_ = (o_.extrap_cost >= 0) ? (o_.extrap_cost != 0) : (ms::env_int("MACSEEK_SPEC_EXTRAP_COST", 1) != 0);
+    extrap_cost_ = (o_.extrap_cost >= 0) ? (o_.extrap_cost != 0) : (ms::env_int("MACSEEK_SPEC_EXTRAP_COST", 0) != 0);
     for (int k = 0; k < 9; k++) { cost_hit_[k] = kLegacyHits[k]; cost_miss_[k] = kLegacyMiss[k]; k_seen_[k] = 0; }
     ref_k1_ms_ = kBaseK1Ms;
     reset_tier_calibration();
@@ -1066,7 +1066,7 @@ class SpecDrafter {
   float cost_miss_[9] = {};
   int k_seen_[9] = {};
   bool norm_curve_ = true;
-  bool extrap_cost_ = true;
+  bool extrap_cost_ = false;
   int warmup_steps_ = 4;
   float ref_k1_ms_ = kBaseK1Ms;
   long tier_props_[kNumTiers] = {};

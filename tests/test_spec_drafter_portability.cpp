@@ -635,11 +635,11 @@ ExtrapReplayStats replay_with_curve(const std::vector<int32_t>& ids, int prompt_
 }
 
 void test_extrap_cost_env_and_legacy_rollback() {
-  // 1) Default env (unset) -> enabled; explicit 1 -> enabled; explicit 0 -> disabled.
+  // 1) Default env (unset) -> disabled (opt-in); explicit 1 -> enabled; explicit 0 -> disabled.
   {
     ScopedEnv env("MACSEEK_SPEC_EXTRAP_COST", nullptr);
     SpecDrafter d;
-    CHECK(d.extrap_cost_enabled());
+    CHECK(!d.extrap_cost_enabled());
   }
   {
     ScopedEnv env("MACSEEK_SPEC_EXTRAP_COST", "1");
@@ -667,11 +667,12 @@ void test_extrap_cost_env_and_legacy_rollback() {
     }
   }
 
-  // 2) MACSEEK_SPEC_EXTRAP_COST=0 reproduces explicit opt.extrap_cost=0 replay decisions bit-for-bit.
+  // 2) Default (unset) and MACSEEK_SPEC_EXTRAP_COST=0 reproduce explicit opt.extrap_cost=0
+  // replay decisions bit-for-bit.
   auto ids = load_ids("tools/prompts/json.ids");
   CHECK(!ids.empty());
   auto linear_ms = [](int k, int /*keep*/) -> double { return 39.0 + 12.0 * (k - 1); };
-  ExtrapReplayStats st_opt0, st_env0;
+  ExtrapReplayStats st_opt0, st_env0, st_default;
   {
     ScopedEnv env("MACSEEK_SPEC_EXTRAP_COST", "1");
     SpecDrafter::Options opt;
@@ -683,9 +684,19 @@ void test_extrap_cost_env_and_legacy_rollback() {
     SpecDrafter::Options opt;
     st_env0 = replay_with_curve(ids, 64, linear_ms, opt);
   }
+  {
+    ScopedEnv env("MACSEEK_SPEC_EXTRAP_COST", nullptr);
+    SpecDrafter::Options opt;
+    st_default = replay_with_curve(ids, 64, linear_ms, opt);
+  }
   CHECK(st_env0.total_steps == st_opt0.total_steps);
   CHECK(st_env0.total_tokens == st_opt0.total_tokens);
-  for (int k = 1; k <= 8; k++) CHECK(st_env0.k_counts[k] == st_opt0.k_counts[k]);
+  CHECK(st_default.total_steps == st_opt0.total_steps);
+  CHECK(st_default.total_tokens == st_opt0.total_tokens);
+  for (int k = 1; k <= 8; k++) {
+    CHECK(st_env0.k_counts[k] == st_opt0.k_counts[k]);
+    CHECK(st_default.k_counts[k] == st_opt0.k_counts[k]);
+  }
 }
 
 void test_extrap_cost_linear_unlocks_k6_to_k8() {
