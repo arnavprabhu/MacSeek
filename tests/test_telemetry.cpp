@@ -221,23 +221,64 @@ void test_props_and_stats_serialization() {
   json::Value mh = json::parse_or_null(ds41::build_memory_stats_json(healthy, base, false).dump());
   CHECK(mh["total"].as_int() == (long long)(64 * G));
   CHECK(mh["pressure"].as_bool() == false);
+  CHECK(mh["pressure_reasons"].is_array());
+  CHECK(mh["pressure_reasons"].size() == 0);
   CHECK(mh["swap_delta"].as_int() == 0);
   CHECK(mh["compressed_delta"].as_int() == -(long long)(64ull << 20));
 
-  json::Value mp_flag = ds41::build_memory_stats_json(healthy, base, true);
+  // Sub-threshold swap growth (4 MiB and exact 128 MiB boundary) must stay healthy with empty pressure_reasons.
+  MemStatus swap_minor = base;
+  swap_minor.swap_used = base.swap_used + (4ull << 20);
+  json::Value ms_minor = json::parse_or_null(ds41::build_memory_stats_json(swap_minor, base, false).dump());
+  CHECK(ms_minor["pressure"].as_bool() == false);
+  CHECK(ms_minor["pressure_reasons"].is_array());
+  CHECK(ms_minor["pressure_reasons"].size() == 0);
+  CHECK(ms_minor["swap_delta"].as_int() == (long long)(4ull << 20));
+
+  MemStatus swap_boundary = base;
+  swap_boundary.swap_used = base.swap_used + (128ull << 20);
+  json::Value ms_boundary = ds41::build_memory_stats_json(swap_boundary, base, false);
+  CHECK(ms_boundary["pressure"].as_bool() == false);
+  CHECK(ms_boundary["pressure_reasons"].size() == 0);
+
+  json::Value mp_flag = json::parse_or_null(ds41::build_memory_stats_json(healthy, base, true).dump());
   CHECK(mp_flag["pressure"].as_bool() == true);
+  CHECK(mp_flag["pressure_reasons"].size() == 1);
+  CHECK(mp_flag["pressure_reasons"][0].str() == "model");
 
   MemStatus swap_up = base;
   swap_up.swap_used = base.swap_used + (256ull << 20);
-  json::Value ms_up = ds41::build_memory_stats_json(swap_up, base, false);
+  json::Value ms_up = json::parse_or_null(ds41::build_memory_stats_json(swap_up, base, false).dump());
   CHECK(ms_up["pressure"].as_bool() == true);
+  CHECK(ms_up["pressure_reasons"].size() == 1);
+  CHECK(ms_up["pressure_reasons"][0].str() == "swap");
   CHECK(ms_up["swap_delta"].as_int() == (long long)(256ull << 20));
 
   MemStatus comp_up = base;
+  comp_up.swap_used = base.swap_used + (2ull << 20);  // sub-threshold swap noise must not appear in reasons
   comp_up.compressed = base.compressed + (1536ull << 20);
-  json::Value mc_up = ds41::build_memory_stats_json(comp_up, base, false);
+  json::Value mc_up = json::parse_or_null(ds41::build_memory_stats_json(comp_up, base, false).dump());
   CHECK(mc_up["pressure"].as_bool() == true);
+  CHECK(mc_up["pressure_reasons"].size() == 1);
+  CHECK(mc_up["pressure_reasons"][0].str() == "compressed");
   CHECK(mc_up["compressed_delta"].as_int() == (long long)(1536ull << 20));
+
+  // Combined pressure states preserve deterministic order: swap, compressed, model.
+  MemStatus both_up = base;
+  both_up.swap_used = base.swap_used + (256ull << 20);
+  both_up.compressed = base.compressed + (1536ull << 20);
+  json::Value m_both = json::parse_or_null(ds41::build_memory_stats_json(both_up, base, false).dump());
+  CHECK(m_both["pressure"].as_bool() == true);
+  CHECK(m_both["pressure_reasons"].size() == 2);
+  CHECK(m_both["pressure_reasons"][0].str() == "swap");
+  CHECK(m_both["pressure_reasons"][1].str() == "compressed");
+
+  json::Value m_all = json::parse_or_null(ds41::build_memory_stats_json(both_up, base, true).dump());
+  CHECK(m_all["pressure"].as_bool() == true);
+  CHECK(m_all["pressure_reasons"].size() == 3);
+  CHECK(m_all["pressure_reasons"][0].str() == "swap");
+  CHECK(m_all["pressure_reasons"][1].str() == "compressed");
+  CHECK(m_all["pressure_reasons"][2].str() == "model");
 
   // VisionStats serialization: unloaded default vs loaded post-encode.
   ds41::VisionStats v0;

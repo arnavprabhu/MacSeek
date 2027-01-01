@@ -113,10 +113,15 @@ test("keeps nested fences intact until matching outer closing fence", () => {
   );
 });
 
-// 8. H5 and H6 headings
-test("renders H1 through H6 headings", () => {
-  assert.equal(md("##### Level Five"), "<h5>Level Five</h5>");
+// 8. Headings offset to h3 through h6 (clamped at h6)
+test("offsets Markdown headings (# through ######) to h3 through h6", () => {
+  assert.equal(md("# Level One"), "<h3>Level One</h3>");
+  assert.equal(md("## Level Two"), "<h4>Level Two</h4>");
+  assert.equal(md("### Level Three"), "<h5>Level Three</h5>");
+  assert.equal(md("#### Level Four"), "<h6>Level Four</h6>");
+  assert.equal(md("##### Level Five"), "<h6>Level Five</h6>");
   assert.equal(md("###### Level Six"), "<h6>Level Six</h6>");
+  assert.equal(md("> # Quoted Heading"), "<blockquote><h3>Quoted Heading</h3></blockquote>");
   assert.equal(md("####### Seven hashes stay paragraph"), "<p>####### Seven hashes stay paragraph</p>");
 });
 
@@ -235,7 +240,7 @@ test("stops paragraphs before tilde fences, indented fences, H5/H6, and horizont
   );
   assert.equal(
     md("Intro\n##### Subheading\n###### Minor"),
-    "<p>Intro</p><h5>Subheading</h5><h6>Minor</h6>"
+    "<p>Intro</p><h6>Subheading</h6><h6>Minor</h6>"
   );
   assert.equal(
     md("Above\n---\nBelow"),
