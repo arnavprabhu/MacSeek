@@ -3,11 +3,13 @@
 #include "kernels/quant.hpp"
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 #include "core/env.hpp"
@@ -20,6 +22,32 @@ using detail::moe_routed_name;
 using detail::moe_shared_name;
 
 namespace {
+
+void skip_ws(std::string_view& sv) {
+  while (!sv.empty() &&
+         (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\n' ||
+          sv.front() == '\r' || sv.front() == '\v' || sv.front() == '\f')) {
+    sv.remove_prefix(1);
+  }
+}
+
+bool consume_literal(std::string_view& sv, std::string_view lit) {
+  if (!sv.starts_with(lit)) return false;
+  sv.remove_prefix(lit.size());
+  return true;
+}
+
+bool parse_int(std::string_view& sv, int& out) {
+  skip_ws(sv);
+  int val = 0;
+  const char* begin = sv.data();
+  const char* end = begin + sv.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, val);
+  if (ec != std::errc{}) return false;
+  sv.remove_prefix(static_cast<size_t>(ptr - begin));
+  out = val;
+  return true;
+}
 
 struct QMvArgs {  // must match quant_common.h
   uint32_t rows, cols, row_bytes, rows_per_group, x_group_stride, accumulate, ksplit, n, x_stride, y_stride;
@@ -244,15 +272,28 @@ void encode_matmul(Enc& e, QType t, const Buffer& W, int rows, int cols, const B
 namespace {
 struct QMmArgs { uint32_t n, rows, cols, row_bytes, x_stride, y_stride, accumulate, y_f16; };
 struct MmTile { int tm, tn, nsg, nbuf; };
+bool parse_mm_tile(std::string_view sv, MmTile& out) {
+  int tm = 0, tn = 0, nbuf = 0;
+  if (!parse_int(sv, tm) || !consume_literal(sv, "x") || !parse_int(sv, tn) ||
+      !consume_literal(sv, "_b") || !parse_int(sv, nbuf)) {
+    return false;
+  }
+  int nsg = (tm == 128 && tn == 128) ? 8 : 4;
+  if (consume_literal(sv, "_s")) {
+    int sg = 0;
+    if (!parse_int(sv, sg)) return false;
+    nsg = sg;
+  }
+  skip_ws(sv);
+  if (!sv.empty()) return false;
+  out = MmTile{tm, tn, nsg, nbuf};
+  return true;
+}
 // fused dequant-tile kernel shape: 64-token tiles for small n, 128-token tiles otherwise (bench_qmatmul)
 MmTile mm_tile(int n) {
   static const std::string env = env_str("MACSEEK_MM_TILE", "");
   MmTile r = n <= 32 ? MmTile{32, 64, 4, 2} : n <= 96 ? MmTile{64, 64, 4, 2} : MmTile{128, 64, 4, 2};
-  if (!env.empty() && sscanf(env.c_str(), "%dx%d_b%d", &r.tm, &r.tn, &r.nbuf) == 3) {
-    r.nsg = (r.tm == 128 && r.tn == 128) ? 8 : 4;
-    int sg = 0;
-    if (sscanf(env.c_str(), "%*dx%*d_b%*d_s%d", &sg) == 1) r.nsg = sg;
-  }
+  if (!env.empty()) parse_mm_tile(env, r);
   return r;
 }
 constexpr size_t kDeqScratchMin = (size_t)80 << 20;  // covers L.q_b (32768x1280) and L.o_b (5120x8192) without growing
@@ -804,6 +845,18 @@ bool moe_deqq_opt() { static const bool v = env_int("MACSEEK_MOEP_DEQQ_OPT", 0) 
 // tiles plus the smallest class that holds the remainder (tensor work padded to 16 rows). Defaults per routed type
 // (IQ2_XXS dequant needs more registers: K step 32).
 constexpr int kMoeTileCls = 4;
+bool parse_moe_rk(std::string_view sv, MoeRKern& out) {
+  int tm = 0, tn = 0, tk = 0, nsg = 0;
+  if (!parse_int(sv, tm) || !consume_literal(sv, "x") || !parse_int(sv, tn) ||
+      !consume_literal(sv, "k") || !parse_int(sv, tk) ||
+      !consume_literal(sv, "s") || !parse_int(sv, nsg)) {
+    return false;
+  }
+  skip_ws(sv);
+  if (!sv.empty()) return false;
+  out = MoeRKern{tm, tn, tk, nsg};
+  return true;
+}
 MoeRKern moe_rk(QType t, bool down, int cls) {
   static const char* envs[2][kMoeTileCls] = {
       {"MACSEEK_MOEP_RGU64", "MACSEEK_MOEP_RGU48", "MACSEEK_MOEP_RGU", "MACSEEK_MOEP_RGU16"},
@@ -816,7 +869,7 @@ MoeRKern moe_rk(QType t, bool down, int cls) {
   if (d.tm) d.tk = down ? tk_dn : tk_gu;
   std::string v = env_str(envs[down][cls], "");
   if (v == "0") return MoeRKern{0, 0, 0, 0};
-  if (!v.empty()) sscanf(v.c_str(), "%dx%dk%ds%d", &d.tm, &d.tn, &d.tk, &d.nsg);
+  if (!v.empty()) parse_moe_rk(v, d);
   return d;
 }
 struct QMoePArgs { uint32_t n, total, dim, inter, rb_gu, rb_d, k_per_token; };

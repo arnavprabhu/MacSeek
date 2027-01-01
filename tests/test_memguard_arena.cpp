@@ -3,11 +3,18 @@
 #include "store/experts.hpp"
 #include "store/memguard.hpp"
 
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
+
+namespace ms::detail {
+bool parse_meminfo_kb(std::string_view line, std::string_view key, uint64_t& kb);
+}  // namespace ms::detail
 
 static int g_fails = 0;
 #define CHECK(cond, ...)                                                                        \
@@ -255,11 +262,178 @@ static void test_arena_remainder_partitioning() {
   }
 }
 
+static void test_parse_meminfo_kb() {
+  uint64_t kb = 0;
+
+  // Standard /proc/meminfo formatting with spaces and kB suffix.
+  CHECK(ms::detail::parse_meminfo_kb("MemTotal:       16384000 kB", "MemTotal:", kb) && kb == 16384000ull,
+        "MemTotal standard line");
+  CHECK(ms::detail::parse_meminfo_kb("MemAvailable:\t\t8901234\tkB", "MemAvailable:", kb) && kb == 8901234ull,
+        "MemAvailable tab-separated line");
+  CHECK(ms::detail::parse_meminfo_kb("SwapTotal:             0 kB", "SwapTotal:", kb) && kb == 0ull,
+        "SwapTotal zero value");
+
+  // Missing kB suffix and trailing CR are accepted.
+  CHECK(ms::detail::parse_meminfo_kb("Cached: 4096", "Cached:", kb) && kb == 4096ull,
+        "Cached without kB suffix");
+  CHECK(ms::detail::parse_meminfo_kb("Active: 2048\r", "Active:", kb) && kb == 2048ull,
+        "Active with trailing CR");
+
+  // Boundary uint64_t max parses cleanly.
+  CHECK(ms::detail::parse_meminfo_kb("MemFree: 18446744073709551615 kB", "MemFree:", kb) &&
+            kb == std::numeric_limits<uint64_t>::max(),
+        "MemFree uint64_t max");
+
+  // Malformed / overflowing / mismatched inputs must fail and leave kb untouched.
+  const uint64_t sentinel = 0xdeadbeefull;
+  kb = sentinel;
+  CHECK(!ms::detail::parse_meminfo_kb("MemTotal: 18446744073709551616 kB", "MemTotal:", kb) && kb == sentinel,
+        "uint64_t overflow must fail without mutating kb");
+  CHECK(!ms::detail::parse_meminfo_kb("MemTotal: 99999999999999999999999999 kB", "MemTotal:", kb) && kb == sentinel,
+        "huge overflow must fail without mutating kb");
+  CHECK(!ms::detail::parse_meminfo_kb("MemTotal: -100 kB", "MemTotal:", kb) && kb == sentinel,
+        "negative value must fail");
+  CHECK(!ms::detail::parse_meminfo_kb("MemTotal: abc kB", "MemTotal:", kb) && kb == sentinel,
+        "non-numeric value must fail");
+  CHECK(!ms::detail::parse_meminfo_kb("MemTotal:    ", "MemTotal:", kb) && kb == sentinel,
+        "empty value must fail");
+  CHECK(!ms::detail::parse_meminfo_kb("MemTotal: 1234abc", "MemTotal:", kb) && kb == sentinel,
+        "trailing non-whitespace garbage must fail");
+  CHECK(!ms::detail::parse_meminfo_kb("MemFree: 1024 kB", "MemTotal:", kb) && kb == sentinel,
+        "wrong key prefix must fail");
+  CHECK(!ms::detail::parse_meminfo_kb("", "MemTotal:", kb) && kb == sentinel,
+        "empty line must fail");
+}
+
+static void test_tile_override_parsers() {
+  // Mirrors the anonymous-namespace std::from_chars helpers in src/kernels/quant.mm
+  // (quant.mm requires macOS Metal headers and is not built on Linux CPU targets).
+  auto skip_ws = [](std::string_view& sv) {
+    while (!sv.empty() &&
+           (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\n' ||
+            sv.front() == '\r' || sv.front() == '\v' || sv.front() == '\f')) {
+      sv.remove_prefix(1);
+    }
+  };
+  auto consume_literal = [](std::string_view& sv, std::string_view lit) {
+    if (!sv.starts_with(lit)) return false;
+    sv.remove_prefix(lit.size());
+    return true;
+  };
+  auto parse_int = [&](std::string_view& sv, int& out) {
+    skip_ws(sv);
+    int val = 0;
+    const char* begin = sv.data();
+    const char* end = begin + sv.size();
+    const auto [ptr, ec] = std::from_chars(begin, end, val);
+    if (ec != std::errc{}) return false;
+    sv.remove_prefix(static_cast<size_t>(ptr - begin));
+    out = val;
+    return true;
+  };
+
+  struct MmTile { int tm, tn, nsg, nbuf; };
+  auto parse_mm_tile = [&](std::string_view sv, MmTile& out) {
+    int tm = 0, tn = 0, nbuf = 0;
+    if (!parse_int(sv, tm) || !consume_literal(sv, "x") || !parse_int(sv, tn) ||
+        !consume_literal(sv, "_b") || !parse_int(sv, nbuf)) {
+      return false;
+    }
+    int nsg = (tm == 128 && tn == 128) ? 8 : 4;
+    if (consume_literal(sv, "_s")) {
+      int sg = 0;
+      if (!parse_int(sv, sg)) return false;
+      nsg = sg;
+    }
+    skip_ws(sv);
+    if (!sv.empty()) return false;
+    out = MmTile{tm, tn, nsg, nbuf};
+    return true;
+  };
+
+  // Valid mm_tile strings (with and without _s suffix, plus optional whitespace).
+  {
+    MmTile r{32, 64, 4, 2};
+    CHECK(parse_mm_tile("64x64_b2", r) && r.tm == 64 && r.tn == 64 && r.nsg == 4 && r.nbuf == 2,
+          "mm_tile 64x64_b2");
+    CHECK(parse_mm_tile("128x128_b2", r) && r.tm == 128 && r.tn == 128 && r.nsg == 8 && r.nbuf == 2,
+          "mm_tile 128x128_b2 default nsg=8");
+    CHECK(parse_mm_tile("128x128_b2_s4", r) && r.tm == 128 && r.tn == 128 && r.nsg == 4 && r.nbuf == 2,
+          "mm_tile 128x128_b2_s4 explicit nsg");
+    CHECK(parse_mm_tile(" 64x 128_b 3_s 8 ", r) && r.tm == 64 && r.tn == 128 && r.nsg == 8 && r.nbuf == 3,
+          "mm_tile optional whitespace");
+  }
+
+  // Malformed / overflowing mm_tile strings must leave defaults completely intact.
+  const char* bad_mm[] = {
+      "",
+      "abc",
+      "64x64",
+      "64x64_b",
+      "64x64_b2_s",
+      "64x64_b2_sabc",
+      "64x64_b2_s999999999999",
+      "999999999999x64_b2",
+      "64x999999999999_b2",
+      "64x64_b999999999999",
+      "64x64_b2_extra",
+  };
+  for (const char* s : bad_mm) {
+    MmTile r{32, 64, 4, 2};
+    CHECK(!parse_mm_tile(s, r) && r.tm == 32 && r.tn == 64 && r.nsg == 4 && r.nbuf == 2,
+          "bad mm_tile '%s' must fail without partial overwrite", s);
+  }
+
+  struct MoeRKern { int tm, tn, tk, nsg; };
+  auto parse_moe_rk = [&](std::string_view sv, MoeRKern& out) {
+    int tm = 0, tn = 0, tk = 0, nsg = 0;
+    if (!parse_int(sv, tm) || !consume_literal(sv, "x") || !parse_int(sv, tn) ||
+        !consume_literal(sv, "k") || !parse_int(sv, tk) ||
+        !consume_literal(sv, "s") || !parse_int(sv, nsg)) {
+      return false;
+    }
+    skip_ws(sv);
+    if (!sv.empty()) return false;
+    out = MoeRKern{tm, tn, tk, nsg};
+    return true;
+  };
+
+  // Valid moe_rk strings.
+  {
+    MoeRKern d{64, 16, 64, 4};
+    CHECK(parse_moe_rk("32x32k64s8", d) && d.tm == 32 && d.tn == 32 && d.tk == 64 && d.nsg == 8,
+          "moe_rk 32x32k64s8");
+    CHECK(parse_moe_rk(" 48x 16k 32s 4 ", d) && d.tm == 48 && d.tn == 16 && d.tk == 32 && d.nsg == 4,
+          "moe_rk optional whitespace");
+  }
+
+  // Malformed / partial / overflowing moe_rk strings must leave defaults intact.
+  const char* bad_moe[] = {
+      "",
+      "garbage",
+      "64x16",
+      "64x16k32",
+      "64x16k32s",
+      "64x16k32sabc",
+      "999999999999x16k32s4",
+      "64x16k999999999999s4",
+      "64x16k32s999999999999",
+      "64x16k32s4extra",
+  };
+  for (const char* s : bad_moe) {
+    MoeRKern d{64, 16, 64, 4};
+    CHECK(!parse_moe_rk(s, d) && d.tm == 64 && d.tn == 16 && d.tk == 64 && d.nsg == 4,
+          "bad moe_rk '%s' must fail without partial overwrite", s);
+  }
+}
+
 int main() {
   test_memory_profiles();
   test_swap_grew_invariants();
   test_live_mem_status();
   test_arena_remainder_partitioning();
+  test_parse_meminfo_kb();
+  test_tile_override_parsers();
   printf("test_memguard_arena: %s\n", g_fails ? "FAILED" : "all checks OK");
   return g_fails ? 1 : 0;
 }

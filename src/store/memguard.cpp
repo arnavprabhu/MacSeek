@@ -12,8 +12,10 @@
 #endif
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <limits>
+#include <string_view>
 
 namespace ms {
 
@@ -23,6 +25,22 @@ constexpr uint64_t sat_add(uint64_t a, uint64_t b) {
 }
 constexpr uint64_t sat_sub(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
 }  // namespace
+
+namespace detail {
+bool parse_meminfo_kb(std::string_view line, std::string_view key, uint64_t& kb) {
+  if (!line.starts_with(key)) return false;
+  line.remove_prefix(key.size());
+  while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
+  uint64_t val = 0;
+  const char* begin = line.data();
+  const char* end = begin + line.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, val);
+  if (ec != std::errc{}) return false;
+  if (ptr != end && *ptr != ' ' && *ptr != '\t' && *ptr != '\r') return false;
+  kb = val;
+  return true;
+}
+}  // namespace detail
 
 MemStatus mem_status() {
   MemStatus m;
@@ -55,15 +73,15 @@ MemStatus mem_status() {
   std::ifstream mi("/proc/meminfo");
   std::string line;
   while (std::getline(mi, line)) {
-    unsigned long long kb = 0;
-    if (sscanf(line.c_str(), "MemTotal: %llu kB", &kb) == 1) m.total = (uint64_t)kb * 1024ull;
-    else if (sscanf(line.c_str(), "MemFree: %llu kB", &kb) == 1) m.free = (uint64_t)kb * 1024ull;
-    else if (sscanf(line.c_str(), "MemAvailable: %llu kB", &kb) == 1) { m.available = (uint64_t)kb * 1024ull; has_avail = true; }
-    else if (sscanf(line.c_str(), "Inactive: %llu kB", &kb) == 1) m.inactive = (uint64_t)kb * 1024ull;
-    else if (sscanf(line.c_str(), "Active: %llu kB", &kb) == 1) m.active = (uint64_t)kb * 1024ull;
-    else if (sscanf(line.c_str(), "Cached: %llu kB", &kb) == 1) m.file_backed = (uint64_t)kb * 1024ull;
-    else if (sscanf(line.c_str(), "SwapTotal: %llu kB", &kb) == 1) m.swap_total = (uint64_t)kb * 1024ull;
-    else if (sscanf(line.c_str(), "SwapFree: %llu kB", &kb) == 1) swap_free = (uint64_t)kb * 1024ull;
+    uint64_t kb = 0;
+    if (detail::parse_meminfo_kb(line, "MemTotal:", kb)) m.total = kb * 1024ull;
+    else if (detail::parse_meminfo_kb(line, "MemFree:", kb)) m.free = kb * 1024ull;
+    else if (detail::parse_meminfo_kb(line, "MemAvailable:", kb)) { m.available = kb * 1024ull; has_avail = true; }
+    else if (detail::parse_meminfo_kb(line, "Inactive:", kb)) m.inactive = kb * 1024ull;
+    else if (detail::parse_meminfo_kb(line, "Active:", kb)) m.active = kb * 1024ull;
+    else if (detail::parse_meminfo_kb(line, "Cached:", kb)) m.file_backed = kb * 1024ull;
+    else if (detail::parse_meminfo_kb(line, "SwapTotal:", kb)) m.swap_total = kb * 1024ull;
+    else if (detail::parse_meminfo_kb(line, "SwapFree:", kb)) swap_free = kb * 1024ull;
   }
   if (!has_avail) m.available = m.free + m.inactive;
   m.swap_used = m.swap_total > swap_free ? (m.swap_total - swap_free) : 0;
