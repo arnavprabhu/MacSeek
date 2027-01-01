@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 
 #include <algorithm>
+#include <bit>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -46,17 +47,13 @@ using namespace ms;
 namespace {
 
 uint16_t f32_to_bf16(float v) {
-  uint32_t u;
-  memcpy(&u, &v, 4);
+  uint32_t u = std::bit_cast<uint32_t>(v);
   if ((u & 0x7FFFFFFFu) <= 0x7F800000u) u += 0x7FFFu + ((u >> 16) & 1u);
   return (uint16_t)(u >> 16);
 }
 
 float bf16_to_f32(uint16_t b) {
-  uint32_t u = (uint32_t)b << 16;
-  float v;
-  memcpy(&v, &u, 4);
-  return v;
+  return std::bit_cast<float>((uint32_t)b << 16);
 }
 
 struct SynthTensor {
@@ -92,9 +89,7 @@ void write_kv_i64(std::vector<uint8_t>& b, const std::string& k, int64_t v) {
 void write_kv_f32(std::vector<uint8_t>& b, const std::string& k, float v) {
   write_str(b, k);
   write_u32(b, 6);  // GGUF_TYPE_FLOAT32
-  uint32_t u;
-  memcpy(&u, &v, 4);
-  write_u32(b, u);
+  write_u32(b, std::bit_cast<uint32_t>(v));
 }
 
 SynthTensor make_tensor(const std::string& name, std::vector<uint64_t> ne, bool as_bf16, uint64_t& seed, float scale) {
@@ -167,8 +162,7 @@ SynthTensor make_tensor_q8_0(const std::string& name, std::vector<uint64_t> ne, 
     }
     const float d = amax > 0.0f ? amax / 127.0f : 1.0f;
     const _Float16 h = (_Float16)d;
-    uint16_t d_bits;
-    memcpy(&d_bits, &h, 2);
+    const uint16_t d_bits = std::bit_cast<uint16_t>(h);
     memcpy(t.raw.data() + b * 34, &d_bits, 2);
     const float d_quant = (float)h;
     for (int i = 0; i < 32; i++) {
