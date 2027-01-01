@@ -1,6 +1,7 @@
 // CPU reference dequantization. Written from the public block-format descriptions; expression order mirrors the
 // format definitions so results are bit-exact with libggml (verified in tests/test_quant_ref.mm).
 #include "ref/dequant.hpp"
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <random>
@@ -18,16 +19,16 @@ static const uint8_t kSigns[128] = {Q_KSIGNS_IQ2XS_VALUES};
 static const int8_t kIQ4NL[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 static const int8_t kFP4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
 
-float fp16_to_f32(uint16_t h) { _Float16 v; memcpy(&v, &h, 2); return (float)v; }
-uint16_t f32_to_fp16(float f) { _Float16 v = (_Float16)f; uint16_t h; memcpy(&h, &v, 2); return h; }
-float bf16_to_f32(uint16_t h) { uint32_t u = (uint32_t)h << 16; float f; memcpy(&f, &u, 4); return f; }
+float fp16_to_f32(uint16_t h) { return static_cast<float>(std::bit_cast<_Float16>(h)); }
+uint16_t f32_to_fp16(float f) { return std::bit_cast<uint16_t>(static_cast<_Float16>(f)); }
+float bf16_to_f32(uint16_t h) { return std::bit_cast<float>((uint32_t)h << 16); }
 
 static inline uint16_t rd16(const uint8_t* p) { uint16_t v; memcpy(&v, p, 2); return v; }
 static inline uint32_t rd32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
 static float e8m0_half(uint8_t x) {  // 2^(x-128) (MXFP4 scale, already halved to match the doubled e2m1 table)
   uint32_t bits = x < 2 ? (0x00200000u << x) : ((uint32_t)(x - 1) << 23);
-  float f; memcpy(&f, &bits, 4); return f;
+  return std::bit_cast<float>(bits);
 }
 
 static void scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
@@ -324,7 +325,7 @@ std::vector<uint8_t> random_blocks(QType t, int64_t n, uint32_t seed, float scal
     switch (t) {
       case QType::F32: { float f = nd(rng) * scale * 10; memcpy(p, &f, 4); } break;
       case QType::F16: put16(p, h(nd(rng) * scale * 10)); break;
-      case QType::BF16: { float f = nd(rng) * scale * 10; uint32_t u; memcpy(&u, &f, 4); put16(p, (uint16_t)(u >> 16)); } break;
+      case QType::BF16: { float f = nd(rng) * scale * 10; put16(p, (uint16_t)(std::bit_cast<uint32_t>(f) >> 16)); } break;
       case QType::Q4_0: case QType::Q8_0: case QType::IQ4_NL: case QType::IQ1_S: case QType::IQ2_XXS: case QType::IQ2_XS:
       case QType::IQ2_S: case QType::IQ3_XXS: case QType::IQ3_S: case QType::Q1_0:
         put16(p, h(t == QType::Q8_0 ? sc / 16 : sc)); break;
