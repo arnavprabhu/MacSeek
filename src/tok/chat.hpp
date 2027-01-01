@@ -5,7 +5,10 @@
 // tests/data/chat). Where the GGUF jinja template (tokenizer.chat_template, "Unsloth port of DS41") is more
 // permissive it is followed too: reasoning_effort "medium" (=62), top-level tools/response_format attached to a
 // leading system message (created empty if missing), `thinking` as an alias of `reasoning_content`, bare tool
-// definitions without a "function" wrapper, add_generation_prompt=false.
+// definitions without a "function" wrapper, add_generation_prompt=false. Additionally, a leading `system` turn
+// (index == 0) intentionally extends reference/encoding/encoding.py:L731-L740 to emit <｜Assistant｜> + think
+// transitions when it is terminal or immediately followed by `assistant` (OpenAI single-system and
+// system-assistant compatibility), while staying silent before `latest_reminder` / `user` / `system`.
 #include <string>
 #include <string_view>
 #include <vector>
