@@ -3058,6 +3058,18 @@ function isContextOverflowError(msg, code) {
   if (code === "context_length_exceeded") return true;
   return /context\s*(limit|length|window)?|max_ctx|exceeds.*context|too many tokens/i.test(String(msg || ""));
 }
+function hasAssistantOutput(m) {
+  if (!m) return false;
+  const hasTools = Array.isArray(m.tool_calls) && m.tool_calls.length > 0;
+  return Boolean(m.content || m.reasoning || hasTools);
+}
+function canContinueAssistant(m, isLatest) {
+  if (!m || m.role !== "assistant" || !isLatest) return false;
+  const hasTools = Array.isArray(m.tool_calls) && m.tool_calls.length > 0;
+  if (hasTools || !(m.content || m.reasoning)) return false;
+  const finish = m.meta && m.meta.finish;
+  return Boolean(m.error || finish === "length" || finish === "stopped" || finish === "error");
+}
 function errHtml(m, idx, path = getActivePath()) {
   if (!m || !m.error) return "";
   const overflow = Boolean(m.errorOverflow || isContextOverflowError(m.error));
@@ -3065,12 +3077,33 @@ function errHtml(m, idx, path = getActivePath()) {
   const dis = busy ? " disabled" : "";
   const trimDis = (busy || !canTrim) ? " disabled" : "";
   const trimTitle = canTrim ? "" : ' title="No earlier turns to trim"';
-  const acts = overflow
-    ? `<button type="button" class="primary" data-act="trim-retry" data-i="${idx}" data-can-trim="${canTrim ? "true" : "false"}"${trimDis}${trimTitle}>TRIM OLDEST</button>` +
-      `<button type="button" data-act="retry" data-i="${idx}"${dis}>RETRY</button>` +
-      `<button type="button" data-act="dismiss" data-i="${idx}"${dis}>DISMISS</button>`
-    : `<button type="button" class="primary" data-act="retry" data-i="${idx}"${dis}>RETRY</button>` +
-      `<button type="button" data-act="dismiss" data-i="${idx}"${dis}>DISMISS</button>`;
+  const hasOutput = hasAssistantOutput(m);
+  const isLatest = idx === path.length - 1;
+  const canContinue = canContinueAssistant(m, isLatest);
+  let acts;
+  if (!hasOutput) {
+    acts = overflow
+      ? `<button type="button" class="primary" data-act="trim-retry" data-i="${idx}" data-can-trim="${canTrim ? "true" : "false"}"${trimDis}${trimTitle}>TRIM OLDEST</button>` +
+        `<button type="button" data-act="retry" data-i="${idx}"${dis}>RETRY</button>` +
+        `<button type="button" data-act="dismiss" data-i="${idx}"${dis}>DISMISS</button>`
+      : `<button type="button" class="primary" data-act="retry" data-i="${idx}"${dis}>RETRY</button>` +
+        `<button type="button" data-act="dismiss" data-i="${idx}"${dis}>DISMISS</button>`;
+  } else if (canContinue) {
+    acts = overflow
+      ? `<button type="button" class="primary" data-act="trim-continue" data-i="${idx}" data-can-trim="${canTrim ? "true" : "false"}"${trimDis}${trimTitle}>TRIM &amp; CONTINUE</button>` +
+        `<button type="button" data-act="trim-retry" data-i="${idx}" data-can-trim="${canTrim ? "true" : "false"}"${trimDis}${trimTitle}>TRIM &amp; RETRY</button>` +
+        `<button type="button" data-act="dismiss" data-i="${idx}"${dis}>DISMISS</button>`
+      : `<button type="button" class="primary" data-act="continue" data-i="${idx}"${dis}>CONTINUE</button>` +
+        `<button type="button" data-act="retry" data-i="${idx}"${dis}>RETRY AS BRANCH</button>` +
+        `<button type="button" data-act="dismiss" data-i="${idx}"${dis}>DISMISS</button>`;
+  } else {
+    acts = overflow
+      ? `<button type="button" class="primary" data-act="trim-retry" data-i="${idx}" data-can-trim="${canTrim ? "true" : "false"}"${trimDis}${trimTitle}>TRIM &amp; RETRY</button>` +
+        `<button type="button" data-act="retry" data-i="${idx}"${dis}>RETRY AS BRANCH</button>` +
+        `<button type="button" data-act="dismiss" data-i="${idx}"${dis}>DISMISS</button>`
+      : `<button type="button" class="primary" data-act="retry" data-i="${idx}"${dis}>RETRY AS BRANCH</button>` +
+        `<button type="button" data-act="dismiss" data-i="${idx}"${dis}>DISMISS</button>`;
+  }
   return `<div class="err" role="alert"><div class="err-msg">ERROR · ${esc(m.error)}</div><div class="err-acts">${acts}</div></div>`;
 }
 function formatJsonBlock(raw) {
@@ -3202,7 +3235,7 @@ function toolsHtml(m, idx, isLatest = false, path = getActivePath()) {
   const dis = busy ? " disabled" : "";
   const eid = esc(m.id || "");
   const br = branchHtml(m, busy);
-  const canContinue = role === "assistant" && isLatest && m.meta && (m.meta.finish === "length" || m.meta.finish === "stopped");
+  const canContinue = canContinueAssistant(m, isLatest);
   const canToolContinue = role === "tool" && canContinueAfterTool(idx, path);
   const btns = role === "assistant"
     ? (canContinue ? `<button type="button" class="primary" data-act="continue" data-i="${idx}" data-id="${eid}" aria-label="Continue model message ${num}"${dis}>CONTINUE</button>` : "") +
@@ -3963,7 +3996,7 @@ $("#log").addEventListener("click", async (e) => {
     if (!ensureValidTools() || !validateBeforeSend()) return;
     editingId = null;
     const parentId = node.parentId;
-    deleteSubtree(id);
+    if (!hasAssistantOutput(node)) deleteSubtree(id);
     const targetNode = addNode(parentId, { role: "assistant", content: "", reasoning: "" });
     save(); renderTray(); updateCurl(); scheduleBudget(true);
     generate({ targetNode });
@@ -3974,17 +4007,25 @@ $("#log").addEventListener("click", async (e) => {
     if (!ensureValidTools() || !validateBeforeSend()) return;
     editingId = null;
     const parentId = node.parentId;
-    deleteSubtree(id);
+    if (!hasAssistantOutput(node)) deleteSubtree(id);
     const targetNode = addNode(parentId, { role: "assistant", content: "", reasoning: "" });
     trimOldestTurn(true);
     save(); renderTray(); updateCurl(); scheduleBudget(true);
     generate({ targetNode });
     return;
   }
+  if (act === "trim-continue") {
+    if (findNextUserTurnIndex(path, i) < 1) return;
+    if (!ensureValidTools() || !validateBeforeSend()) return;
+    editingId = null;
+    trimOldestTurn(true);
+    save(); renderTray(); updateCurl(); scheduleBudget(true);
+    generate({ continueNode: node });
+    return;
+  }
   if (act === "dismiss") {
     const idx = path.findIndex((n) => n.id === id);
-    const hasTools = Array.isArray(node.tool_calls) && node.tool_calls.length > 0;
-    if (!node.content && !node.reasoning && !hasTools) deleteSubtree(id);
+    if (!hasAssistantOutput(node)) deleteSubtree(id);
     else { delete node.error; delete node.errorOverflow; invalidateNodeBytes(node); }
     save(); render(); renderTray(); updateCurl(); scheduleBudget(true);
     const nextPath = getActivePath();
@@ -4601,7 +4642,8 @@ function setBusy(b) {
     btn.disabled = b || (btn.dataset && btn.dataset.bound === "true");
   });
   document.querySelectorAll("#log .msg .err .err-acts button").forEach((btn) => {
-    btn.disabled = b || (btn.dataset.act === "trim-retry" && btn.dataset.canTrim !== "true");
+    const isTrimAct = btn.dataset.act === "trim-retry" || btn.dataset.act === "trim-continue";
+    btn.disabled = b || (isTrimAct && btn.dataset.canTrim !== "true");
   });
   const warnTrim = $("#warn-trim");
   if (warnTrim) warnTrim.disabled = b || !getActivePath().length;
@@ -4924,6 +4966,9 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
       a.errorOverflow = isContextOverflowError(a.error, e && e.code);
       if (continueNode && prevFinish && !(a.meta && a.meta.finish)) {
         const nextMeta = sanitizeMeta(Object.assign({}, a.meta, { finish: prevFinish }));
+        if (nextMeta) a.meta = nextMeta;
+      } else if ((a.content || a.reasoning) && !(a.meta && a.meta.finish)) {
+        const nextMeta = sanitizeMeta(Object.assign({}, a.meta, { finish: "error" }));
         if (nextMeta) a.meta = nextMeta;
       }
     } else {

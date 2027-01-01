@@ -1035,7 +1035,7 @@ test("completed message HTML matches baseline msgHtml across all Markdown and me
   assert.equal(aNode.querySelector(".slot-content").innerHTML, h.api.md(richContent));
   assert.equal(
     aNode.querySelector(".slot-err").innerHTML,
-    '<div class="err" role="alert"><div class="err-msg">ERROR · timeout &lt;500&gt;</div><div class="err-acts"><button type="button" class="primary" data-act="retry" data-i="1">RETRY</button><button type="button" data-act="dismiss" data-i="1">DISMISS</button></div></div>'
+    '<div class="err" role="alert"><div class="err-msg">ERROR · timeout &lt;500&gt;</div><div class="err-acts"><button type="button" class="primary" data-act="continue" data-i="1">CONTINUE</button><button type="button" data-act="retry" data-i="1">RETRY AS BRANCH</button><button type="button" data-act="dismiss" data-i="1">DISMISS</button></div></div>'
   );
   assert.equal(aNode.querySelector(".slot-cursor").innerHTML, "");
   assert.equal(aNode.querySelector(".slot-meta").innerHTML, h.api.metaHtml(msgs[1].meta));
@@ -5610,4 +5610,377 @@ test("mobile Escape closes the settings drawer and focuses #togglesettings while
   h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
   await genPromise;
   assert.equal(aborted, true, "Escape with no dialog/drawer open should abort generation");
+});
+
+test("mid-stream SSE error and stream disconnect set finish=error, enable CONTINUE, and preserve CONTINUE after DISMISS", async () => {
+  const h = createHarness([{ role: "user", content: "Write a long answer" }]);
+  const sentBodies = [];
+  let callCount = 0;
+
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      callCount++;
+      sentBodies.push(JSON.parse(opts.body));
+      if (callCount === 1) {
+        return makeSseResponse([
+          `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "Step 1" } }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "Part A " } }] })}\n\n`,
+          `data: ${JSON.stringify({ error: { message: "transient backend reset", type: "server_error" } })}\n\n`,
+          `data: [DONE]\n\n`,
+        ]);
+      }
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Part B" }, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  await h.api.generate();
+  const msg = h.api.getMsgs()[1];
+  assert.equal(msg.reasoning, "Step 1");
+  assert.equal(msg.content, "Part A ");
+  assert.equal(msg.error, "transient backend reset");
+  assert.equal(msg.meta && msg.meta.finish, "error", "Mid-stream SSE error after partial output must record finish=error");
+
+  const errHtmlStr = h.log.children[1].querySelector(".slot-err").innerHTML;
+  assert.ok(errHtmlStr.includes('class="primary" data-act="continue"'), "Banner must promote CONTINUE as primary CTA");
+  assert.ok(errHtmlStr.includes('data-act="retry"'), "Banner must include retry action");
+  assert.ok(errHtmlStr.includes("RETRY AS BRANCH"), "Banner must label retry as RETRY AS BRANCH");
+  assert.ok(errHtmlStr.includes('data-act="dismiss"'), "Banner must include DISMISS");
+
+  const toolsHtmlStr = h.log.children[1].querySelector(".slot-tools").innerHTML;
+  assert.ok(toolsHtmlStr.includes('data-act="continue"'), "Toolbar must show CONTINUE on mid-stream error with partial output");
+
+  // Dismiss error banner: partial output stays, banner clears, toolbar CONTINUE stays visible.
+  const dismissBtn = { dataset: { act: "dismiss", i: "1", id: msg.id }, disabled: false, closest: () => dismissBtn };
+  h.log.dispatchEvent({ type: "click", target: dismissBtn });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(msg.error, undefined, "DISMISS must clear error");
+  assert.equal(msg.content, "Part A ", "DISMISS must preserve partial content");
+  assert.equal(msg.reasoning, "Step 1", "DISMISS must preserve partial reasoning");
+  assert.equal(msg.meta && msg.meta.finish, "error", "finish=error must remain so toolbar CONTINUE stays enabled");
+  assert.equal(h.log.children[1].querySelector(".slot-err").innerHTML, "", "Error banner must be removed after DISMISS");
+  assert.ok(h.log.children[1].querySelector(".slot-tools").innerHTML.includes('data-act="continue"'), "CONTINUE must remain in toolbar after DISMISS");
+
+  // Click CONTINUE from toolbar: resumes same node with wo_eos: true and add_generation_prompt: false.
+  const contBtn = { dataset: { act: "continue", i: "1", id: msg.id }, disabled: false, closest: () => contBtn };
+  h.log.dispatchEvent({ type: "click", target: contBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(sentBodies.length, 2);
+  assert.equal(sentBodies[1].chat_template_kwargs.add_generation_prompt, false);
+  assert.equal(sentBodies[1].messages[1].wo_eos, true);
+  assert.equal(sentBodies[1].messages[1].content, "Part A ");
+  assert.equal(sentBodies[1].messages[1].reasoning_content, "Step 1");
+  assert.equal(h.api.getMsgs().length, 2, "CONTINUE must resume in place without adding a sibling");
+  assert.equal(h.api.getMsgs()[1].id, msg.id);
+  assert.equal(h.api.getMsgs()[1].content, "Part A Part B");
+  assert.equal(h.api.getMsgs()[1].meta.finish, "stop");
+
+  // Stream read exception after reasoning-only partial output also records finish=error and enables CONTINUE.
+  const h2 = createHarness([{ role: "user", content: "Think deeply" }]);
+  h2.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      const enc = new TextEncoder();
+      let step = 0;
+      return {
+        ok: true,
+        status: 200,
+        body: {
+          getReader() {
+            return {
+              async read() {
+                step++;
+                if (step === 1) {
+                  return {
+                    done: false,
+                    value: enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "Initial thought" } }] })}\n\n`),
+                  };
+                }
+                throw new Error("socket closed mid-stream");
+              },
+            };
+          },
+        },
+      };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h2.api.generate();
+  const rMsg = h2.api.getMsgs()[1];
+  assert.equal(rMsg.reasoning, "Initial thought");
+  assert.equal(rMsg.error, "socket closed mid-stream");
+  assert.equal(rMsg.meta && rMsg.meta.finish, "error");
+  assert.ok(h2.log.children[1].querySelector(".slot-err").innerHTML.includes('data-act="continue"'));
+  assert.ok(h2.log.children[1].querySelector(".slot-tools").innerHTML.includes('data-act="continue"'));
+});
+
+test("failed continuation restores prevFinish and keeps non-destructive recovery actions", async () => {
+  const h = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Turn 2" },
+    { role: "assistant", content: "Truncated answer", meta: { finish: "length" } },
+  ]);
+
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return {
+        ok: false,
+        status: 400,
+        text: async () => JSON.stringify({ error: { message: "prompt exceeds context limit", code: "context_length_exceeded" } }),
+      };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  const node = h.api.getMsgs()[3];
+  await h.api.generate({ continueNode: node });
+
+  assert.equal(node.content, "Truncated answer", "Failed continuation must preserve prior content");
+  assert.equal(node.meta && node.meta.finish, "length", "Failed continuation must restore prevFinish");
+  assert.equal(node.errorOverflow, true);
+  const errHtmlStr = h.log.children[3].querySelector(".slot-err").innerHTML;
+  assert.ok(errHtmlStr.includes('class="primary" data-act="trim-continue"'));
+  assert.ok(errHtmlStr.includes("TRIM &amp; CONTINUE"));
+  assert.ok(errHtmlStr.includes('data-act="trim-retry"'));
+  assert.ok(errHtmlStr.includes("TRIM &amp; RETRY"));
+  assert.ok(errHtmlStr.includes('data-act="dismiss"'));
+});
+
+test("TRIM & CONTINUE trims oldest turn, preserves partial leaf, and enforces disabled state when no earlier turn exists", async () => {
+  const idb = makeMockIndexedDB();
+  const h = createHarness([
+    { role: "user", content: "Old turn" },
+    { role: "assistant", content: "Old reply" },
+    { role: "user", content: "Current turn" },
+    { role: "assistant", content: "Partial text ", reasoning: "Thought ", error: "prompt exceeds context limit", errorOverflow: true, meta: { finish: "error" } },
+  ], { indexedDB: idb.indexedDB });
+
+  const sentBodies = [];
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      sentBodies.push(JSON.parse(opts.body));
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "continued cleanly" }, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  const partialNode = h.api.getMsgs()[3];
+  const trimContBtn = { dataset: { act: "trim-continue", i: "3", id: partialNode.id }, disabled: false, closest: () => trimContBtn };
+  h.log.dispatchEvent({ type: "click", target: trimContBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(sentBodies.length, 1);
+  assert.equal(sentBodies[0].chat_template_kwargs.add_generation_prompt, false);
+  assert.deepEqual(sentBodies[0].messages.map((m) => m.role), ["user", "assistant"]);
+  assert.equal(sentBodies[0].messages[0].content, "Current turn");
+  assert.equal(sentBodies[0].messages[1].content, "Partial text ");
+  assert.equal(sentBodies[0].messages[1].reasoning_content, "Thought ");
+  assert.equal(sentBodies[0].messages[1].wo_eos, true);
+
+  const afterPath = h.api.getMsgs();
+  assert.equal(afterPath.length, 2, "Oldest turn must be trimmed");
+  assert.equal(afterPath[1].id, partialNode.id, "Active leaf must remain the partial assistant node");
+  assert.equal(afterPath[1].content, "Partial text continued cleanly");
+  assert.equal(afterPath[1].error, undefined);
+
+  // Single-turn overflow partial error: TRIM & CONTINUE and TRIM & RETRY must stay disabled including after setBusy(false).
+  const hSingle = createHarness([
+    { role: "user", content: "Only turn" },
+    { role: "assistant", content: "Partial", error: "prompt exceeds context limit", errorOverflow: true, meta: { finish: "error" } },
+  ], { indexedDB: idb.indexedDB });
+
+  const singlePath = hSingle.api.getMsgs();
+  const singleHtml = hSingle.api.errHtml(singlePath[1], 1, singlePath);
+  assert.ok(singleHtml.includes('data-act="trim-continue" data-i="1" data-can-trim="false" disabled'));
+  assert.ok(singleHtml.includes('data-act="trim-retry" data-i="1" data-can-trim="false" disabled'));
+
+  const errEl = hSingle.document.createElement("div");
+  errEl.className = "err";
+  const actsEl = hSingle.document.createElement("div");
+  actsEl.className = "err-acts";
+  const tcBtn = hSingle.document.createElement("button");
+  tcBtn.dataset.act = "trim-continue";
+  tcBtn.dataset.i = "1";
+  tcBtn.dataset.canTrim = "false";
+  tcBtn.disabled = true;
+  const trBtn = hSingle.document.createElement("button");
+  trBtn.dataset.act = "trim-retry";
+  trBtn.dataset.i = "1";
+  trBtn.dataset.canTrim = "false";
+  trBtn.disabled = true;
+  actsEl.appendChild(tcBtn);
+  actsEl.appendChild(trBtn);
+  errEl.appendChild(actsEl);
+  hSingle.log.children[1].appendChild(errEl);
+
+  hSingle.api.setBusy(true);
+  assert.equal(tcBtn.disabled, true);
+  assert.equal(trBtn.disabled, true);
+  hSingle.api.setBusy(false);
+  assert.equal(tcBtn.disabled, true, "setBusy(false) must keep TRIM & CONTINUE disabled when data-can-trim is false");
+  assert.equal(trBtn.disabled, true, "setBusy(false) must keep TRIM & RETRY disabled when data-can-trim is false");
+
+  // Programmatic trim-continue click on single-turn chat must abort without mutating tree.
+  const beforeIds = hSingle.api.getMsgs().map((m) => m.id);
+  const fakeTcBtn = { dataset: { act: "trim-continue", i: "1", id: singlePath[1].id }, disabled: false, closest: () => fakeTcBtn };
+  hSingle.log.dispatchEvent({ type: "click", target: fakeTcBtn });
+  assert.deepEqual(hSingle.api.getMsgs().map((m) => m.id), beforeIds, "trim-continue must abort when no earlier user turn exists");
+});
+
+test("RETRY AS BRANCH and TRIM & RETRY preserve partial output as sibling branch while empty nodes still delete", async () => {
+  const idb = makeMockIndexedDB();
+  const sentBodies = [];
+  const h = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Turn 2" },
+    { role: "assistant", content: "Valuable partial output", error: "connection reset", meta: { finish: "error" } },
+  ], { indexedDB: idb.indexedDB });
+
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      sentBodies.push(JSON.parse(opts.body));
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Fresh sibling reply" }, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  const partialId = h.api.getMsgs()[3].id;
+  const parentId = h.api.getMsgs()[2].id;
+  const retryBtn = { dataset: { act: "retry", i: "3", id: partialId }, disabled: false, closest: () => retryBtn };
+  h.log.dispatchEvent({ type: "click", target: retryBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const tree = h.api.getTree();
+  assert.ok(tree.nodes[partialId], "Partial assistant node must NOT be deleted on retry");
+  assert.equal(tree.nodes[partialId].content, "Valuable partial output");
+  assert.equal(tree.nodes[parentId].children.length, 2, "Parent must have partial branch + fresh sibling");
+  assert.equal(tree.nodes[parentId].children[0], partialId);
+  const newSibId = tree.nodes[parentId].children[1];
+  assert.equal(tree.nodes[newSibId].content, "Fresh sibling reply");
+  assert.ok(h.log.children[3].querySelector(".slot-tools").innerHTML.includes("2 / 2"), "Branch switcher must show 2 / 2");
+
+  // TRIM & RETRY on a partial overflow node trims oldest turn AND preserves the partial node as branch 1 / 2.
+  const h2 = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Turn 2" },
+    { role: "assistant", content: "Partial before overflow", error: "prompt exceeds context limit", errorOverflow: true, meta: { finish: "error" } },
+  ], { indexedDB: idb.indexedDB });
+  h2.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      sentBodies.push(JSON.parse(opts.body));
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Trimmed fresh branch" }, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  const partialId2 = h2.api.getMsgs()[3].id;
+  const u2Id = h2.api.getMsgs()[2].id;
+  const trimRetryBtn = { dataset: { act: "trim-retry", i: "3", id: partialId2 }, disabled: false, closest: () => trimRetryBtn };
+  h2.log.dispatchEvent({ type: "click", target: trimRetryBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const tree2 = h2.api.getTree();
+  assert.deepEqual(Array.from(tree2.rootIds), [u2Id], "Oldest turn must be trimmed");
+  assert.ok(tree2.nodes[partialId2], "Partial node must be preserved as sibling branch on trim-retry");
+  assert.equal(tree2.nodes[u2Id].children.length, 2);
+  assert.equal(tree2.nodes[u2Id].children[0], partialId2);
+  assert.equal(h2.api.getMsgs()[1].content, "Trimmed fresh branch");
+
+  // Empty failed node still shows RETRY / TRIM OLDEST and deletes the empty stub cleanly.
+  const hEmpty = createHarness([
+    { role: "user", content: "Hello" },
+    { role: "assistant", content: "", error: "network error" },
+  ], { indexedDB: idb.indexedDB });
+  const emptyErrHtml = hEmpty.log.children[1].querySelector(".slot-err").innerHTML;
+  assert.ok(emptyErrHtml.includes(">RETRY<"));
+  assert.equal(emptyErrHtml.includes("CONTINUE"), false);
+  assert.equal(emptyErrHtml.includes("RETRY AS BRANCH"), false);
+  const emptyId = hEmpty.api.getMsgs()[1].id;
+  const uEmptyId = hEmpty.api.getMsgs()[0].id;
+  hEmpty.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Clean retry" }, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  const emptyRetryBtn = { dataset: { act: "retry", i: "1", id: emptyId }, disabled: false, closest: () => emptyRetryBtn };
+  hEmpty.log.dispatchEvent({ type: "click", target: emptyRetryBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(hEmpty.api.getTree().nodes[emptyId], undefined, "Empty failed node must still be deleted on retry");
+  assert.equal(hEmpty.api.getTree().nodes[uEmptyId].children.length, 1, "Empty retry must not leave an empty branch");
+});
+
+test("non-final partial nodes and tool_calls nodes omit CONTINUE and show RETRY AS BRANCH / TRIM & RETRY", () => {
+  // Non-final partial node (non-overflow & overflow)
+  const hNonFinal = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Turn 2" },
+    { role: "assistant", content: "Partial mid-chat", error: "transient error", meta: { finish: "error" } },
+    { role: "user", content: "Turn 3" },
+    { role: "assistant", content: "Reply 3" },
+  ]);
+  const nfPath = hNonFinal.api.getMsgs();
+  const nfErr = hNonFinal.api.errHtml(nfPath[3], 3, nfPath);
+  assert.equal(nfErr.includes('data-act="continue"'), false, "Non-final node must not show CONTINUE");
+  assert.ok(nfErr.includes('class="primary" data-act="retry"'), "Non-final non-overflow must promote RETRY AS BRANCH");
+  assert.ok(nfErr.includes("RETRY AS BRANCH"));
+  assert.equal(hNonFinal.log.children[3].querySelector(".slot-tools").innerHTML.includes('data-act="continue"'), false);
+
+  nfPath[3].errorOverflow = true;
+  const nfOverflowErr = hNonFinal.api.errHtml(nfPath[3], 3, nfPath);
+  assert.equal(nfOverflowErr.includes('data-act="trim-continue"'), false, "Non-final overflow node must not show TRIM & CONTINUE");
+  assert.ok(nfOverflowErr.includes('class="primary" data-act="trim-retry"'));
+  assert.ok(nfOverflowErr.includes("TRIM &amp; RETRY"));
+  assert.ok(nfOverflowErr.includes("RETRY AS BRANCH"));
+
+  // Latest node with partial tool_calls (non-overflow & overflow)
+  const hTools = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Call tool" },
+    {
+      role: "assistant",
+      content: "Calling tool",
+      tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: '{"q":"a"}' } }],
+      error: "tool stream interrupted",
+      meta: { finish: "error" },
+    },
+  ]);
+  const tcPath = hTools.api.getMsgs();
+  const tcErr = hTools.api.errHtml(tcPath[3], 3, tcPath);
+  assert.equal(tcErr.includes('data-act="continue"'), false, "Node with tool_calls must not show CONTINUE");
+  assert.ok(tcErr.includes('class="primary" data-act="retry"'));
+  assert.ok(tcErr.includes("RETRY AS BRANCH"));
+  assert.equal(hTools.log.children[3].querySelector(".slot-tools").innerHTML.includes('data-act="continue"'), false, "Toolbar must not show CONTINUE when tool_calls exist");
+
+  tcPath[3].errorOverflow = true;
+  const tcOverflowErr = hTools.api.errHtml(tcPath[3], 3, tcPath);
+  assert.equal(tcOverflowErr.includes('data-act="trim-continue"'), false, "Overflow node with tool_calls must not show TRIM & CONTINUE");
+  assert.ok(tcOverflowErr.includes('class="primary" data-act="trim-retry"'));
+  assert.ok(tcOverflowErr.includes("TRIM &amp; RETRY"));
+  assert.ok(tcOverflowErr.includes("RETRY AS BRANCH"));
 });
