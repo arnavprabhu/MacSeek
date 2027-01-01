@@ -1627,12 +1627,42 @@ void Server::accept_loop() {
     }
   } pending_guard{pending_rejects};
 
+  constexpr int kAcceptBackoffInitMs = 10;
+  constexpr int kAcceptBackoffMaxMs = 200;
+  constexpr int kPollTransientWaitMs = 10;
+  constexpr auto kErrLogInterval = std::chrono::seconds(1);
+
+  SteadyClock::time_point accept_backoff_until{};
+  int accept_backoff_ms = kAcceptBackoffInitMs;
+  SteadyClock::time_point last_accept_err_log{};
+  bool has_accept_err_log = false;
+  SteadyClock::time_point last_poll_err_log{};
+  bool has_poll_err_log = false;
+
+  auto log_transient_err = [&](SteadyClock::time_point& last_log, bool& has_logged, const char* op, int err) {
+    const auto now = SteadyClock::now();
+    if (!has_logged || (now - last_log) >= kErrLogInterval) {
+      fprintf(stderr, "http: %s transient error (errno=%d: %s)\n", op, err, strerror(err));
+      last_log = now;
+      has_logged = true;
+    }
+  };
+
   std::vector<struct pollfd> pfds;
   while (!stopping_.load(std::memory_order_relaxed)) {
+    bool in_accept_backoff = false;
+    if (accept_backoff_until != SteadyClock::time_point{}) {
+      if (SteadyClock::now() < accept_backoff_until) {
+        in_accept_backoff = true;
+      } else {
+        accept_backoff_until = SteadyClock::time_point{};
+      }
+    }
+
     pfds.clear();
-    pfds.push_back(pollfd{listen_fd_, POLLIN, 0});
+    pfds.push_back(pollfd{listen_fd_, in_accept_backoff ? short{0} : short{POLLIN}, 0});
     pfds.push_back(pollfd{wake_pipe_[0], POLLIN, 0});
-    int poll_to = -1;
+    int poll_to = in_accept_backoff ? remaining_ms(accept_backoff_until) : -1;
     if (!pending_rejects.empty()) {
       for (const auto& pr : pending_rejects) {
         const int rem = remaining_ms(pr.deadline);
@@ -1642,7 +1672,19 @@ void Server::accept_loop() {
     }
     int rc = ::poll(pfds.data(), (nfds_t)pfds.size(), poll_to);
     if (rc < 0) {
-      if (errno == EINTR) continue;
+      const int err = errno;
+      if (err == EINTR) continue;
+      if (err == EAGAIN || err == ENOMEM) {
+        log_transient_err(last_poll_err_log, has_poll_err_log, "poll", err);
+        const auto wake_at = SteadyClock::now() + std::chrono::milliseconds(kPollTransientWaitMs);
+        while (!stopping_.load(std::memory_order_relaxed) && SteadyClock::now() < wake_at) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        continue;
+      }
+      if (!stopping_.load(std::memory_order_relaxed)) {
+        fprintf(stderr, "http: poll failed (errno=%d: %s), exiting accept loop\n", err, strerror(err));
+      }
       break;
     }
     if (stopping_.load(std::memory_order_relaxed) || (pfds[1].revents & POLLIN)) break;
@@ -1679,10 +1721,28 @@ void Server::accept_loop() {
     while (!stopping_.load(std::memory_order_relaxed)) {
       int fd = ::accept(listen_fd_, nullptr, nullptr);
       if (fd < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-        if (errno == EINTR || errno == ECONNABORTED) continue;
+        const int err = errno;
+        if (err == EAGAIN || err == EWOULDBLOCK) break;
+        if (err == EINTR || err == ECONNABORTED) continue;
+        if (err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM) {
+          if (err == EMFILE || err == ENFILE) {
+            for (const auto& pr : pending_rejects) {
+              if (pr.fd >= 0) ::close(pr.fd);
+            }
+            pending_rejects.clear();
+          }
+          log_transient_err(last_accept_err_log, has_accept_err_log, "accept", err);
+          accept_backoff_until = SteadyClock::now() + std::chrono::milliseconds(accept_backoff_ms);
+          accept_backoff_ms = std::min(accept_backoff_ms * 2, kAcceptBackoffMaxMs);
+          break;
+        }
+        if (!stopping_.load(std::memory_order_relaxed)) {
+          fprintf(stderr, "http: accept failed (errno=%d: %s), exiting accept loop\n", err, strerror(err));
+        }
         return;
       }
+      accept_backoff_ms = kAcceptBackoffInitMs;
+      accept_backoff_until = SteadyClock::time_point{};
       int cflags = fcntl(fd, F_GETFL, 0);
       if (cflags >= 0) fcntl(fd, F_SETFL, cflags | O_NONBLOCK);
       fcntl(fd, F_SETFD, FD_CLOEXEC);
