@@ -14,16 +14,18 @@
 - Web UI: `http://127.0.0.1:8080/` (`web/index.html`, read per request, bounded by `max_ui_bytes`: edit + reload).
   Includes an **Engine** telemetry sidebar tab (live runtime phase/prefill/decode/context/KV prefix/vision, expert cache
   hit rate/evictions/prefetch, arena residency and SSD I/O, speculative decoding stats, Engram/memory/quantization
-  diagnostics, and storage usage with transcript JSON export), **Output Format** structured outputs (`TEXT`, `JSON`
-  `json_object`, and `SCHEMA` `json_schema` with validation/formatting), a **Tools** JSON editor, an image and
-  text/code file composer with a live `/v1/tokenize` context token budget bar, conversation tree branching, and
-  IndexedDB transcript persistence (`macseek` / `transcripts`, with automatic in-memory fallback if unavailable or
+  diagnostics, and storage usage with transcript JSON export, Markdown export, and validated JSON transcript import with
+  replace confirmation), an **API** panel with redacted cURL snippet copy (`$MACSEEK_API_KEY` placeholder when auth is
+  active), automatic `/props` refresh on reconnect / tab visibility / stats drift, **Output Format** structured outputs
+  (`TEXT`, `JSON` `json_object`, and `SCHEMA` `json_schema` with validation/formatting), a **Tools** JSON editor, an
+  image and text/code file composer with a live `/v1/tokenize` context token budget bar, conversation tree branching,
+  and IndexedDB transcript persistence (`macseek` / `transcripts`, with automatic in-memory fallback if unavailable or
   quota-exceeded).
-- OpenAI-compatible & utility routes: `GET /` (and `/index.html`), `GET /health` (and `/v1/health`), `GET /v1/models`
-  (and `/models`), `GET /props` (and `/v1/props`), `GET /v1/stats` (and `/stats`), `POST /v1/tokenize` (and
-  `/tokenize`), `POST /v1/chat/completions` (and `/chat/completions`; stream or non-stream, tools / `tool_calls`,
-  `reasoning_content`, multimodal `image_url` / `image` blocks), `POST /v1/completions` (and `/completions`), and
-  `OPTIONS` CORS preflight.
+- OpenAI-compatible & utility routes: `GET`/`HEAD` `/` (and `/index.html`), `GET`/`HEAD` `/health` (and `/v1/health`),
+  `GET`/`HEAD` `/v1/models` (and `/models`), `GET`/`HEAD` `/props` (and `/v1/props`), `GET`/`HEAD` `/v1/stats` (and
+  `/stats`), `POST /v1/tokenize` (and `/tokenize`), `POST /v1/chat/completions` (and `/chat/completions`; stream or
+  non-stream, tools / `tool_calls`, `reasoning_content`, multimodal `image_url` / `image` blocks),
+  `POST /v1/completions` (and `/completions`), and `OPTIONS` CORS preflight.
 - Sampling params: temperature, top_p, top_k, min_p, presence_penalty, frequency_penalty, repetition_penalty
   (alias repeat_penalty), repeat_last_n, seed, max_tokens / max_completion_tokens, stop, logit_bias, ignore_eos.
   Penalty-free greedy, full-vocabulary temperature (Gumbel-max on both prefill and decode), and top-k/top-p/min-p
@@ -33,7 +35,9 @@
 - Speculative decoding: penalty-free greedy requests (`temperature == 0`) automatically use 0-ULP bit-exact speculative
   decoding (`MACSEEK_SPEC=8` default; pre-warmed via `warmup_verify()` at startup; pass `MACSEEK_SPEC=0` or `--spec 0`
   to disable). Output is bit-identical to single-token decode.
-- Responses carry llama.cpp-style `timings` (prompt_n, cache_n, prompt_per_second, predicted_per_second).
+- Responses carry llama.cpp-style `timings` (`prompt_n`, `cache_n`, `prompt_ms`, `predicted_n`, `predicted_ms`,
+  `prompt_per_second`, `predicted_per_second`); `predicted_per_second` is computed only when
+  `predicted_n >= 2 && predicted_ms >= 1.0` (otherwise `0.0`).
 - Prefix reuse: a follow-up turn only prefills the new tokens, reusing either the live sequence state (`hist_`) or an
   O(1) `RollbackCheckpoint` (`ckpt_`, `ckpt_toks_`, `ckpt_imgs_`) taken at the previous prompt's cut point (after the
   last `<｜Assistant｜>`). For multimodal conversations, prefix/checkpoint reuse is image-aware (`hist_imgs_` /
@@ -49,20 +53,33 @@
 
 ## Token counting (`POST /v1/tokenize` and `POST /tokenize`)
 
-Counts prompt tokens against the loaded tokenizer and backend context window without running inference.
+Counts prompt tokens against the loaded tokenizer and backend context window without running inference (or pixel
+decoding / GPU vision encoding).
 
 - **Request body (JSON object):** provide **either** `messages` **or** `content` (mutually exclusive; supplying both or
   neither returns `400 Bad Request`).
   - `messages`: OpenAI-style chat request body (same formatting fields as `/v1/chat/completions`, formatted via
-    `chat::format_request` and tokenized with `parse_special=true, add_special=false`).
+    `chat::format_request` and tokenized with `parse_special=true, add_special=false`). When `messages` includes
+    multimodal `image_url` / `image` blocks, the server counts SigLIP2 vision tokens on CPU using explicit positive
+    integer `width` and `height` metadata (on the image block, `image_url`, or `source` object) when supplied, or by
+    inspecting the compressed image header of inline base64 / `data:` URL payloads.
   - `content` (string): raw text to tokenize, with optional booleans `parse_special` (default `true`) and
     `add_special` (default `false`).
-  - `return_tokens` (boolean, default `false`): include the integer token ID array in the response.
+  - `return_tokens` (boolean, default `false`): include the integer token ID array in the response. For multimodal
+    `messages`, each `<｜deepseek_image｜>` placeholder token is expanded to its computed vision token count so
+    `tokens.size() == count`.
 - **Response (`200 OK`):**
-  - `count` (int): total token count.
+  - `count` (int): total token count (including expanded vision tokens when images are present).
   - `context_max` (int): backend maximum context length (`0` if unbounded / `EchoBackend`).
   - `remaining` (int): `max(0, context_max - count)` when `context_max > 0`, otherwise `0`.
-  - `tokens` (int[], optional): token IDs, included only when `return_tokens: true`.
+  - `image_tokens` (int, optional): total vision tokens across all image blocks, included only when `messages` contains
+    images.
+  - `tokens` (int[], optional): token IDs (with `<｜deepseek_image｜>` expanded for multimodal requests), included only
+    when `return_tokens: true`.
+- **Errors:** returns `400 Bad Request` on invalid JSON, missing/both `messages` and `content`, `mmproj` not loaded when
+  images are present, invalid `width`/`height` metadata, invalid base64 or unsupported image URLs/local paths, image
+  placeholder count mismatches, or image header errors; returns `413 Payload Too Large` when the formatted prompt
+  exceeds the prompt byte limit or images exceed any `MACSEEK_VISION_MAX_*` pre-decode limit.
 
 ## Server capabilities (`GET /props` and `GET /v1/props`)
 
@@ -115,41 +132,69 @@ Returns live engine state as JSON (`{}` on backends without live telemetry, such
 - **Bearer authentication (`--api-key` / `MACSEEK_API_KEY`):** when configured, protected routes require
   `Authorization: Bearer <key>` (compared in constant time). Missing or invalid credentials return `401 Unauthorized`
   with `WWW-Authenticate: Bearer` and `{"error": {"message": ..., "type": "authentication_error"}}`.
-  - **Exempt routes:** `OPTIONS` preflight requests, `/health`, `/v1/health`, `GET /`, and `GET /index.html`.
-- **Host & Origin hardening (`--allowed-hosts` / `MACSEEK_ALLOWED_HOSTS`):** loopback listeners validate the `Host`
-  header against loopback aliases (`localhost`, `127.0.0.1`, `[::1]`) plus any configured `--allowed-hosts` entries
-  (`host` or `host:port`), rejecting disallowed hosts with `403 Forbidden` before reading request bodies. JSON `POST`
-  routes also require `Content-Type: application/json` (`415 Unsupported Media Type` otherwise) and block cross-origin
-  browser `Origin` headers unless same-origin or allowlisted via `--cors-origin`.
+  - **Exempt routes:** `OPTIONS` preflight requests, and `GET`/`HEAD` on `/health`, `/v1/health`, `/`, and
+    `/index.html`.
+- **Request framing, `HEAD`, and `Allow` headers:**
+  - HTTP/1.1 requests must include exactly one `Host` header (missing or duplicate `Host` returns `400 Bad Request`).
+    Absolute-form request targets (`http://authority/path` or `https://authority/path`, RFC 9112 §3.2.2) are normalized
+    to path + query and their validated authority overrides `Host` (invalid authorities or `user@host` return `400`).
+  - All `GET` routes (`/`, `/index.html`, `/health`, `/v1/health`, `/v1/models`, `/models`, `/props`, `/v1/props`,
+    `/v1/stats`, `/stats`) also support `HEAD` (same status and headers, no response body) and reject other methods
+    with `405 Method Not Allowed` and `Allow: GET, HEAD, OPTIONS`.
+  - All `POST` routes (`/v1/tokenize`, `/tokenize`, `/v1/chat/completions`, `/chat/completions`, `/v1/completions`,
+    `/completions`) reject non-`POST` methods with `405 Method Not Allowed` and `Allow: POST, OPTIONS`.
+  - Sending a request body (`Content-Length > 0` or `Transfer-Encoding: chunked`) on `GET`, `HEAD`, or `OPTIONS`
+    requests is rejected with `413 Payload Too Large` (`request body not allowed`).
+- **Host & Origin hardening (`--allowed-hosts` / `MACSEEK_ALLOWED_HOSTS`):** `Host` validation runs on all loopback
+  listeners (allowing `localhost`, `127.0.0.1`, `[::1]`, the bound host, plus any configured `--allowed-hosts` entries)
+  and on non-loopback listeners whenever `--allowed-hosts` is configured (allowing the non-wildcard bound host plus
+  `--allowed-hosts` entries, each as `host` or `host:port`). Disallowed `Host` headers are rejected with
+  `403 Forbidden` before `OPTIONS`, route matching, auth, or body reads. JSON `POST` routes also require
+  `Content-Type: application/json` (`415 Unsupported Media Type` otherwise) and block cross-origin browser `Origin`
+  headers unless same-origin or allowlisted via `--cors-origin` (`403 Forbidden`).
 - **CORS (`--cors-origin` / `MACSEEK_CORS_ORIGINS`):** same-origin by default (`Access-Control-Allow-Origin` is omitted
   when the allowlist is empty). Only exact allowlisted origins are echoed; wildcard `*` and CR/LF origins are always
   rejected. `Vary: Origin` is included whenever an allowlist is configured. Allowed `OPTIONS` preflight requests return
-  `204 No Content` with `Access-Control-Allow-Methods: GET, POST, OPTIONS` and
-  `Access-Control-Allow-Headers: Authorization, Content-Type`.
+  `204 No Content` with `Access-Control-Allow-Methods: GET, POST, OPTIONS`,
+  `Vary: Origin, Access-Control-Request-Headers`, and `Access-Control-Allow-Headers` echoing sanitized
+  `Access-Control-Request-Headers` tokens (falling back to `Authorization, Content-Type` when absent or empty).
+- **Security response headers:** all responses include `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer`, `Cache-Control: no-store` (`Cache-Control: no-cache, no-store` on SSE), and a
+  `Content-Security-Policy` header: API, error, `OPTIONS`, and SSE responses send
+  `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`, while `GET`/`HEAD` HTML UI responses send
+  `Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`.
 - **Non-loopback bind warnings:** binding to any IPv4 address outside `127.0.0.0/8` prints a warning to `stderr` at
   startup (explicitly warning if `--api-key` / `MACSEEK_API_KEY` is unset, or noting that API key auth is enabled).
-- **Concurrency & SSE backpressure:** connections are served by a fixed worker pool (`worker_threads = 64`,
+- **Concurrency, SSE transport, & backpressure:** connections are served by a fixed worker pool (`worker_threads = 64`,
   `max_connections = 64`); once active + queued connections reach `max_connections`, new connections are immediately
-  rejected with `503 Service Unavailable`. Streamed responses use a bounded async chunked SSE writer (`1024` chunks /
-  `2 MiB` queue, `200 ms` backpressure wait, `5000 ms` write deadline) that emits `: keepalive\n\n` comment heartbeats
-  every `10000 ms` (`sse_keepalive_ms`) during silent stretches.
+  rejected with `503 Service Unavailable`. Streamed responses use a bounded async SSE writer (`1024` chunks / `2 MiB`
+  queue, `200 ms` backpressure wait, `5000 ms` write deadline) that emits `: keepalive\n\n` comment heartbeats every
+  `10000 ms` (`sse_keepalive_ms`) during silent stretches. HTTP/1.1 clients receive chunked SSE
+  (`Transfer-Encoding: chunked`), while HTTP/1.0 clients receive unchunked `HTTP/1.0 200 OK` SSE with
+  `Connection: close`. If backend generation fails mid-stream after SSE headers are sent, the server emits a
+  `data: {"error": ...}\n\n` SSE error frame followed by `data: [DONE]\n\n` before closing the stream.
 - **HTTP status codes:**
-  - `400 Bad Request` — malformed HTTP request line or headers, duplicate `Content-Length` / `Transfer-Encoding` or
-    both present, invalid `Content-Length`, invalid JSON, invalid or out-of-range sampling/`stop`/`logit_bias`
-    parameters (`temperature` in `[0, 2]`, `top_p` in `(0, 1]`, `min_p` in `[0, 1]`, penalties in `[-2, 2]`,
-    `repetition_penalty > 0`, `logit_bias` max 256 entries in `[-100, 100]`, `stop` max 16 strings of <= 256 bytes),
-    empty prompt, `context_length_exceeded`, missing or both `messages` and `content` on `/v1/tokenize`, or vision
-    format/decode errors.
+  - `400 Bad Request` — malformed HTTP request line or headers, missing HTTP/1.1 `Host` or duplicate `Host`, invalid
+    absolute-form target authority, duplicate `Content-Length` / `Transfer-Encoding` or both present, invalid
+    `Content-Length`, `Transfer-Encoding` on HTTP/1.0, invalid JSON, invalid or out-of-range sampling/`stop`/`logit_bias`
+    parameters (`temperature` in `[0, 2]`, `top_p` in `[0, 1]`, `min_p` in `[0, 1]`, `presence_penalty` and
+    `frequency_penalty` in `[-2, 2]`, `repetition_penalty` in `[0.01, 100.0]`, `logit_bias` max 256 entries in
+    `[-100, 100]`, `stop` max 16 strings of <= 256 bytes), empty prompt, `context_length_exceeded`, missing or both
+    `messages` and `content` on `/v1/tokenize`, or vision format/decode errors.
   - `401 Unauthorized` — missing or invalid Bearer API key on a protected route (`WWW-Authenticate: Bearer`).
-  - `404 Not Found` — unknown route or missing UI file on `GET /` / `GET /index.html`.
-  - `405 Method Not Allowed` — wrong HTTP method on `/v1/models`, `/v1/tokenize`, `/v1/chat/completions`, or
-    `/v1/completions` (and their non-`/v1` aliases).
+  - `403 Forbidden` — disallowed `Host` header (on loopback listeners or when `--allowed-hosts` is configured) or
+    disallowed cross-origin `Origin` header on `POST` routes.
+  - `404 Not Found` — unknown route or missing UI file on `GET`/`HEAD` `/` or `/index.html`.
+  - `405 Method Not Allowed` — wrong HTTP method on any known route (includes `Allow: GET, HEAD, OPTIONS` on `GET`/`HEAD`
+    routes and `Allow: POST, OPTIONS` on `POST` routes).
   - `408 Request Timeout` — request header read deadline (`10000 ms`) or body read deadline (`30000 ms`) exceeded.
-  - `413 Payload Too Large` — request body exceeds `max_body_bytes` (64 MiB), formatted prompt exceeds
-    `min(max_body_bytes, n_ctx * 32)` (or `max_prompt_bytes` 4 MiB when `n_ctx == 0`), UI file exceeds `max_ui_bytes`
-    (4 MiB), or vision pre-decode limits exceeded.
+  - `413 Payload Too Large` — request body on `GET`/`HEAD`/`OPTIONS`, request body exceeds `max_body_bytes` (64 MiB),
+    formatted prompt exceeds `min(max_body_bytes, n_ctx * 32)` (or `max_prompt_bytes` 4 MiB when `n_ctx == 0`), UI file
+    exceeds `max_ui_bytes` (4 MiB), or vision pre-decode limits exceeded.
+  - `415 Unsupported Media Type` — missing or non-`application/json` `Content-Type` header on JSON `POST` routes
+    (`/v1/tokenize`, `/v1/chat/completions`, `/v1/completions`, and non-`/v1` aliases).
   - `431 Request Header Fields Too Large` — header block exceeds `max_header_bytes` (64 KiB), request line exceeds
-    `max_request_line_bytes` (8 KiB), or header count exceeds `max_header_count` (128).
+    `max_request_line_bytes` (8 KiB), header count exceeds `max_header_count` (128), or chunked trailer limits exceeded.
   - `500 Internal Server Error` — backend generation error or unreadable/non-regular UI file.
   - `501 Not Implemented` — unsupported `Transfer-Encoding` codings (HTTP/1.1 `Transfer-Encoding: chunked` request
     bodies are supported on `POST` endpoints, bounded by `max_body_bytes` and body read timeout; other codings such
