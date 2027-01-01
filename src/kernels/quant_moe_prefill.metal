@@ -28,6 +28,15 @@ kernel void q_moe_gather(device const float* X [[buffer(0)]], device half* Xg [[
   ((device half4*)(Xg + (ulong)i * a.dim))[c4] = half4(((device const float4*)(X + (ulong)src * a.dim))[c4]);
 }
 
+kernel void q_moe_gather_f16(device const half* X [[buffer(0)]], device half* Xg [[buffer(1)]],
+                             device const int* tok [[buffer(2)]], constant QMoePArgs& a [[buffer(3)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+  const uint i = gid.y, c4 = gid.x;
+  if (i >= a.total + a.n || c4 >= a.dim / 4) return;
+  const uint src = i < a.total ? (uint)tok[i] : i - a.total;
+  ((device half4*)(Xg + (ulong)i * a.dim))[c4] = ((device const half4*)(X + (ulong)src * a.dim))[c4];
+}
+
 // tile table entry: x = expert index (into ptrs / offs), y = first token row of the tile within the expert
 template <typename Q, int TM, int TN, int NSG>
 kernel void q_moe_mm_gu(device const half* Xg [[buffer(0)]], device half* H [[buffer(1)]],

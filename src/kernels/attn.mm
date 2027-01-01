@@ -786,7 +786,7 @@ void encode_index_prefill(Enc& e, State& s, int L, const Buffer& iq, const Buffe
 }
 
 void encode_sparse(Enc& e, State& s, int L, const Buffer& q, const Buffer& sinks, const Buffer& out, int start, int n,
-                   bool fused_combine, const StageHook& hook) {
+                   bool fused_combine, const StageHook& hook, bool out_f16) {
   const int r = ratio_of(L);
   const int ntop = r ? kTopk : 0;
   const int R = kWin + ntop;
@@ -821,14 +821,16 @@ void encode_sparse(Enc& e, State& s, int L, const Buffer& q, const Buffer& sinks
     e.set_buffer(4, out); e.set_value(5, c);
     e.dispatch_groups(kH, 1, 1, 128);
     if (hook) hook(3);
-  } else if (s.opt.pf_mpp && s.pfQ && s.pf_fold_ok && n > 1) {
+  } else if (pf_folded_active(s, n)) {
     // Folded two-pass attention, software-pipelined over query blocks of QB: stage j dispatches qprep(j),
     // scores(j-1), pv(j-2) with no barrier between them (they touch disjoint scratch sets j%2 / (j-1)%2), one barrier
     // per stage. Small blocks keep a block's gathered rows, P and Qh cache-resident between the two passes.
     const int QB = std::min(std::max(1, s.opt.pf2_qblock), s.opt.max_chunk), nblk = (n + QB - 1) / QB;
     const size_t qsz = (size_t)QB * kH * kD * 2, psz = (size_t)QB * kH * R * 2, msz = (size_t)QB * (R / 64) * kH * 8;
     const char* scores_fn = s.opt.pf2_packed ? "attn_pf2_scores_packed" : "attn_pf2_scores";
-    const char* pv_fn = s.opt.pf2_packed ? "attn_pf2_pv_packed" : "attn_pf2_pv";
+    const char* pv_fn = out_f16
+                            ? (s.opt.pf2_packed ? "attn_pf2_pv_packed_f16" : "attn_pf2_pv_f16")
+                            : (s.opt.pf2_packed ? "attn_pf2_pv_packed" : "attn_pf2_pv");
     auto args = [&](int b) {
       const int q0 = b * QB;
       return PfArgs{start + q0, std::min(QB, n - q0), q0, start, ntop, R, 1.0f / std::sqrt((float)kD)};
@@ -1000,7 +1002,7 @@ void encode_layer(Enc& e, State& s, const LayerIO& io, int start, int n) {
     if (n == 1) encode_index_decode(e, s, L, io.idx_q, io.idx_w, start);
     else encode_index_prefill(e, s, L, io.idx_q, io.idx_w, start, n);
   }
-  encode_sparse(e, s, L, io.q, io.sinks, io.out, start, n);
+  encode_sparse(e, s, L, io.q, io.sinks, io.out, start, n, false, {}, io.out_f16);
   if (n > 1) encode_window_commit(e, s, L, start, n);
 }
 
