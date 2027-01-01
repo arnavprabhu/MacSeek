@@ -164,6 +164,13 @@ static void ref_arch_rmsnorm(const float* x, const float* w, void* y, int rows, 
 }
 
 // Mirrors arch_hc_post_pre_n in src/kernels/arch_hc.metal (dim parameterizable for fast CPU test; default 5120).
+// Keep one compiled body for all flag combinations: otherwise the compiler may contract/vectorize the inlined copies
+// differently and introduce 1-ULP differences between the baseline and fused CPU reference calls.
+#if defined(__clang__)
+__attribute__((noinline))
+#elif defined(__GNUC__)
+__attribute__((noinline, noclone))
+#endif
 static void ref_arch_hc_post_pre_n(const float* h_in, float* h_out, const float* x_sub, const float* mix_prev,
                                    const float* norm_w, float* x_out, uint16_t* x_out16, float* rstd_h,
                                    int n, int dim, float norm_eps, bool has_post, bool has_pre, bool has_pre16) {
