@@ -325,6 +325,8 @@ int main(int argc, char** argv) {
       {QType::Q8_0, 2304, 5120, "shexp gate/up"}, {QType::IQ1_S, 2304, 5120, "exp gate/up"},
       {QType::IQ2_XXS, 5120, 2304, "exp down"}, {QType::IQ2_S, 5120, 2304, "exp down"},
       {QType::BF16, 4096, 1280, "indexer q_b"},
+      {QType::MXFP4, 2304, 5120, "exp gate/up"}, {QType::MXFP4, 5120, 2304, "exp down"},
+      {QType::MXFP4, 32768, 1280, "attn_q_b"}, {QType::MXFP4, 5120, 8192, "attn_output_b"},
       {QType::F16, 8192, 4096, "f16 synthetic"},
   };
   const int ns[] = {32, 128, 512, 2048, 4096};

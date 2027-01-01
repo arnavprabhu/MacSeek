@@ -210,7 +210,8 @@ What changed (each switchable, see Options; the old path is the fallback):
    An opt-in packed variant (`MACSEEK_ATTN_PF2_PACKED=1`, default `0`) routes `encode_sparse` to `attn_pf2_scores_packed`
    and `attn_pf2_pv_packed`, which cap threadgroup SRAM at 16,384 B (16 KiB) and hoist `topk` row lookups once per row
    pair while preserving 0-ULP operation order (measured slightly slower on dominant R=640 layers on a 64GB+ Mac, so it
-   remains opt-in `0`).
+   remains opt-in `0`). Direct-F16 output variants (`attn_pf2_pv_f16` / `attn_pf2_pv_packed_f16`) keep FP32 accumulation
+   and inverse RoPE and store `half4` straight to the output, used by `MACSEEK_PF_FUSE_ATTN_F16=1` (default `0`).
 5. **Query-blocked candidate-union chain** (`pf_idx_qblock` = 256): score + merge per 256-query block, two blocks in flight,
    so S rows are re-read from cache (layer 24: 55 → 50 ms). No gain on the dense layers (compute-bound), so not used there.
 

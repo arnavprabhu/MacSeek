@@ -16,6 +16,8 @@
 
 namespace ms::q {
 
+using detail::gpu_lpb;
+using detail::gpu_qk;
 using detail::kname;
 using detail::moe_routed_name;
 using detail::moe_shared_name;
@@ -26,57 +28,24 @@ struct QMvArgs {  // must match quant_common.h
   uint32_t rows, cols, row_bytes, rows_per_group, x_group_stride, accumulate, ksplit, n, x_stride, y_stride;
 };
 
-// GPU block geometry (dense types use a virtual 256-element block)
-int gpu_qk(QType t) { return block_elems(t) == 1 ? 256 : block_elems(t); }
-
 [[noreturn]] void die(const char* what, QType t, int rows, int cols) {
   fprintf(stderr, "macseek quant: %s unsupported (type %s[%d] rows %d cols %d)\n", what, type_name(t), (int)t, rows, cols);
   abort();
 }
 
-// lanes cooperating on one block in the matvec kernels (must match quant_blocks.h)
-int gpu_lpb(QType t) {
-  switch (t) {
-    case QType::F32: case QType::F16: case QType::BF16: return 32;
-    case QType::Q4_0: case QType::Q8_0: case QType::MXFP4: case QType::Q1_0: return 4;
-    case QType::IQ2_S: case QType::IQ3_XXS: case QType::IQ3_S: return 8;
-    default: return 16;
-  }
-}
 int gpu_epl(QType t) { return gpu_qk(t) / gpu_lpb(t); }
+
+// Gate RawHdr hoisting, packed_uchar4 loads, quad-broadcast scales, LUT dequant, and ks=1 dense auto_cfg for MXFP4.
+bool mxfp4_opt_enabled() {
+  static const bool v = detail::mxfp4_opt_env();
+  return v;
+}
 
 // Launch heuristic (from bench_qmatvec --sweep on M5 Pro): split K until each simdgroup runs ~1-2 block iterations
 // (memory-level parallelism matters more than x reuse), 256-thread threadgroups, more rows per simdgroup only for
 // tall matrices.
 MvCfg auto_cfg(QType t, int rows, int cols) {
-  MvCfg c;
-  const int bpi = 32 / gpu_lpb(t);
-  const int iters = (cols / gpu_qk(t) + bpi - 1) / bpi;
-  if (t == QType::IQ2_S || t == QType::IQ3_XXS || t == QType::IQ3_S) {
-    c.nr = rows >= 8192 ? 4 : rows >= 1024 ? 2 : 1; c.ks = 1; c.rsg = 2;
-    return c;
-  }
-  if (t == QType::Q1_0) {
-    c.nr = rows >= 1024 ? 4 : 1; c.ks = 1; c.rsg = rows >= 8192 ? 2 : 1;
-    return c;
-  }
-  if (t == QType::IQ1_S || t == QType::IQ1_M || t == QType::IQ2_XXS || t == QType::IQ2_XS) {  // ALU-bound decode
-    c.nr = rows >= 1024 ? 4 : 1; c.ks = iters >= 8 ? 2 : 1; c.rsg = 2;
-    return c;
-  }
-  if (t == QType::Q5_K || t == QType::Q4_K) {  // higher register pressure: fewer rows/sg keeps occupancy high (bench_qmatvec --sweep)
-    if (cols <= 1536 && rows >= 8192) { c.nr = 2; c.rsg = 2; c.ks = 1; return c; }
-    c.nr = 1;
-    if (rows >= 65536 || (cols <= 2560 && rows >= 4096)) { c.ks = 1; c.rsg = 4; return c; }
-    c.ks = iters >= 8 ? 4 : (iters >= 4 ? 2 : 1);
-    c.rsg = std::max(1, 4 / c.ks);
-    return c;
-  }
-  c.nr = rows >= 8192 ? 4 : rows >= 2048 ? 2 : 1;
-  c.ks = 1;
-  while (c.ks < 32 && c.ks * 2 <= iters && (c.ks < 8 || (long)rows / c.nr * c.ks < 4096)) c.ks *= 2;
-  c.rsg = std::max(1, 8 / c.ks);
-  return c;
+  return detail::matvec_auto_cfg(t, rows, cols, mxfp4_opt_enabled());
 }
 
 // Gate branchless ALU sign/grid paths for Q1_0, IQ2_XXS, IQ2_XS (0 = baseline constant LUT default, 1 = opt-in ALU).
@@ -89,6 +58,7 @@ bool quant_alu_lut_type(QType t) {
 }
 void* quant_pipeline(QType t, const std::string& fn) {
   if (quant_alu_lut_enabled() && quant_alu_lut_type(t)) return Device::get().pipeline(fn, {{0, 1}});
+  if (mxfp4_opt_enabled() && t == QType::MXFP4) return Device::get().pipeline(fn, {{1, 1}});
   return Device::get().pipeline(fn);
 }
 
@@ -98,15 +68,10 @@ void encode_matvec(Enc& e, QType t, const Buffer& W, int rows, int cols, const B
                    bool accumulate, int groups, MvCfg cfg) {
   const char* kn = kname(t);
   if (!kn || cols % gpu_qk(t) != 0 || groups < 1 || rows % groups != 0) die("matvec", t, rows, cols);
-  MvCfg a = auto_cfg(t, rows, cols);
-  if (cfg.nr) a.nr = cfg.nr;
-  if (cfg.rsg) a.rsg = cfg.rsg;
-  if (cfg.ks) a.ks = cfg.ks;
   static const long env_nr = env_int("MACSEEK_MV_NR", 0), env_rsg = env_int("MACSEEK_MV_RSG", 0),
                     env_ks = env_int("MACSEEK_MV_KS", 0);
-  if (env_nr) a.nr = (int)env_nr;
-  if (env_rsg) a.rsg = (int)env_rsg;
-  if (env_ks) a.ks = (int)env_ks;
+  MvCfg a = detail::apply_matvec_cfg_overrides(auto_cfg(t, rows, cols), cfg,
+                                               MvCfg{(int)env_nr, (int)env_rsg, (int)env_ks});
   if (groups > 1) {  // every simdgroup's NR rows must stay inside one group
     while ((rows / groups) % a.nr) a.nr /= 2;
   }
@@ -129,13 +94,10 @@ void encode_matvec(Enc& e, QType t, const Buffer& W, int rows, int cols, const B
 }
 
 MvCfg matvec_cfg(QType t, int rows, int cols) {
-  MvCfg a = auto_cfg(t, rows, cols);
   static const long env_nr = env_int("MACSEEK_MV_NR", 0), env_rsg = env_int("MACSEEK_MV_RSG", 0),
                     env_ks = env_int("MACSEEK_MV_KS", 0);
-  if (env_nr) a.nr = (int)env_nr;
-  if (env_rsg) a.rsg = (int)env_rsg;
-  if (env_ks) a.ks = (int)env_ks;
-  return a;
+  return detail::apply_matvec_cfg_overrides(auto_cfg(t, rows, cols), MvCfg{},
+                                            MvCfg{(int)env_nr, (int)env_rsg, (int)env_ks});
 }
 
 void encode_matvec_rmsnorm(Enc& e, QType t, const Buffer& W, int rows, int cols, const Buffer& x, const Buffer& norm_w,
@@ -427,6 +389,7 @@ void encode_matmul(Enc& e, QType t, const Buffer& W, int rows, int cols, const B
 namespace {
 struct QMoeArgs {  // must match quant_moe.metal
   uint32_t n_routed, has_shared, dim, inter, rb_gu_r, rb_d_r, rb_gu_s, rb_d_s, ksplit, tiles, overwrite, pad;
+  uint32_t gu_filter;  // q_moe_gu_t_r_uM/uM8 nu filter: 0 = all nu>=2, 1 = only nu 2..4, 2 = only nu>=5
 };
 }  // namespace
 
@@ -452,7 +415,7 @@ void encode_moe_decode(Enc& e, const MoeDecodeArgs& a) {
   QMoeArgs args{(uint32_t)a.n_routed, a.has_shared ? 1u : 0u, (uint32_t)kExpertDim, (uint32_t)kExpertInter,
                 (uint32_t)row_bytes(a.t_gate_up, kExpertDim), (uint32_t)row_bytes(a.t_down, kExpertInter),
                 (uint32_t)row_bytes(a.t_shared, kExpertDim), (uint32_t)row_bytes(a.t_shared, kExpertInter), 1, 0,
-                a.overwrite_shared ? 1u : 0u, 0};
+                a.overwrite_shared ? 1u : 0u, 0, 0};
   const ExpertSlot& any = a.n_routed > 0 ? a.slot[0] : a.shared;
   auto slot_or = [&](int i, const Buffer ExpertSlot::*m) -> const Buffer& {
     return i < a.n_routed ? a.slot[i].*m : any.*m;
@@ -537,7 +500,7 @@ void encode_moe_decode_table_part(Enc& e, const MoeDecodeArgs& a, const Buffer& 
   QMoeArgs args{(uint32_t)a.n_routed, d_s ? 1u : 0u, (uint32_t)kExpertDim, (uint32_t)kExpertInter,
                 (uint32_t)row_bytes(a.t_gate_up, kExpertDim), (uint32_t)row_bytes(a.t_down, kExpertInter),
                 (uint32_t)row_bytes(a.t_shared, kExpertDim), (uint32_t)row_bytes(a.t_shared, kExpertInter), 1, 0,
-                a.overwrite_shared ? 1u : 0u, 0};
+                a.overwrite_shared ? 1u : 0u, 0, 0};
   auto moe_pso = [](void* (&cache)[48][5], QType t, int nr, const char* prefix, const char* tn) -> void* {
     const int ti = (int)t, ni = nr <= 4 ? nr : 0;
     if (ti >= 0 && ti < 48 && ni > 0 && cache[ti][ni]) return cache[ti][ni];
@@ -618,7 +581,7 @@ void encode_moe_verify_shared(Enc& e, const MoeDecodeArgs& a, int n, bool do_gu,
   QMoeArgs args{(uint32_t)a.n_routed, 1u, (uint32_t)kExpertDim, (uint32_t)kExpertInter,
                 (uint32_t)row_bytes(a.t_gate_up, kExpertDim), (uint32_t)row_bytes(a.t_down, kExpertInter),
                 (uint32_t)row_bytes(a.t_shared, kExpertDim), (uint32_t)row_bytes(a.t_shared, kExpertInter),
-                1, 0, a.overwrite_shared ? 1u : 0u, (uint32_t)n};
+                1, 0, a.overwrite_shared ? 1u : 0u, (uint32_t)n, 0};
   auto pso_sb = [](void* (&cache)[48][3][4], QType t, int nr, int nt_, const char* prefix, const char* tn) -> void* {
     const int ti = (int)t, ni = nr <= 2 ? nr : 0, nti = nt_ / 2 - 1;
     if (ti >= 0 && ti < 48 && ni > 0 && cache[ti][ni][nti]) return cache[ti][ni][nti];
@@ -664,14 +627,17 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
                     env_d_rsg = env_int("MACSEEK_MOE_D_RSG", 2);
   QMoeArgs args{(uint32_t)a.n_routed, 0u, (uint32_t)kExpertDim, (uint32_t)kExpertInter,
                 (uint32_t)row_bytes(a.t_gate_up, kExpertDim), (uint32_t)row_bytes(a.t_down, kExpertInter),
-                0u, 0u, 1, 0, 0u, (uint32_t)n};
+                0u, 0u, 1, 0, 0u, (uint32_t)n, 0};
   static void* pso_gur[48] = {};
   static void* pso_guru1[48] = {};
   static void* pso_guru2[48][3] = {};
   static void* pso_guruM[48] = {};
+  static void* pso_guruM8[48] = {};
   static void* pso_dr[48][5] = {};
   static const long gu_dedup_env = env_int("MACSEEK_MOE_GU_DEDUP", -1);
   static const long gu_u2_mode = env_int("MACSEEK_MOE_GU_U2", 2);  // 0=u1+uM, 1=u1+u2_r1+uM3+, 2=u1+u2_r2+uM3+
+  const bool gu_um8_enabled = moe_gu_um8_from_env();
+  const bool um8_on = moe_verify_use_um8(n, gu_um8_enabled);
   // 1) Routed gate+up+SwiGLU: auto uses indirect u1+uM (or u1+u2+uM3+) dedup on IQ1_S & IQ2_XXS.
   if (part == 0 || part == 1) {
     const int ks = (int)env_gu_ks;
@@ -684,6 +650,27 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
             a.t_gate_up == QType::Q3_K || a.t_gate_up == QType::Q4_K ||
             a.t_gate_up == QType::MXFP4) && n >= 2);
     if (gu_dedup) {
+      const int nrM = 1, rsgM = 8, rptM = nrM * rsgM;
+      auto set_um_pipeline = [&](bool mt8) -> void* {
+        void** cache = mt8 ? pso_guruM8 : pso_guruM;
+        void* p = (ti >= 0 && ti < 48) ? cache[ti] : nullptr;
+        if (!p) {
+          p = quant_pipeline(a.t_gate_up, moe_verify_um_kernel_name(a.t_gate_up, mt8));
+          if (ti >= 0 && ti < 48) cache[ti] = p;
+        }
+        return p;
+      };
+      // ind_off >= 0 dispatches from the fifth indirect argument (utbl5 / nu>=5 bucket); -1 uses a flat grid.
+      auto dispatch_uM = [&](bool mt8, uint32_t gu_filter, const Buffer& utbl, int ind_off) {
+        args.tiles = (kExpertInter + rptM - 1) / rptM;
+        args.gu_filter = gu_filter;
+        e.set_pipeline(set_um_pipeline(mt8));
+        e.set_buffer(0, a.x); e.set_buffer(1, a.scratch); e.set_value(2, args);
+        e.set_buffer(3, a.weights); e.set_buffer(4, utbl);
+        e.set_threadgroup_memory(0, sizeof(float) * rptM * 2 * ks);
+        if (ind_off >= 0) e.dispatch_indirect(ind_buf, (size_t)ind_off, 32 * rsgM * ks);
+        else e.dispatch_groups(args.tiles * n * a.n_routed, 1, 1, 32 * rsgM * ks);
+      };
       // Dispatch A: nu==1 fast path (NR=2, rsg=4 -> 8 rows/TG)
       const int nr1 = 2, rsg1 = 4, rpt1 = nr1 * rsg1;
       args.tiles = (kExpertInter + rpt1 - 1) / rpt1;
@@ -715,36 +702,32 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
         e.dispatch_indirect(ind_buf, 24, 32 * rsg2 * ks);
         // Dispatch B2: nu>=3 dedup path (0 TGs at n==2!)
         if (n >= 3) {
-          const int nrM = 1, rsgM = 8, rptM = nrM * rsgM;
-          args.tiles = (kExpertInter + rptM - 1) / rptM;
-          void* pM = (ti >= 0 && ti < 48) ? pso_guruM[ti] : nullptr;
-          if (!pM) {
-            pM = quant_pipeline(a.t_gate_up, std::string("q_moe_gu_t_r_uM_") + r_gu + "_r1");
-            if (ti >= 0 && ti < 48) pso_guruM[ti] = pM;
+          const Buffer utbl3 = uniq_table.sub(96 * sizeof(UniqueGuDesc), 16 * sizeof(UniqueGuDesc));
+          if (um8_on) {
+            // nu 3..4 stay on MT=4; only nu>=5 goes to the single-pass MT=8 tile (utbl5, 5th ind arg).
+            dispatch_uM(false, 1u, utbl3, 36);
+            dispatch_uM(true, 2u, uniq_table.sub(112 * sizeof(UniqueGuDesc), 24 * sizeof(UniqueGuDesc)), 48);
+          } else {
+            dispatch_uM(false, 0u, utbl3, 36);
           }
-          e.set_pipeline(pM);
-          e.set_buffer(0, a.x); e.set_buffer(1, a.scratch); e.set_value(2, args);
-          e.set_buffer(3, a.weights);
-          e.set_buffer(4, uniq_table.sub(96 * sizeof(UniqueGuDesc), 16 * sizeof(UniqueGuDesc)));
-          e.set_threadgroup_memory(0, sizeof(float) * rptM * 2 * ks);
-          e.dispatch_indirect(ind_buf, 36, 32 * rsgM * ks);
         }
       } else {
         // Dispatch B (concurrent, disjoint h rows): nu>=2 dedup path (NR=1, rsg=8 -> 8 rows/TG)
-        const int nrM = 1, rsgM = 8, rptM = nrM * rsgM;
-        args.tiles = (kExpertInter + rptM - 1) / rptM;
-        void* pM = (ti >= 0 && ti < 48) ? pso_guruM[ti] : nullptr;
-        if (!pM) {
-          pM = quant_pipeline(a.t_gate_up, std::string("q_moe_gu_t_r_uM_") + r_gu + "_r1");
-          if (ti >= 0 && ti < 48) pso_guruM[ti] = pM;
+        if (ind_buf) {
+          const Buffer utblM = uniq_table.sub(48 * sizeof(UniqueGuDesc), 24 * sizeof(UniqueGuDesc));
+          if (um8_on) {
+            dispatch_uM(false, 1u, utblM, 12);
+            dispatch_uM(true, 2u, uniq_table.sub(112 * sizeof(UniqueGuDesc), 24 * sizeof(UniqueGuDesc)), 48);
+          } else {
+            dispatch_uM(false, 0u, utblM, 12);
+          }
+        } else if (um8_on) {
+          // Flat table: each kernel filters its own nu range (MT=4 handles nu 2..4, MT=8 handles nu>=5).
+          dispatch_uM(false, 1u, uniq_table, -1);
+          dispatch_uM(true, 2u, uniq_table, -1);
+        } else {
+          dispatch_uM(false, 0u, uniq_table, -1);
         }
-        e.set_pipeline(pM);
-        e.set_buffer(0, a.x); e.set_buffer(1, a.scratch); e.set_value(2, args);
-        e.set_buffer(3, a.weights);
-        e.set_buffer(4, ind_buf ? uniq_table.sub(48 * sizeof(UniqueGuDesc), 24 * sizeof(UniqueGuDesc)) : uniq_table);
-        e.set_threadgroup_memory(0, sizeof(float) * rptM * 2 * ks);
-        if (ind_buf) e.dispatch_indirect(ind_buf, 12, 32 * rsgM * ks);
-        else e.dispatch_groups(args.tiles * n * a.n_routed, 1, 1, 32 * rsgM * ks);
       }
     } else {
       const int nr = 2, rsg = 4, rows_per_tg = nr * rsg;
@@ -1026,7 +1009,7 @@ void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
   QMoePArgs args{(uint32_t)n, (uint32_t)total, (uint32_t)kExpertDim, (uint32_t)kExpertInter, 0, 0, (uint32_t)a.k_per_token};
   // 1) gather + convert (+ shared gate/up -> half)
   if (!(skip & 1)) {
-    e.set_pipeline("q_moe_gather");
+    e.set_pipeline(a.x_f16 ? "q_moe_gather_f16" : "q_moe_gather");
     e.set_buffer(0, a.X); e.set_buffer(1, s_xg); e.set_buffer(2, a.tok.buf ? a.tok : a.scratch); e.set_value(3, args);
     e.dispatch_threads(kExpertDim / 4, (uint32_t)(a.has_shared ? rows : total), 1, 64, 1);
   }

@@ -12,6 +12,11 @@ constant uint q_iq3xxs_gridh[512] __attribute__((aligned(16))) = {Q_IQ3XXS_GRID_
 constant uint q_iq3s_gridh[1024] __attribute__((aligned(16))) = {Q_IQ3S_GRID_HALF_VALUES};
 constant uint q_iq2_signh[512] __attribute__((aligned(16))) = {Q_IQ2_SIGNH_VALUES};
 constant uint q_q1_0_gridh[1024] __attribute__((aligned(16))) = {Q_Q1_0_GRID_HALF_VALUES};
+// MXFP4 4-bit E2M1 magnitude*2 LUT (nibble 8 maps to +0.0f for 0-ULP parity with QB_MXFP4::fp4_val).
+constant float q_mxfp4_lut[16] __attribute__((aligned(16))) = {
+    0.0f,  1.0f,  2.0f,  3.0f,  4.0f,  6.0f,  8.0f,  12.0f,
+    0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f,
+};
 static inline uint4 q_tbl4(constant uint* t, uint i) { return ((constant uint4*)t)[i]; }
 static inline uint2 q_tbl2(constant uint* t, uint i) { return ((constant uint2*)t)[i]; }
 

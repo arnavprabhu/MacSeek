@@ -298,22 +298,25 @@ void test_cooperative_tensor_and_row_validity_masks() {
   }
 }
 
-// Bit-exact CPU simulation of baseline attn_pf2_scores + attn_pf2_pv vs packed attn_pf2_scores_packed + attn_pf2_pv_packed.
+// Bit-exact CPU simulation of baseline attn_pf2_scores + attn_pf2_pv[_f16] vs packed attn_pf2_scores_packed + attn_pf2_pv_packed[_f16].
 struct Pf2Outputs {
-  std::vector<uint16_t> P;    // [64][R]
-  std::vector<float> ML;      // [nt][64][2]
-  std::vector<float> out;     // [64][512]
+  std::vector<uint16_t> P;       // [64][R]
+  std::vector<float> ML;         // [nt][64][2]
+  std::vector<float> out;        // [64][512] (when out_f16 == false)
+  std::vector<uint16_t> out_f16; // [64][512] (when out_f16 == true)
 };
 
 Pf2Outputs run_folded_sim(bool packed, const Pf2Args& a, int qb, const std::vector<uint16_t>& Qh,
                           const std::vector<uint16_t>& ring, const std::vector<uint16_t>& chunk,
                           const std::vector<uint16_t>& ckv, const std::vector<int>& topk,
-                          const std::vector<float>& sinks, const std::vector<float>& tab) {
+                          const std::vector<float>& sinks, const std::vector<float>& tab,
+                          bool out_f16 = false) {
   const int nt = a.R / 64;
   Pf2Outputs res;
   res.P.assign((size_t)ms::attn::kH * a.R, 0);
   res.ML.assign((size_t)nt * ms::attn::kH * 2, 0.0f);
-  res.out.assign((size_t)ms::attn::kH * ms::attn::kD, 0.0f);
+  if (out_f16) res.out_f16.assign((size_t)ms::attn::kH * ms::attn::kD, 0);
+  else res.out.assign((size_t)ms::attn::kH * ms::attn::kD, 0.0f);
 
   // ---- Pass 1: scores ----
   for (int tile = 0; tile < nt; tile++) {
@@ -556,7 +559,11 @@ Pf2Outputs run_folded_sim(bool packed, const Pf2Args& a, int qb, const std::vect
             v[2] = x1 * c1 + y1 * s1;
             v[3] = -x1 * s1 + y1 * c1;
           }
-          for (int j = 0; j < 4; j++) res.out[(size_t)h * ms::attn::kD + d + j] = v[j];
+          if (out_f16) {
+            for (int j = 0; j < 4; j++) res.out_f16[(size_t)h * ms::attn::kD + d + j] = attnref::f32_to_f16(v[j]);
+          } else {
+            for (int j = 0; j < 4; j++) res.out[(size_t)h * ms::attn::kD + d + j] = v[j];
+          }
         }
       }
     }
@@ -597,8 +604,10 @@ void test_folded_bitwise_parity() {
     std::vector<float> sinks(ms::attn::kH);
     for (auto& s : sinks) s = dist(rng) - 1.0f;
 
-    Pf2Outputs base = run_folded_sim(false, a, 0, Qh, ring, chunk, ckv, topk_row, sinks, tab);
-    Pf2Outputs pack = run_folded_sim(true, a, 0, Qh, ring, chunk, ckv, topk_row, sinks, tab);
+    Pf2Outputs base = run_folded_sim(false, a, 0, Qh, ring, chunk, ckv, topk_row, sinks, tab, false);
+    Pf2Outputs pack = run_folded_sim(true, a, 0, Qh, ring, chunk, ckv, topk_row, sinks, tab, false);
+    Pf2Outputs base_f16 = run_folded_sim(false, a, 0, Qh, ring, chunk, ckv, topk_row, sinks, tab, true);
+    Pf2Outputs pack_f16 = run_folded_sim(true, a, 0, Qh, ring, chunk, ckv, topk_row, sinks, tab, true);
 
     CHECK(base.P == pack.P, "%s: P matrix 0-ULP bit-exact", name);
     bool ml_exact = true;
@@ -612,6 +621,11 @@ void test_folded_bitwise_parity() {
       if (std::bit_cast<uint32_t>(base.out[i]) != std::bit_cast<uint32_t>(pack.out[i])) { out_exact = false; break; }
     }
     CHECK(out_exact, "%s: output tensor 0-ULP bit-exact", name);
+
+    std::vector<uint16_t> expected_f16(base.out.size());
+    for (size_t i = 0; i < base.out.size(); i++) expected_f16[i] = attnref::f32_to_f16(base.out[i]);
+    CHECK(base_f16.out_f16 == expected_f16, "%s: attn_pf2_pv_f16 0-ULP bit-exact vs F32+cast", name);
+    CHECK(pack_f16.out_f16 == expected_f16, "%s: attn_pf2_pv_packed_f16 0-ULP bit-exact vs F32+cast", name);
 
     // Cross-check against scalar fp32/fp64 CPU reference attnref::sparse_attn when score_scale_mult == 1.0
     if (score_scale_mult == 1.0f) {
@@ -664,6 +678,48 @@ void test_folded_bitwise_parity() {
   run_case("sparse-extreme-scores", 300, 260, ms::attn::kTopk, 25.0f, mixed_topk);
 }
 
+void test_pv_f16_boundary_and_subnormal_rope() {
+  // Verify FP32 inverse RoPE -> half4 conversion matches separate F32 store + f32_to_f16 on boundary/subnormal values.
+  auto tab = attnref::rope_table(16, true);
+  const float edge_vals[] = {
+      0.0f, -0.0f, 1e-7f, -5.9604645e-8f, 6.0975552e-5f, 6.1035156e-5f,
+      1.0f + 0.00048828125f, 1.0f + 0.0009765625f + 0.00048828125f,
+      65504.0f, -65504.0f, 70000.0f, -70000.0f,
+  };
+  constexpr int n_edges = (int)(sizeof(edge_vals) / sizeof(edge_vals[0]));
+  for (int p : {0, 1, 7, 15}) {
+    for (int d = 0; d < ms::attn::kD; d += 4) {
+      float v_f32[4], v_dir[4];
+      for (int j = 0; j < 4; j++) {
+        v_f32[j] = v_dir[j] = edge_vals[(d + j + p * 5) % n_edges];
+      }
+      if (d >= ms::attn::kD - ms::attn::kRD) {
+        const int pi = (d - (ms::attn::kD - ms::attn::kRD)) / 2;
+        const float c0 = tab[(size_t)p * 64 + 2 * pi], s0 = tab[(size_t)p * 64 + 2 * pi + 1];
+        const float c1 = tab[(size_t)p * 64 + 2 * (pi + 1)], s1 = tab[(size_t)p * 64 + 2 * (pi + 1) + 1];
+        auto rot_inv = [&](float* v) {
+          const float x0 = v[0], y0 = v[1], x1 = v[2], y1 = v[3];
+          v[0] = x0 * c0 + y0 * s0;
+          v[1] = -x0 * s0 + y0 * c0;
+          v[2] = x1 * c1 + y1 * s1;
+          v[3] = -x1 * s1 + y1 * c1;
+        };
+        rot_inv(v_f32);
+        rot_inv(v_dir);
+      }
+      for (int j = 0; j < 4; j++) {
+        const uint16_t base_h = attnref::f32_to_f16(v_f32[j]);
+        const uint16_t direct_h = attnref::f32_to_f16(v_dir[j]);
+        if (base_h != direct_h) {
+          CHECK(false, "boundary inverse-RoPE f16 mismatch at p=%d d=%d j=%d: 0x%04x vs 0x%04x",
+                p, d, j, base_h, direct_h);
+          return;
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -671,6 +727,7 @@ int main() {
   test_slc_working_set_and_tg_budget();
   test_cooperative_tensor_and_row_validity_masks();
   test_folded_bitwise_parity();
+  test_pv_f16_boundary_and_subnormal_rope();
   printf("test_attn_pf2_packed: %s\n", g_fails ? "FAILED" : "all checks OK");
   return g_fails ? 1 : 0;
 }
