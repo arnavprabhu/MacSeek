@@ -1,6 +1,7 @@
 // Host encode functions of the quant module.
 #import <Metal/Metal.h>
 #include "kernels/quant.hpp"
+#include "kernels/quant_support.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -243,16 +244,11 @@ void encode_matmul(Enc& e, QType t, const Buffer& W, int rows, int cols, const B
                    bool accumulate);
 namespace {
 struct QMmArgs { uint32_t n, rows, cols, row_bytes, x_stride, y_stride, accumulate, y_f16; };
-struct MmTile { int tm, tn, nsg, nbuf; };
 // fused dequant-tile kernel shape: 64-token tiles for small n, 128-token tiles otherwise (bench_qmatmul)
 MmTile mm_tile(int n) {
   static const std::string env = env_str("MACSEEK_MM_TILE", "");
   MmTile r = n <= 32 ? MmTile{32, 64, 4, 2} : n <= 96 ? MmTile{64, 64, 4, 2} : MmTile{128, 64, 4, 2};
-  if (!env.empty() && sscanf(env.c_str(), "%dx%d_b%d", &r.tm, &r.tn, &r.nbuf) == 3) {
-    r.nsg = (r.tm == 128 && r.tn == 128) ? 8 : 4;
-    int sg = 0;
-    if (sscanf(env.c_str(), "%*dx%*d_b%*d_s%d", &sg) == 1) r.nsg = sg;
-  }
+  if (!env.empty()) parse_mm_tile(env, r);
   return r;
 }
 constexpr size_t kDeqScratchMin = (size_t)80 << 20;  // covers L.q_b (32768x1280) and L.o_b (5120x8192) without growing

@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <string>
 
+#include "kernels/quant_support.hpp"
+
 namespace ms::q {
 
 enum class QType : int {
@@ -59,12 +61,8 @@ inline const char* type_name(QType t) {
   return "?";
 }
 
-// Prefill MoE register-path tile class count and launch shape.
+// Prefill MoE register-path tile class count.
 constexpr int kMoeTileCls = 4;
-struct MoeRKern {
-  int tm = 0, tn = 0, tk = 0, nsg = 0;
-  bool operator==(const MoeRKern&) const = default;
-};
 
 // Portable prefill MoE register-path dispatch helpers (implemented in quant_support.cpp).
 bool moe_prefill_deqq_opt_from_env();

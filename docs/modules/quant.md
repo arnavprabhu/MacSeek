@@ -5,7 +5,7 @@ Branch `mod/quant`. Files:
 | file | content |
 |---|---|
 | `src/kernels/quant_types.hpp` | `ms::q::QType` (= ggml type ids), block geometry helpers (plain C++) |
-| `src/kernels/quant.hpp`, `quant.mm`, `src/kernels/quant_support.cpp` | host encode functions (`ms::q::encode_*`), launch heuristics, env overrides, and portable CPU capability predicates / kernel-name lookup helpers (`macseek_core`) |
+| `src/kernels/quant.hpp`, `quant.mm`, `src/kernels/quant_support.{hpp,cpp}` | host encode functions (`ms::q::encode_*`), launch heuristics, env overrides, and portable CPU capability predicates / kernel-name lookup / tile-override parsers (`macseek_core`) |
 | `src/kernels/quant_grids.h` | GENERATED (`tools/gen_quant_grids.py <ggml-common.h> out`): IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / Q1_0 grid VALUES + derived GPU tables |
 | `src/kernels/quant_common.h` | constant tables, unaligned-safe loads, `QMvArgs` |
 | `src/kernels/quant_blocks.h` | per-type block decoders `QB_*` (one static interface, all kernels are templates over it) |
