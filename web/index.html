@@ -1209,6 +1209,7 @@ let activeBudgetKey = "";
 let activeBudgetTokenize = null;
 let lastBudgetDraftKey = "";
 let lastBudgetTokenize = null;
+let lastBudgetSettledFallback = false;
 let submitChecking = false;
 let textDragDepth = 0;
 
@@ -1797,6 +1798,9 @@ function applyImportedTree(importedTree) {
   renderTray();
   renderAttachments();
   updateCurl();
+  lastBudgetDraftKey = "";
+  lastBudgetSettledFallback = false;
+  budgetDirty = true;
   scheduleBudget(true);
 }
 async function importTranscriptFile(file) {
@@ -4357,9 +4361,25 @@ function hashString(s) {
   return `${str.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
 }
 
+function hashActiveNode(m) {
+  if (!m || typeof m !== "object") return "";
+  const tcSig = Array.isArray(m.tool_calls) && m.tool_calls.length
+    ? hashString(JSON.stringify(m.tool_calls))
+    : "";
+  const attSig = Array.isArray(m.attachments) && m.attachments.length
+    ? hashString(m.attachments.map((a) => `${(a && a.id) || ""}:${(a && a.name) || ""}:${(a && a.size) || 0}:${a && a.textOmitted ? 1 : 0}:${hashString(a && a.text)}`).join(","))
+    : "";
+  const imgSig = Array.isArray(m.images) && m.images.length
+    ? hashString(m.images.map((img) => `${(img && img.id) || ""}:${(img && img.width) || 0}x${(img && img.height) || 0}:${(img && img.bytes) || 0}:${img && safeImageUrl(img.dataUrl) ? 1 : 0}`).join(","))
+    : "";
+  return `${m.id || ""}:${m.role || ""}:${hashString(m.content)}:${hashString(m.reasoning)}:${hashString(m.tool_call_id)}:${tcSig}:${attSig}:${imgSig}`;
+}
+
 function computeDraftKey(includeDraft = true) {
   const path = getActivePath();
-  const base = `${path.length}:${tree.activeLeafId || ""}|${prefs.mode}|${prefs.effort}|${prefs.drop_thinking}|${hashString(prefs.system)}|${hashString(prefs.tools)}|${prefs.output_format || "text"}:${hashString(prefs.schema_name)}:${hashString(prefs.schema_body)}`;
+  const pathHash = hashString(path.map(hashActiveNode).join("\n"));
+  const visionSig = visionEnabled === null ? "null" : (visionEnabled ? "1" : "0");
+  const base = `${path.length}:${tree.activeLeafId || ""}:${pathHash}|v:${visionSig}|${prefs.mode}|${prefs.effort}|${prefs.drop_thinking}|${hashString(prefs.system)}|${hashString(prefs.tools)}|${prefs.output_format || "text"}:${hashString(prefs.schema_name)}:${hashString(prefs.schema_body)}`;
   if (!includeDraft) {
     return `${base}|no-draft`;
   }
@@ -4468,7 +4488,7 @@ function isBudgetFresh(draftKey) {
     budgetTimer === null &&
     lastBudgetDraftKey === draftKey &&
     lastBudgetTokenize === tokenizeSupported &&
-    budgetState.exact === tokenizeSupported
+    (budgetState.exact === tokenizeSupported || (lastBudgetSettledFallback && !budgetState.exact))
   );
 }
 
@@ -4482,6 +4502,7 @@ function runBudget({ includeDraft = true } = {}) {
     budgetDirty = false;
     lastBudgetDraftKey = draftKey;
     lastBudgetTokenize = tokenizeSupported;
+    lastBudgetSettledFallback = false;
     activeBudgetPromise = null;
     activeBudgetKey = "";
     activeBudgetTokenize = null;
@@ -4495,6 +4516,7 @@ function runBudget({ includeDraft = true } = {}) {
     budgetDirty = false;
     lastBudgetDraftKey = draftKey;
     lastBudgetTokenize = false;
+    lastBudgetSettledFallback = false;
     activeBudgetPromise = null;
     activeBudgetKey = "";
     activeBudgetTokenize = null;
@@ -4533,6 +4555,16 @@ function runBudget({ includeDraft = true } = {}) {
         budgetDirty = false;
         lastBudgetDraftKey = draftKey;
         lastBudgetTokenize = false;
+        lastBudgetSettledFallback = false;
+        renderBudget();
+        return;
+      }
+      if (r.status >= 400 && r.status < 500 && r.status !== 401 && r.status !== 408 && r.status !== 429) {
+        budgetState = { count: fallbackCount, exact: false, pending: false };
+        budgetDirty = false;
+        lastBudgetDraftKey = draftKey;
+        lastBudgetTokenize = tokenizeSupported;
+        lastBudgetSettledFallback = true;
         renderBudget();
         return;
       }
@@ -4547,6 +4579,7 @@ function runBudget({ includeDraft = true } = {}) {
       budgetDirty = false;
       lastBudgetDraftKey = draftKey;
       lastBudgetTokenize = true;
+      lastBudgetSettledFallback = false;
       renderBudget();
     } catch (e) {
       if (e && e.name === "AbortError") return;
@@ -4554,6 +4587,7 @@ function runBudget({ includeDraft = true } = {}) {
       budgetDirty = false;
       lastBudgetDraftKey = draftKey;
       lastBudgetTokenize = tokenizeSupported;
+      lastBudgetSettledFallback = false;
       renderBudget();
     } finally {
       if (budgetCtrl === c) {
