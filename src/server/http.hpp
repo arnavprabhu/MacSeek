@@ -222,6 +222,7 @@ class Server {
   int port() const { return port_; }
   const std::string& host() const { return bound_host_; }
   bool is_loopback() const { return loopback_; }
+  bool is_stopping() const { return stopping_.load(std::memory_order_acquire); }
 
  private:
   void accept_loop();
