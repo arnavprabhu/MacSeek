@@ -1284,6 +1284,7 @@ let activeBudgetKey = "";
 let activeBudgetTokenize = null;
 let lastBudgetDraftKey = "";
 let lastBudgetTokenize = null;
+let lastBudgetSettledFallback = false;
 let submitChecking = false;
 let textDragDepth = 0;
 
@@ -2445,6 +2446,9 @@ function applyImportedTree(importedTree) {
   renderTray();
   renderAttachments();
   updateCurl();
+  lastBudgetDraftKey = "";
+  lastBudgetSettledFallback = false;
+  budgetDirty = true;
   scheduleBudget(true);
 }
 async function importTranscriptFile(file) {
@@ -3742,8 +3746,22 @@ function setSettingsOpen(open) {
   if (curlDirty && isCurlVisible()) updateCurl();
   else if (!isCurlVisible() && curlTimer !== null) { clearTimeout(curlTimer); curlTimer = null; curlDirty = true; }
 }
+function isZoomModalOpen() {
+  const zModal = $("#zoom-modal");
+  return Boolean(zModal && (zModal.open || (typeof zModal.getAttribute === "function" && zModal.getAttribute("open") !== null) || (zModal.classList && zModal.classList.contains("show"))));
+}
 mobileMQ.addEventListener("change", () => { setSettingsOpen(!mobileMQ.matches); renderBudget(); autosize(); });
 $("#togglesettings").addEventListener("click", () => setSettingsOpen(!settingsOpen));
+const skipLink = $(".skip-link");
+if (skipLink) {
+  skipLink.addEventListener("click", (e) => {
+    e.preventDefault();
+    if (isZoomModalOpen()) return;
+    if (mobileMQ.matches && settingsOpen) setSettingsOpen(false);
+    const inp = $("#input");
+    if (inp && typeof inp.focus === "function") inp.focus();
+  });
+}
 const sidebarTabList = $("#sidebar-tabs");
 const sidebarTabs = [...document.querySelectorAll("#sidebar-tabs button[role='tab']")];
 function setSidebarTab(tab, moveFocus = false) {
@@ -5539,13 +5557,29 @@ function hashString(s) {
   return `${str.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
 }
 
+function hashActiveNode(m) {
+  if (!m || typeof m !== "object") return "";
+  const tcSig = Array.isArray(m.tool_calls) && m.tool_calls.length
+    ? hashString(JSON.stringify(m.tool_calls))
+    : "";
+  const attSig = Array.isArray(m.attachments) && m.attachments.length
+    ? hashString(m.attachments.map((a) => `${(a && a.id) || ""}:${(a && a.name) || ""}:${(a && a.size) || 0}:${a && a.textOmitted ? 1 : 0}:${hashString(a && a.text)}`).join(","))
+    : "";
+  const imgSig = Array.isArray(m.images) && m.images.length
+    ? hashString(m.images.map((img) => `${(img && img.id) || ""}:${(img && img.width) || 0}x${(img && img.height) || 0}:${(img && img.bytes) || 0}:${img && safeImageFor(img) ? 1 : 0}`).join(","))
+    : "";
+  return `${m.id || ""}:${m.role || ""}:${hashString(m.content)}:${hashString(m.reasoning)}:${hashString(m.tool_call_id)}:${tcSig}:${attSig}:${imgSig}`;
+}
+
 function computeDraftKey(includeDraft = true, { path = null, continueNode = null } = {}) {
   const msgPath = Array.isArray(path) ? path : getActivePath();
+  const pathHash = hashString(msgPath.map(hashActiveNode).join("\n"));
   const pathSig = Array.isArray(path)
     ? `custom:${msgPath.map((m) => (m && m.id) || "").join(",")}`
     : `${msgPath.length}:${tree.activeLeafId || ""}`;
   const contSig = continueNode ? `|cont:${continueNode.id || ""}` : "";
-  const base = `${pathSig}${contSig}|${prefs.mode}|${prefs.effort}|${prefs.drop_thinking}|${hashString(prefs.system)}|${hashString(prefs.tools)}|${prefs.output_format || "text"}:${hashString(prefs.schema_name)}:${hashString(prefs.schema_body)}`;
+  const visionSig = visionEnabled === null ? "null" : (visionEnabled ? "1" : "0");
+  const base = `${pathSig}:${pathHash}${contSig}|v:${visionSig}|${prefs.mode}|${prefs.effort}|${prefs.drop_thinking}|${hashString(prefs.system)}|${hashString(prefs.tools)}|${prefs.output_format || "text"}:${hashString(prefs.schema_name)}:${hashString(prefs.schema_body)}`;
   if (!includeDraft) {
     return `${base}|no-draft`;
   }
@@ -5654,7 +5688,7 @@ function isBudgetFresh(draftKey) {
     budgetTimer === null &&
     lastBudgetDraftKey === draftKey &&
     lastBudgetTokenize === tokenizeSupported &&
-    budgetState.exact === tokenizeSupported
+    (budgetState.exact === tokenizeSupported || (lastBudgetSettledFallback && !budgetState.exact))
   );
 }
 
@@ -5668,6 +5702,7 @@ function runBudget({ includeDraft = true, path = null, continueNode = null } = {
     budgetDirty = false;
     lastBudgetDraftKey = draftKey;
     lastBudgetTokenize = tokenizeSupported;
+    lastBudgetSettledFallback = false;
     activeBudgetPromise = null;
     activeBudgetKey = "";
     activeBudgetTokenize = null;
@@ -5681,6 +5716,7 @@ function runBudget({ includeDraft = true, path = null, continueNode = null } = {
     budgetDirty = false;
     lastBudgetDraftKey = draftKey;
     lastBudgetTokenize = false;
+    lastBudgetSettledFallback = false;
     activeBudgetPromise = null;
     activeBudgetKey = "";
     activeBudgetTokenize = null;
@@ -5719,6 +5755,16 @@ function runBudget({ includeDraft = true, path = null, continueNode = null } = {
         budgetDirty = false;
         lastBudgetDraftKey = draftKey;
         lastBudgetTokenize = false;
+        lastBudgetSettledFallback = false;
+        renderBudget();
+        return;
+      }
+      if (r.status >= 400 && r.status < 500 && r.status !== 401 && r.status !== 408 && r.status !== 429) {
+        budgetState = { count: fallbackCount, exact: false, pending: false };
+        budgetDirty = false;
+        lastBudgetDraftKey = draftKey;
+        lastBudgetTokenize = tokenizeSupported;
+        lastBudgetSettledFallback = true;
         renderBudget();
         return;
       }
@@ -5733,6 +5779,7 @@ function runBudget({ includeDraft = true, path = null, continueNode = null } = {
       budgetDirty = false;
       lastBudgetDraftKey = draftKey;
       lastBudgetTokenize = true;
+      lastBudgetSettledFallback = false;
       renderBudget();
     } catch (e) {
       if (e && e.name === "AbortError") return;
@@ -5740,6 +5787,7 @@ function runBudget({ includeDraft = true, path = null, continueNode = null } = {
       budgetDirty = false;
       lastBudgetDraftKey = draftKey;
       lastBudgetTokenize = tokenizeSupported;
+      lastBudgetSettledFallback = false;
       renderBudget();
     } finally {
       if (budgetCtrl === c) {
@@ -6305,7 +6353,8 @@ document.addEventListener("keydown", (e) => {
       }
     }
   }
-  if (!busy && e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && (e.key.toLowerCase() === "n" || e.code === "KeyN")) {
+  if (!busy && !e.isComposing && e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && ((e.key && e.key.toLowerCase() === "n") || e.code === "KeyN")) {
+    if (isZoomModalOpen()) return;
     e.preventDefault();
     newchat.click();
   }
@@ -6412,15 +6461,186 @@ function renderTelemetryProps(p) {
     setText("#d-dense", "—");
   }
 }
+function renderTelemetryStats(s) {
+  const sObj = s && typeof s === "object" ? s : null;
+  const phase = sObj && typeof sObj.phase === "string" && sObj.phase ? sObj.phase : null;
+  const phaseLabel = phase ? phase.replace(/_/g, " ").toUpperCase() : "IDLE";
+
+  // Header
+  const modelName = sObj && typeof sObj.model === "string" && sObj.model ? sObj.model : "";
+  const modelEl = $("#model");
+  if (modelEl) {
+    modelEl.textContent = modelName || "—";
+    modelEl.title = modelName;
+  }
+  setText("#ctx", sObj && isNum(sObj.context_used) ? Math.round(sObj.context_used).toLocaleString() : "—");
+  setText("#ctxmax", sObj && isNum(sObj.context_max) ? Math.round(sObj.context_max).toLocaleString() : "—");
+
+  const l = sObj && sObj.last && typeof sObj.last === "object" ? sObj.last : {};
+  setText("#lastspeed", isNum(l.predicted_ms) && l.predicted_ms >= 1 && isNum(l.predicted_n) && l.predicted_n >= 2
+    ? `${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(1)} TOK/S` : "—");
+
+  // 01 RUNTIME
+  setText("#e-phase", phase ? phaseLabel : "—");
+  if (phase === "prefill" && isNum(sObj.prefill_total) && sObj.prefill_total > 0 && isNum(sObj.prefill_done)) {
+    setText("#e-prefill", `${fmtInt(sObj.prefill_done)} / ${fmtInt(sObj.prefill_total)}`);
+  } else if (isNum(l.prompt_ms) && l.prompt_ms > 0 && isNum(l.prompt_n)) {
+    const pfTok = Math.max(0, l.prompt_n - (isNum(l.cache_n) ? l.cache_n : 0));
+    setText("#e-prefill", `${Math.round(pfTok).toLocaleString()} TOK · ${(pfTok / (l.prompt_ms / 1000)).toFixed(1)}/S`);
+  } else {
+    setText("#e-prefill", "—");
+  }
+  if (phase === "decode" && isNum(sObj.generated)) {
+    setText("#e-decode", isNum(sObj.decode_tok_s) && sObj.decode_tok_s > 0
+      ? `${Math.round(sObj.generated).toLocaleString()} TOK · ${sObj.decode_tok_s.toFixed(2)}/S`
+      : `${Math.round(sObj.generated).toLocaleString()} TOK`);
+  } else if (isNum(l.predicted_ms) && l.predicted_ms >= 1 && isNum(l.predicted_n) && l.predicted_n >= 2) {
+    setText("#e-decode", `${Math.round(l.predicted_n).toLocaleString()} TOK · ${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(2)}/S`);
+  } else if (isNum(l.predicted_n) && l.predicted_n > 0) {
+    setText("#e-decode", `${Math.round(l.predicted_n).toLocaleString()} TOK`);
+  } else {
+    setText("#e-decode", "—");
+  }
+  setText("#e-ctx", sObj && isNum(sObj.context_used) && isNum(sObj.context_max)
+    ? `${Math.round(sObj.context_used).toLocaleString()} / ${Math.round(sObj.context_max).toLocaleString()}` : "—");
+  setText("#e-kv", isNum(l.prompt_n) && l.prompt_n > 0 && isNum(l.cache_n)
+    ? `${((100 * l.cache_n) / l.prompt_n).toFixed(1)}% REUSED` : "—");
+  setText("#e-req", fmtInt(sObj ? sObj.requests : undefined));
+  const visEl = $("#e-vision");
+  if (!sObj) {
+    if (visEl) {
+      visEl.textContent = "—";
+      visEl.title = "";
+    }
+  } else {
+    const vis = sObj.vision && typeof sObj.vision === "object" ? sObj.vision : null;
+    if (vis && visEl) {
+      if (vis.loaded === false) {
+        visEl.textContent = "OFF";
+        visEl.title = "";
+      } else if (phase === "vision_encoding") {
+        visEl.textContent = "ENCODING";
+        visEl.title = "";
+      } else if (isNum(vis.last_images) && vis.last_images > 0) {
+        const parts = [`${Math.round(vis.last_images).toLocaleString()} IMG`];
+        if (isNum(vis.last_tokens) && vis.last_tokens > 0) parts.push(`${Math.round(vis.last_tokens).toLocaleString()} TOK`);
+        if (isNum(vis.last_encode_ms) && vis.last_encode_ms > 0) parts.push(fmtMs(vis.last_encode_ms));
+        visEl.textContent = parts.join(" · ");
+        visEl.title = isNum(vis.total_images) && vis.total_images > 0
+          ? `TOTAL ${Math.round(vis.total_images).toLocaleString()} IMG · ${fmtMs(vis.total_encode_ms)}` : "";
+      } else if (vis.loaded === true) {
+        const lim = serverProps && serverProps.vision_limits;
+        visEl.textContent = lim && lim.max_images_per_request > 0 ? `ON · MAX ${lim.max_images_per_request} IMG` : "ON";
+        visEl.title = "";
+      }
+    }
+  }
+
+  // 02 EXPERT CACHE
+  const c = sObj && sObj.cache && typeof sObj.cache === "object" ? sObj.cache : {};
+  const hasLookups = isNum(c.hits) && isNum(c.misses) && (c.hits + c.misses) > 0;
+  const hr = hasLookups
+    ? (isNum(c.hit_rate) ? c.hit_rate : c.hits / (c.hits + c.misses))
+    : (isNum(c.hit_rate) && c.hit_rate > 0 ? c.hit_rate : null);
+  const hrPct = hr != null ? Math.max(0, Math.min(100, hr * 100)) : 0;
+  setText("#e-hit-rate", hr != null ? hrPct.toFixed(1) + "%" : "—");
+  const hitBarEl = $("#e-hit-bar");
+  if (hitBarEl) hitBarEl.style.width = hr != null ? hrPct.toFixed(1) + "%" : "0%";
+  const hitProgEl = $("#e-hit-prog");
+  if (hitProgEl) hitProgEl.setAttribute("aria-valuenow", hr != null ? hrPct.toFixed(1) : "0");
+  setText("#e-hits-misses", isNum(c.hits) && isNum(c.misses)
+    ? `${Math.round(c.hits).toLocaleString()} / ${Math.round(c.misses).toLocaleString()}` : "—");
+  setText("#e-evictions", fmtInt(c.evictions));
+  setText("#e-prefetch", isNum(c.prefetch_issued) && c.prefetch_issued > 0 && isNum(c.prefetch_used)
+    ? `${((100 * c.prefetch_used) / c.prefetch_issued).toFixed(1)}%` : "—");
+
+  // 03 ARENA & SSD I/O
+  const a = sObj && sObj.arena && typeof sObj.arena === "object" ? sObj.arena : {};
+  const io = sObj && sObj.io && typeof sObj.io === "object" ? sObj.io : {};
+  setText("#e-residency", typeof a.resident === "boolean" ? (a.resident ? "RESIDENT" : "PAGED") : "—");
+  setText("#e-arena", isNum(a.bytes) && a.bytes > 0 ? fmtBinaryBytes(a.bytes) : (isNum(a.bytes) ? "0 B" : "—"));
+  setText("#e-slots", isNum(a.pinned) && isNum(a.slots)
+    ? `${Math.round(a.pinned).toLocaleString()} / ${Math.round(a.slots).toLocaleString()}` : "—");
+  const ssdBytes = isNum(io.bytes_read) && isNum(io.stream_bytes)
+    ? io.bytes_read + io.stream_bytes
+    : (isNum(io.bytes_read) ? io.bytes_read : (isNum(io.stream_bytes) ? io.stream_bytes : null));
+  setText("#e-ssd-read", ssdBytes != null ? fmtBinaryBytes(ssdBytes) : "—");
+  setText("#e-io-stall", fmtMs(io.stall_ms));
+
+  // 04 SPECULATION
+  const sp = sObj && sObj.spec && typeof sObj.spec === "object" ? sObj.spec : {};
+  if (sp.active === true) {
+    setText("#e-spec-status", isNum(sp.k) && sp.k > 0 ? `ACTIVE · K=${Math.round(sp.k)}` : "ACTIVE");
+  } else if (sp.enabled === true) {
+    setText("#e-spec-status", isNum(sp.k) && sp.k > 0 ? `READY · K=${Math.round(sp.k)}` : "READY");
+  } else if (sp.enabled === false) {
+    setText("#e-spec-status", "DISABLED");
+  } else {
+    setText("#e-spec-status", "—");
+  }
+  setText("#e-spec-steps", fmtInt(sp.steps));
+  setText("#e-spec-drafts", isNum(sp.drafts_accepted) && isNum(sp.drafts_proposed)
+    ? `${Math.round(sp.drafts_accepted).toLocaleString()} / ${Math.round(sp.drafts_proposed).toLocaleString()}` : "—");
+  setText("#e-spec-acc", isNum(sp.drafts_proposed) && sp.drafts_proposed > 0 && isNum(sp.drafts_accepted)
+    ? `${((100 * sp.drafts_accepted) / sp.drafts_proposed).toFixed(1)}%` : "—");
+
+  // 05 ENGRAM & MEMORY
+  const eg = sObj && sObj.engram && typeof sObj.engram === "object" ? sObj.engram : null;
+  if (eg) {
+    const hitPct = eg.unique > 0 ? (Number(eg.hit_rate || 0) * 100).toFixed(1) : "0.0";
+    setText("#e-engram", `${hitPct}% HIT · ${fmtDecimalBytes(eg.bytes_read || 0)}`);
+    const avgMs = eg.requests > 0 ? (Number(eg.fetch_ms || 0) / eg.requests).toFixed(2) : "0.00";
+    setText("#d-engram-fetch", `${avgMs} MS AVG · ${Number(eg.reads || 0).toLocaleString()} READS`);
+  } else {
+    setText("#e-engram", "—");
+    setText("#d-engram-fetch", "—");
+  }
+
+  const mem = sObj && sObj.memory && typeof sObj.memory === "object" ? sObj.memory : null;
+  const alertEl = $("#e-pressure");
+  if (mem && mem.total > 0) {
+    const swapUsed = Number(mem.swap_used || 0);
+    const swapDelta = Number(mem.swap_delta || 0);
+    const compDelta = Number(mem.compressed_delta || 0);
+    const tail = swapUsed > 0 ? ` · ${fmtGiB(swapUsed, 2)}G SWAP` : ` · ${fmtGiB(mem.available, 1)}G AVAIL`;
+    setText("#e-memory", `${fmtGiB(mem.self_footprint, 1)} / ${fmtGiB(mem.total, 1)} GIB${tail}`);
+    setText("#d-ram", `FOOTPRINT ${fmtGiB(mem.self_footprint, 1)}G · WIRED ${fmtGiB(mem.wired, 1)}G`);
+    setText("#d-comp", `${fmtGiB(mem.compressed, 1)}G COMP · ${fmtGiB(mem.available, 1)}G AVAIL`);
+    const stressed = Boolean(mem.pressure);
+    if (alertEl) {
+      alertEl.hidden = !stressed;
+      if (stressed) {
+        const reasons = Array.isArray(mem.pressure_reasons) ? mem.pressure_reasons : [];
+        const parts = [];
+        if (reasons.includes("swap") && swapDelta > 0) parts.push(`SWAP +${fmtBinaryBytes(swapDelta)}`);
+        if (reasons.includes("compressed") && compDelta > 0) parts.push(`COMP +${fmtBinaryBytes(compDelta)}`);
+        alertEl.textContent = parts.length ? `MEMORY PRESSURE · ${parts.join(" · ")}` : "MEMORY PRESSURE";
+      } else {
+        alertEl.textContent = "MEMORY PRESSURE";
+      }
+    }
+  } else {
+    setText("#e-memory", "—");
+    setText("#d-ram", "—");
+    setText("#d-comp", "—");
+    if (alertEl) {
+      alertEl.hidden = true;
+      alertEl.textContent = "MEMORY PRESSURE";
+    }
+  }
+}
 function clearServerTelemetry() {
   serverProps = null;
+  lastStatsModel = "";
+  contextMax = 0;
   visionEnabled = null;
   visionLimits = Object.assign({}, DEFAULT_VISION_LIMITS);
-  setText("#e-phase", "—");
-  setText("#e-vision", "—");
   setText("#e-spec", "—");
+  renderTelemetryStats(null);
   renderTelemetryProps(null);
   renderTray();
+  renderBudget();
+  renderApiBox();
 }
 function statsPropsDrifted(s) {
   if (!serverProps || !s || typeof s !== "object") return false;
@@ -6550,154 +6770,12 @@ function refreshStats({ fromTimer = false } = {}) {
     const modelName = typeof s.model === "string" && s.model ? s.model : "";
     const statsModelChanged = Boolean(modelName && modelName !== lastStatsModel);
     if (modelName) lastStatsModel = modelName;
-    $("#model").textContent = modelName || "—";
-    $("#model").title = modelName;
     if (!serverProps && statsModelChanged) renderApiBox();
     if (!serverProps || wasUnreachable || statsPropsDrifted(s)) {
       loadProps();
     }
     if (isNum(s.context_max) && s.context_max > 0) contextMax = Math.round(s.context_max);
-    $("#ctx").textContent = isNum(s.context_used) ? Math.round(s.context_used).toLocaleString() : "—";
-    $("#ctxmax").textContent = isNum(s.context_max) ? Math.round(s.context_max).toLocaleString() : "—";
-
-    const l = s.last && typeof s.last === "object" ? s.last : {};
-    $("#lastspeed").textContent = isNum(l.predicted_ms) && l.predicted_ms >= 1 && isNum(l.predicted_n) && l.predicted_n >= 2
-      ? `${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(1)} TOK/S` : "—";
-
-    // 01 RUNTIME
-    $("#e-phase").textContent = phase ? phaseLabel : "—";
-    if (phase === "prefill" && isNum(s.prefill_total) && s.prefill_total > 0 && isNum(s.prefill_done)) {
-      $("#e-prefill").textContent = `${fmtInt(s.prefill_done)} / ${fmtInt(s.prefill_total)}`;
-    } else if (isNum(l.prompt_ms) && l.prompt_ms > 0 && isNum(l.prompt_n)) {
-      const pfTok = Math.max(0, l.prompt_n - (isNum(l.cache_n) ? l.cache_n : 0));
-      $("#e-prefill").textContent = `${Math.round(pfTok).toLocaleString()} TOK · ${(pfTok / (l.prompt_ms / 1000)).toFixed(1)}/S`;
-    } else {
-      $("#e-prefill").textContent = "—";
-    }
-    if (phase === "decode" && isNum(s.generated)) {
-      $("#e-decode").textContent = isNum(s.decode_tok_s) && s.decode_tok_s > 0
-        ? `${Math.round(s.generated).toLocaleString()} TOK · ${s.decode_tok_s.toFixed(2)}/S`
-        : `${Math.round(s.generated).toLocaleString()} TOK`;
-    } else if (isNum(l.predicted_ms) && l.predicted_ms >= 1 && isNum(l.predicted_n) && l.predicted_n >= 2) {
-      $("#e-decode").textContent = `${Math.round(l.predicted_n).toLocaleString()} TOK · ${(l.predicted_n / (l.predicted_ms / 1000)).toFixed(2)}/S`;
-    } else if (isNum(l.predicted_n) && l.predicted_n > 0) {
-      $("#e-decode").textContent = `${Math.round(l.predicted_n).toLocaleString()} TOK`;
-    } else {
-      $("#e-decode").textContent = "—";
-    }
-    $("#e-ctx").textContent = isNum(s.context_used) && isNum(s.context_max)
-      ? `${Math.round(s.context_used).toLocaleString()} / ${Math.round(s.context_max).toLocaleString()}` : "—";
-    $("#e-kv").textContent = isNum(l.prompt_n) && l.prompt_n > 0 && isNum(l.cache_n)
-      ? `${((100 * l.cache_n) / l.prompt_n).toFixed(1)}% REUSED` : "—";
-    $("#e-req").textContent = fmtInt(s.requests);
-    const vis = s.vision && typeof s.vision === "object" ? s.vision : null;
-    if (vis) {
-      const visEl = $("#e-vision");
-      if (vis.loaded === false) {
-        visEl.textContent = "OFF";
-        visEl.title = "";
-      } else if (phase === "vision_encoding") {
-        visEl.textContent = "ENCODING";
-        visEl.title = "";
-      } else if (isNum(vis.last_images) && vis.last_images > 0) {
-        const parts = [`${Math.round(vis.last_images).toLocaleString()} IMG`];
-        if (isNum(vis.last_tokens) && vis.last_tokens > 0) parts.push(`${Math.round(vis.last_tokens).toLocaleString()} TOK`);
-        if (isNum(vis.last_encode_ms) && vis.last_encode_ms > 0) parts.push(fmtMs(vis.last_encode_ms));
-        visEl.textContent = parts.join(" · ");
-        visEl.title = isNum(vis.total_images) && vis.total_images > 0
-          ? `TOTAL ${Math.round(vis.total_images).toLocaleString()} IMG · ${fmtMs(vis.total_encode_ms)}` : "";
-      } else if (vis.loaded === true) {
-        const lim = serverProps && serverProps.vision_limits;
-        visEl.textContent = lim && lim.max_images_per_request > 0 ? `ON · MAX ${lim.max_images_per_request} IMG` : "ON";
-        visEl.title = "";
-      }
-    }
-
-    // 02 EXPERT CACHE
-    const c = s.cache && typeof s.cache === "object" ? s.cache : {};
-    const hasLookups = isNum(c.hits) && isNum(c.misses) && (c.hits + c.misses) > 0;
-    const hr = hasLookups
-      ? (isNum(c.hit_rate) ? c.hit_rate : c.hits / (c.hits + c.misses))
-      : (isNum(c.hit_rate) && c.hit_rate > 0 ? c.hit_rate : null);
-    const hrPct = hr != null ? Math.max(0, Math.min(100, hr * 100)) : 0;
-    $("#e-hit-rate").textContent = hr != null ? hrPct.toFixed(1) + "%" : "—";
-    $("#e-hit-bar").style.width = hrPct.toFixed(1) + "%";
-    $("#e-hit-prog").setAttribute("aria-valuenow", hr != null ? hrPct.toFixed(1) : "0");
-    $("#e-hits-misses").textContent = isNum(c.hits) && isNum(c.misses)
-      ? `${Math.round(c.hits).toLocaleString()} / ${Math.round(c.misses).toLocaleString()}` : "—";
-    $("#e-evictions").textContent = fmtInt(c.evictions);
-    $("#e-prefetch").textContent = isNum(c.prefetch_issued) && c.prefetch_issued > 0 && isNum(c.prefetch_used)
-      ? `${((100 * c.prefetch_used) / c.prefetch_issued).toFixed(1)}%` : "—";
-
-    // 03 ARENA & SSD I/O
-    const a = s.arena && typeof s.arena === "object" ? s.arena : {};
-    const io = s.io && typeof s.io === "object" ? s.io : {};
-    $("#e-residency").textContent = typeof a.resident === "boolean" ? (a.resident ? "RESIDENT" : "PAGED") : "—";
-    $("#e-arena").textContent = isNum(a.bytes) && a.bytes > 0 ? fmtBinaryBytes(a.bytes) : (isNum(a.bytes) ? "0 B" : "—");
-    $("#e-slots").textContent = isNum(a.pinned) && isNum(a.slots)
-      ? `${Math.round(a.pinned).toLocaleString()} / ${Math.round(a.slots).toLocaleString()}` : "—";
-    const ssdBytes = isNum(io.bytes_read) && isNum(io.stream_bytes)
-      ? io.bytes_read + io.stream_bytes
-      : (isNum(io.bytes_read) ? io.bytes_read : (isNum(io.stream_bytes) ? io.stream_bytes : null));
-    $("#e-ssd-read").textContent = ssdBytes != null ? fmtBinaryBytes(ssdBytes) : "—";
-    $("#e-io-stall").textContent = fmtMs(io.stall_ms);
-
-    // 04 SPECULATION
-    const sp = s.spec && typeof s.spec === "object" ? s.spec : {};
-    if (sp.active === true) {
-      $("#e-spec-status").textContent = isNum(sp.k) && sp.k > 0 ? `ACTIVE · K=${Math.round(sp.k)}` : "ACTIVE";
-    } else if (sp.enabled === true) {
-      $("#e-spec-status").textContent = isNum(sp.k) && sp.k > 0 ? `READY · K=${Math.round(sp.k)}` : "READY";
-    } else if (sp.enabled === false) {
-      $("#e-spec-status").textContent = "DISABLED";
-    } else {
-      $("#e-spec-status").textContent = "—";
-    }
-    $("#e-spec-steps").textContent = fmtInt(sp.steps);
-    $("#e-spec-drafts").textContent = isNum(sp.drafts_accepted) && isNum(sp.drafts_proposed)
-      ? `${Math.round(sp.drafts_accepted).toLocaleString()} / ${Math.round(sp.drafts_proposed).toLocaleString()}` : "—";
-    $("#e-spec-acc").textContent = isNum(sp.drafts_proposed) && sp.drafts_proposed > 0 && isNum(sp.drafts_accepted)
-      ? `${((100 * sp.drafts_accepted) / sp.drafts_proposed).toFixed(1)}%` : "—";
-
-    // 05 ENGRAM & MEMORY
-    const eg = s.engram && typeof s.engram === "object" ? s.engram : null;
-    if (eg) {
-      const hitPct = eg.unique > 0 ? (Number(eg.hit_rate || 0) * 100).toFixed(1) : "0.0";
-      setText("#e-engram", `${hitPct}% HIT · ${fmtDecimalBytes(eg.bytes_read || 0)}`);
-      const avgMs = eg.requests > 0 ? (Number(eg.fetch_ms || 0) / eg.requests).toFixed(2) : "0.00";
-      setText("#d-engram-fetch", `${avgMs} MS AVG · ${Number(eg.reads || 0).toLocaleString()} READS`);
-    } else {
-      setText("#e-engram", "—");
-      setText("#d-engram-fetch", "—");
-    }
-
-    const mem = s.memory && typeof s.memory === "object" ? s.memory : null;
-    const alertEl = $("#e-pressure");
-    if (mem && mem.total > 0) {
-      const swapUsed = Number(mem.swap_used || 0);
-      const swapDelta = Number(mem.swap_delta || 0);
-      const compDelta = Number(mem.compressed_delta || 0);
-      const tail = swapUsed > 0 ? ` · ${fmtGiB(swapUsed, 2)}G SWAP` : ` · ${fmtGiB(mem.available, 1)}G AVAIL`;
-      setText("#e-memory", `${fmtGiB(mem.self_footprint, 1)} / ${fmtGiB(mem.total, 1)} GIB${tail}`);
-      setText("#d-ram", `FOOTPRINT ${fmtGiB(mem.self_footprint, 1)}G · WIRED ${fmtGiB(mem.wired, 1)}G`);
-      setText("#d-comp", `${fmtGiB(mem.compressed, 1)}G COMP · ${fmtGiB(mem.available, 1)}G AVAIL`);
-      const stressed = Boolean(mem.pressure);
-      if (alertEl) {
-        alertEl.hidden = !stressed;
-        if (stressed) {
-          const reasons = Array.isArray(mem.pressure_reasons) ? mem.pressure_reasons : [];
-          const parts = [];
-          if (reasons.includes("swap") && swapDelta > 0) parts.push(`SWAP +${fmtBinaryBytes(swapDelta)}`);
-          if (reasons.includes("compressed") && compDelta > 0) parts.push(`COMP +${fmtBinaryBytes(compDelta)}`);
-          alertEl.textContent = parts.length ? `MEMORY PRESSURE · ${parts.join(" · ")}` : "MEMORY PRESSURE";
-        }
-      }
-    } else {
-      setText("#e-memory", "—");
-      setText("#d-ram", "—");
-      setText("#d-comp", "—");
-      if (alertEl) alertEl.hidden = true;
-    }
+    renderTelemetryStats(s);
     if (contextMax !== prevContextMax || authRequired !== prevAuthRequired) {
       renderBudget();
     }
@@ -6845,7 +6923,10 @@ function loadProps(force = false) {
           if (el) el.value = prefs.max_tokens;
         }
       }
-      if (p.model && $("#model").textContent === "—") $("#model").textContent = p.model;
+      if (p.model && $("#model").textContent === "—") {
+        $("#model").textContent = p.model;
+        $("#model").title = p.model;
+      }
       if (typeof p.n_ctx === "number" && p.n_ctx > 0) {
         contextMax = p.n_ctx;
         if ($("#ctxmax").textContent === "—") $("#ctxmax").textContent = p.n_ctx.toLocaleString();
