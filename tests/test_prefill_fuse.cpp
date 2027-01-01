@@ -5,6 +5,7 @@
 #include "model/prefill_fuse.hpp"
 #include "ref/arch_ref.hpp"
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -61,8 +62,8 @@ class ScopedEnv {
   std::optional<std::string> prev_;
 };
 
-static inline uint32_t f32_bits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
-static inline float bits_f32(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+static inline uint32_t f32_bits(float f) { return std::bit_cast<uint32_t>(f); }
+static inline float bits_f32(uint32_t u) { return std::bit_cast<float>(u); }
 
 // Exact IEEE-754 binary32 -> binary16 round-to-nearest-even (matches Metal half() / half4()).
 static inline uint16_t f32_to_f16_rne(float f) {
