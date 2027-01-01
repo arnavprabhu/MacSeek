@@ -470,8 +470,12 @@ function createHarness(initialMsgs = [], opts = {}) {
   byId.get("storage-bar").hidden = true;
   byId.get("storage-bar").appendChild(byId.get("export-json"));
   byId.get("storage-warn").hidden = true;
+  byId.get("storage-warn").append(byId.get("storage-warn-text"), byId.get("warn-trim"), byId.get("warn-export"), byId.get("warn-dismiss"));
   byId.get("storage-import-notice").hidden = true;
+  byId.get("storage-import-notice").append(byId.get("storage-import-notice-text"), byId.get("storage-import-notice-close"));
   byId.get("storage-import-confirm").hidden = true;
+  byId.get("storage-import-confirm").append(byId.get("storage-import-confirm-text"), byId.get("storage-import-confirm-ok"), byId.get("storage-import-confirm-cancel"));
+  byId.get("tab-engine").append(byId.get("sidebar-import-json"), byId.get("storage-import-notice"), byId.get("storage-import-confirm"));
   byId.get("api-key-err").hidden = true;
   for (const id of ["api-base", "api-curl"]) {
     byId.get(id).appendChild(new MockElement("code"));
@@ -5585,11 +5589,16 @@ test("mobile dock caps #input autosize, condenses #budget-bar, and preserves des
   assert.ok(Number(trackEl.getAttribute("aria-valuenow")) > 0, "#budget-track aria-valuenow must remain updated on mobile");
   assert.ok(trackEl.getAttribute("aria-valuetext").includes("REMAINING"), "#budget-track aria-valuetext must preserve full accessible text on mobile");
 
-  // Verify mobile dock CSS structure & fallback rules in web/index.html.
+  // Verify universal & mobile dock CSS structure & fallback rules in web/index.html.
   const html = fs.readFileSync(HTML_PATH, "utf8");
   assert.ok(html.includes('<div class="dock-aux">'), "Auxiliary dock panels must be wrapped in .dock-aux");
+  assert.ok(html.includes("max-height: 48vh; max-height: 48dvh;"), "Base .dock must cap vertical height with dvh and vh fallback");
+  assert.ok(html.includes("overflow-y: auto; overscroll-behavior: contain;"), "Base .dock and .dock-aux must scroll internally with overscroll containment");
+  assert.ok(html.includes("max-height: 22vh; max-height: 22dvh;"), "Base .dock-aux must bound its scrollable height");
+  assert.ok(html.includes("max-height: min(24vh, 12rem); max-height: min(24dvh, 12rem);"), "Base #input must bound max-height with dvh and rem");
   assert.ok(html.includes("max-height: 42dvh"), "Mobile .dock must cap vertical height");
-  assert.ok(html.includes("grid-template-rows: auto minmax(200px, 1fr) auto;"), "Mobile .chat must reserve minmax(200px, 1fr) for #log");
+  assert.ok(html.includes("grid-template-rows: auto minmax(min(200px, 32dvh), 1fr) auto;"), "Mobile .chat must use viewport-proportional transcript floor");
+  assert.ok(html.includes("max-height: min(22vh, 6rem); max-height: min(22dvh, 6rem);"), "Mobile #input must bound max-height with dvh and rem");
   assert.ok(html.includes(".tile-box { width: 100%; height: 56px; }"), "Mobile .tile-box must shrink to 56px height alongside .tile-rm");
   assert.ok(html.includes(".tile-thumb { width: 56px; height: 100%; }"), "Mobile .tile-thumb must stay 56px wide without .tile-rm overlap");
   assert.ok(html.includes("@media (max-width: 640px)"), "Narrow mobile breakpoint must hide .text-att-drop-hint");
@@ -5906,6 +5915,275 @@ test("setBusy(false) and multi-file addImageFiles avoid redundant base64 regex s
   assert.equal(regexCalls, 5, "Only the 1 newly attempted file should have been regex-tested");
 });
 
+test("inline storage import controls use accessible region/live roles and restore focus across dismissal and #warn-trim", async () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+
+  // Requirement 1: #storage-import-confirm uses role="region" + aria-labelledby and prompt text has polite live status;
+  // zero interactive buttons sit inside role="alert" in the Engine tab storage section.
+  assert.match(
+    html,
+    /<div class="storage-confirm" id="storage-import-confirm" role="region" aria-labelledby="storage-import-confirm-text" hidden>/,
+    "#storage-import-confirm must use role=region with aria-labelledby"
+  );
+  assert.match(
+    html,
+    /<span id="storage-import-confirm-text"[^>]*role="status"[^>]*aria-live="polite"[^>]*>/,
+    "#storage-import-confirm-text must announce via role=status / aria-live=polite"
+  );
+  assert.doesNotMatch(
+    html,
+    /<div[^>]*id="storage-import-confirm"[^>]*role="alert"/,
+    "#storage-import-confirm must not use role=alert"
+  );
+  assert.doesNotMatch(
+    html,
+    /<div[^>]*id="storage-import-notice"[^>]*role="alert"/,
+    "#storage-import-notice container must not wrap its close button in role=alert"
+  );
+  assert.match(
+    html,
+    /<span id="storage-import-notice-text" role="alert"><\/span>/,
+    "#storage-import-notice-text should carry role=alert for error announcements"
+  );
+
+  // Desktop test with Engine tab active so #sidebar-import-json is visible and focusable.
+  const idb = makeMockIndexedDB();
+  const h = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Turn 2" },
+    { role: "assistant", content: "Reply 2" },
+  ], { indexedDB: idb.indexedDB });
+  h.byId.get("tab-btn-engine").click();
+  assert.equal(h.byId.get("tab-engine").hidden, false);
+
+  const importBtn = h.byId.get("sidebar-import-json");
+  const noticeClose = h.byId.get("storage-import-notice-close");
+  const confirmOk = h.byId.get("storage-import-confirm-ok");
+  const confirmCancel = h.byId.get("storage-import-confirm-cancel");
+
+  // Dismissing #storage-import-notice via close button returns focus to #sidebar-import-json.
+  await h.api.importTranscriptFile({ size: 8, text: async () => "{invalid" });
+  assert.equal(h.byId.get("storage-import-notice").hidden, false);
+  noticeClose.focus();
+  noticeClose.click();
+  assert.equal(h.byId.get("storage-import-notice").hidden, true);
+  assert.equal(h.document.activeElement, importBtn);
+
+  // Requirement 2: showImportConfirm() moves focus to non-destructive #storage-import-confirm-cancel.
+  const incoming = JSON.stringify([
+    { role: "user", content: "Imported turn" },
+    { role: "assistant", content: "Imported reply" },
+  ]);
+  await h.api.importTranscriptFile({ size: incoming.length, text: async () => incoming });
+  assert.equal(h.byId.get("storage-import-confirm").hidden, false);
+  assert.equal(h.document.activeElement, confirmCancel);
+
+  // Clicking CANCEL hides banner and returns focus to #sidebar-import-json.
+  confirmCancel.click();
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.document.activeElement, importBtn);
+
+  // Clicking REPLACE applies transcript and returns focus to #sidebar-import-json.
+  await h.api.importTranscriptFile({ size: incoming.length, text: async () => incoming });
+  assert.equal(h.document.activeElement, confirmCancel);
+  confirmOk.focus();
+  confirmOk.click();
+  await h.api.getPersistQueue();
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.api.getMsgs()[0].content, "Imported turn");
+  assert.equal(h.document.activeElement, importBtn);
+
+  // Fallback when Engine tab is hidden: restoreFocus skips hidden #sidebar-import-json and focuses #togglesettings.
+  h.byId.get("tab-btn-settings").click();
+  assert.equal(h.byId.get("tab-engine").hidden, true);
+  await h.api.importTranscriptFile({ size: 8, text: async () => "{invalid" });
+  noticeClose.click();
+  assert.equal(h.document.activeElement, h.byId.get("togglesettings"));
+
+  // Requirement 4: #warn-trim keeps focus while turns remain, moves focus to #warn-export when 0 turns remain in fallback.
+  idb.setPutError(new Error("QuotaExceededError"));
+  h.api.addNode(null, { role: "user", content: "Second turn" });
+  h.api.enterStorageFallback(new Error("QuotaExceededError"));
+  const warnTrim = h.byId.get("warn-trim");
+  const warnExport = h.byId.get("warn-export");
+  assert.equal(h.byId.get("storage-warn").hidden, false);
+  assert.equal(warnTrim.disabled, false);
+
+  // First trim (2 turns -> 1 turn): #warn-trim remains enabled and keeps focus.
+  warnTrim.focus();
+  warnTrim.click();
+  await h.api.getPersistQueue();
+  assert.equal(h.api.getMsgs().length > 0, true);
+  assert.equal(warnTrim.disabled, false);
+  assert.equal(h.document.activeElement, warnTrim);
+
+  // Final trim (1 turn -> 0 turns): #warn-trim becomes disabled and focus moves to #warn-export.
+  warnTrim.click();
+  assert.equal(warnTrim.disabled, true);
+  assert.equal(h.document.activeElement, warnExport);
+  await h.api.getPersistQueue();
+  assert.equal(h.document.activeElement, warnExport);
+
+  // Async IDB recovery during #warn-trim hides #storage-warn and restores focus to #input instead of document.body.
+  idb.setPutError(null);
+  h.api.addNode(null, { role: "user", content: "Recoverable turn" });
+  h.api.enterStorageFallback(new Error("QuotaExceededError"));
+  warnTrim.focus();
+  warnTrim.click();
+  await h.api.getPersistQueue();
+  assert.equal(h.byId.get("storage-warn").hidden, true);
+  assert.equal(h.document.activeElement, h.byId.get("input"));
+});
+
+test("mobile Escape prioritizes #storage-import-confirm and focused #storage-import-notice before closing Settings drawer", async () => {
+  const h = createHarness([{ role: "user", content: "Active chat" }], { mobile: true });
+  const main = h.byId.get("main");
+  const toggle = h.byId.get("togglesettings");
+  const importBtn = h.byId.get("sidebar-import-json");
+  const confirmEl = h.byId.get("storage-import-confirm");
+  const confirmCancel = h.byId.get("storage-import-confirm-cancel");
+  const noticeEl = h.byId.get("storage-import-notice");
+  const noticeClose = h.byId.get("storage-import-notice-close");
+  const zoomModal = h.byId.get("zoom-modal");
+
+  // Open mobile Settings drawer and switch to Engine tab.
+  toggle.click();
+  h.byId.get("tab-btn-engine").click();
+  assert.equal(main.classList.contains("showsettings-mobile"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+
+  // Show import confirmation -> focus lands on CANCEL.
+  const incoming = JSON.stringify([{ role: "user", content: "New chat" }]);
+  await h.api.importTranscriptFile({ size: incoming.length, text: async () => incoming });
+  assert.equal(confirmEl.hidden, false);
+  assert.equal(h.document.activeElement, confirmCancel);
+
+  // #zoom-modal still has higher priority than #storage-import-confirm.
+  zoomModal.showModal();
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  assert.equal(zoomModal.open, false);
+  assert.equal(confirmEl.hidden, false, "#zoom-modal Escape must not dismiss #storage-import-confirm");
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+
+  // First Escape cancels #storage-import-confirm, keeps drawer open, and focuses #sidebar-import-json.
+  let prevented1 = false;
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() { prevented1 = true; } });
+  assert.equal(prevented1, true);
+  assert.equal(confirmEl.hidden, true);
+  assert.equal(main.classList.contains("showsettings-mobile"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(h.document.activeElement, importBtn);
+
+  // Second Escape closes the mobile Settings drawer and focuses #togglesettings.
+  let prevented2 = false;
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() { prevented2 = true; } });
+  assert.equal(prevented2, true);
+  assert.equal(main.classList.contains("showsettings-mobile"), false);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(h.document.activeElement, toggle);
+
+  // Re-open drawer and trigger #storage-import-notice; Escape while focused inside notice dismisses notice first.
+  toggle.click();
+  await h.api.importTranscriptFile({ size: 5, text: async () => "{bad!" });
+  assert.equal(noticeEl.hidden, false);
+  noticeClose.focus();
+  let prevented3 = false;
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() { prevented3 = true; } });
+  assert.equal(prevented3, true);
+  assert.equal(noticeEl.hidden, true);
+  assert.equal(main.classList.contains("showsettings-mobile"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(h.document.activeElement, importBtn);
+
+  // If focus is NOT inside #storage-import-notice, Escape closes the mobile drawer directly.
+  await h.api.importTranscriptFile({ size: 5, text: async () => "{bad!" });
+  assert.equal(noticeEl.hidden, false);
+  importBtn.focus();
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  assert.equal(main.classList.contains("showsettings-mobile"), false);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(h.document.activeElement, toggle);
+});
+
+test("zoom modal constrains #zoom-img inside flex .zoom-body with safe centering", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const frameRule = html.match(/\.zoom-frame\s*\{([^}]*)\}/);
+  const barRule = html.match(/\.zoom-bar\s*\{([^}]*)\}/);
+  const bodyRule = html.match(/\.zoom-body\s*\{([^}]*)\}/);
+  const imgRule = html.match(/\.zoom-body\s+img\s*\{([^}]*)\}/);
+
+  assert.ok(frameRule, ".zoom-frame rule must exist");
+  assert.match(frameRule[1], /max-width:\s*min\(92vw,\s*100%\)/);
+  assert.match(frameRule[1], /max-height:\s*min\(92vh,\s*100%\)/);
+  assert.match(frameRule[1], /max-height:\s*min\(92dvh,\s*100%\)/);
+  assert.match(frameRule[1], /min-width:\s*0/);
+  assert.match(frameRule[1], /min-height:\s*0/);
+  assert.match(frameRule[1], /overflow:\s*hidden/);
+
+  assert.ok(barRule, ".zoom-bar rule must exist");
+  assert.match(barRule[1], /flex-shrink:\s*0/);
+
+  assert.ok(bodyRule, ".zoom-body rule must exist");
+  assert.match(bodyRule[1], /flex:\s*1\s+1\s+auto/);
+  assert.match(bodyRule[1], /min-height:\s*0/);
+  assert.match(bodyRule[1], /min-width:\s*0/);
+  assert.match(bodyRule[1], /flex-direction:\s*column/);
+  assert.match(bodyRule[1], /align-items:\s*safe\s+center/);
+  assert.match(bodyRule[1], /justify-content:\s*safe\s+center/);
+  assert.match(bodyRule[1], /overflow:\s*auto/);
+
+  assert.ok(imgRule, ".zoom-body img rule must exist");
+  assert.match(imgRule[1], /max-width:\s*100%/);
+  assert.match(imgRule[1], /max-height:\s*100%/);
+  assert.match(imgRule[1], /min-width:\s*0/);
+  assert.match(imgRule[1], /min-height:\s*0/);
+  assert.match(imgRule[1], /width:\s*auto/);
+  assert.match(imgRule[1], /height:\s*auto/);
+  assert.match(imgRule[1], /flex:\s*0\s+1\s+auto/);
+  assert.match(imgRule[1], /object-fit:\s*contain/);
+  assert.doesNotMatch(imgRule[1], /max-height:\s*80vh/);
+  assert.doesNotMatch(imgRule[1], /max-width:\s*86vw/);
+});
+
+test("desktop .msg role column scales with rem units and guards .msg .who against overflow across desktop and mobile", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(styleMatch, "Expected <style> block");
+  const css = styleMatch[1];
+
+  // Desktop .msg uses clamp(112px, 7rem, 192px) for the role column so it stays 112px at 100% and scales cleanly up to 192px.
+  const msgRule = css.match(/\.msg\s*\{[^}]*\}/);
+  assert.ok(msgRule, "Expected desktop .msg rule");
+  assert.match(
+    msgRule[0],
+    /grid-template-columns:\s*clamp\(112px,\s*7rem,\s*192px\)\s+minmax\(0,\s*1fr\);/,
+    "Desktop .msg must use clamp(112px, 7rem, 192px) minmax(0, 1fr)"
+  );
+
+  // Desktop .msg .who includes min-width: 0 and overflow-wrap: anywhere to prevent divider crossing / body overlap.
+  const whoRule = css.match(/\.msg\s+\.who\s*\{[^}]*\}/);
+  assert.ok(whoRule, "Expected desktop .msg .who rule");
+  assert.match(whoRule[0], /\bmin-width:\s*0;/, ".msg .who must set min-width: 0");
+  assert.match(whoRule[0], /\boverflow-wrap:\s*anywhere;/, ".msg .who must set overflow-wrap: anywhere");
+
+  // Preserve role contrast/shading and forced-colors rules.
+  assert.match(css, /\.msg\.user\s+\.who\s*\{\s*background:\s*var\(--ink\);\s*color:\s*var\(--paper\);\s*\}/);
+  assert.match(css, /\.msg\.tool\s+\.who\s*\{\s*background:\s*var\(--code-bg\);\s*color:\s*var\(--ink\);\s*\}/);
+  const forcedMatch = css.match(/@media\s*\(forced-colors:\s*active\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(forcedMatch && forcedMatch[1].includes(".msg.user .who"), "Expected forced-colors .msg.user .who rule to remain intact");
+
+  // Mobile @media (max-width: 860px) preserves single-column stacking and adds flex-wrap: wrap on .msg .who.
+  const mobileMatch = css.match(/@media\s*\(max-width:\s*860px\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(mobileMatch, "Expected @media (max-width: 860px) block");
+  const mobileBlock = mobileMatch[1];
+  assert.match(mobileBlock, /\.msg\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\);\s*\}/);
+  const mobileWho = mobileBlock.match(/\.msg\s+\.who\s*\{[^}]*\}/);
+  assert.ok(mobileWho, "Expected mobile .msg .who rule");
+  assert.match(mobileWho[0], /\bflex-direction:\s*row;/, "Mobile .msg .who must keep row header layout");
+  assert.match(mobileWho[0], /\bflex-wrap:\s*wrap;/, "Mobile .msg .who must set flex-wrap: wrap");
+});
+
 test("hidden #api-curl defers serialization and timers across collapsed sidebar, Engine tab, and hidden document, then flushes on reveal", () => {
   const h = createHarness([{ role: "user", content: "Initial message" }]);
   const curlEl = h.byId.get("api-curl");
@@ -6026,4 +6304,576 @@ test("clicking #api-curl forces fresh serialization when dirty even if hidden (m
   assert.equal(h.copied.length, 1);
   assert.equal(h.copied[0], curlEl.dataset.copy);
   assert.ok(h.copied[0].includes("Mobile start"));
+});
+test("@media (prefers-reduced-motion: reduce) uses var(--mute) for .progress.indet i and forced-colors matches specificity", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+
+  const rmMatch = styleBlock.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(rmMatch, "Expected @media (prefers-reduced-motion: reduce) block in web/index.html");
+  const rmBlock = rmMatch[1];
+
+  const indetRule = rmBlock.match(/\.progress\.indet\s+i\s*\{([^}]*background:[^}]*)\}/);
+  assert.ok(indetRule, "Expected .progress.indet i background rule inside @media (prefers-reduced-motion: reduce)");
+  assert.match(indetRule[1], /left:\s*0;/);
+  assert.match(indetRule[1], /width:\s*100%;/);
+  assert.match(indetRule[1], /background:\s*var\(--mute\);/);
+  assert.doesNotMatch(rmBlock, /\.progress\.indet\s+i\s*\{[^}]*opacity:/, "Must not dim .progress.indet i via opacity");
+
+  const fcStart = styleBlock.indexOf("@media (forced-colors: active)");
+  assert.notEqual(fcStart, -1, "Expected @media (forced-colors: active) block in web/index.html");
+  const fcBlock = styleBlock.slice(fcStart);
+  assert.match(
+    fcBlock,
+    /\.progress\s+i\s*,\s*\.progress\.indet\s+i\s*,[\s\S]*?\{\s*forced-color-adjust:\s*none;\s*background:\s*Highlight;\s*\}/,
+    "Expected .progress.indet i in forced-colors Highlight rule to match (0,2,1) specificity",
+  );
+});
+
+test("regen, continue, retry, and trim-retry block when vision_loaded is false without mutating tree", async () => {
+  const img = {
+    id: 1,
+    name: "chart.png",
+    type: "image/png",
+    bytes: 64,
+    width: 128,
+    height: 128,
+    dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+  };
+  const h = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Describe image", images: [img] },
+    { role: "assistant", content: "Partial reply", error: "context overflow", errorOverflow: true },
+  ]);
+  let chatCalls = 0;
+
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 4096, vision_loaded: false, modalities: { vision: false } }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\n`, `data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getVisionEnabled(), false);
+
+  const beforeTree = JSON.stringify(h.api.getTree());
+  const aNode = h.api.getMsgs()[3];
+
+  for (const act of ["regen", "continue", "retry", "trim-retry"]) {
+    h.api.setAttachError("", { dismissed: true });
+    const btn = { dataset: { act, i: "3", id: aNode.id }, disabled: false, closest: () => btn };
+    h.log.dispatchEvent({ type: "click", target: btn });
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(chatCalls, 0, `${act} must not call /v1/chat/completions when vision is disabled`);
+    assert.equal(JSON.stringify(h.api.getTree()), beforeTree, `${act} must not mutate tree when blocked by vision guard`);
+    assert.equal(h.byId.get("attach-err").classList.contains("show"), true, `${act} must show #attach-err when blocked by vision guard`);
+    assert.ok(h.byId.get("attach-err-msg").textContent.includes("VISION DISABLED"), `${act} must display VISION DISABLED message`);
+  }
+});
+
+test("regen, continue, retry, and overflowing trim-retry block on context overflow without mutating tree", async () => {
+  const h = createHarness([
+    { role: "user", content: "a".repeat(60) },
+    { role: "assistant", content: "b".repeat(20) },
+    { role: "user", content: "c".repeat(120) },
+    { role: "assistant", content: "partial", error: "prompt exceeds context limit", errorOverflow: true },
+  ]);
+  let chatCalls = 0;
+  let tokenizePayloads = [];
+
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 100, tokenize: true }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      const body = JSON.parse(opts.body);
+      tokenizePayloads.push(body);
+      const count = (body.messages || []).reduce((s, m) => s + String(m.content || "").length, 0);
+      return { ok: true, json: async () => ({ count, context_max: 100, remaining: Math.max(0, 100 - count) }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\n`, `data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 100, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const beforeTree = JSON.stringify(h.api.getTree());
+  const aNode = h.api.getMsgs()[3];
+
+  for (const act of ["regen", "continue", "retry", "trim-retry"]) {
+    tokenizePayloads = [];
+    const btn = { dataset: { act, i: "3", id: aNode.id }, disabled: false, closest: () => btn };
+    h.log.dispatchEvent({ type: "click", target: btn });
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(chatCalls, 0, `${act} must not call /v1/chat/completions on context overflow`);
+    assert.equal(JSON.stringify(h.api.getTree()), beforeTree, `${act} must leave tree unchanged on context overflow`);
+    assert.equal(h.api.isOverflow(), true, `${act} must leave overflow state active`);
+    assert.equal(h.byId.get("budget-bar").classList.contains("overflow"), true, `${act} must keep #budget-bar in overflow state`);
+    assert.ok(tokenizePayloads.length >= 1, `${act} must evaluate candidate path via /v1/tokenize`);
+    if (act === "continue") {
+      assert.equal(tokenizePayloads[0].messages.at(-1).wo_eos, true, "continue must tokenize with wo_eos: true");
+    } else if (act === "trim-retry") {
+      assert.equal(tokenizePayloads[0].messages.length, 1, "trim-retry must tokenize only the trimmed candidate path");
+      assert.equal(tokenizePayloads[0].messages[0].content, "c".repeat(120));
+    } else {
+      assert.equal(tokenizePayloads[0].messages.length, 3, `${act} must exclude target node from candidate path`);
+    }
+  }
+});
+
+test("earlier-turn regen and valid trim-retry evaluate exact candidate paths and succeed", async () => {
+  const h = createHarness([
+    { role: "user", content: "short q1" },
+    { role: "assistant", content: "short a1" },
+    { role: "user", content: "x".repeat(120) },
+    { role: "assistant", content: "late reply" },
+  ]);
+  const chatBodies = [];
+
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 100, tokenize: true }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      const body = JSON.parse(opts.body);
+      const count = (body.messages || []).reduce((s, m) => s + String(m.content || "").length, 0);
+      return { ok: true, json: async () => ({ count, context_max: 100, remaining: Math.max(0, 100 - count) }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatBodies.push(JSON.parse(opts.body));
+      return makeSseResponse([`data: ${JSON.stringify({ choices: [{ delta: { content: "fresh reply" }, finish_reason: "stop" }] })}\n\n`, `data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 100, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.isOverflow(), true, "Full active path should initially overflow n_ctx");
+
+  // Earlier-turn regen on index 1 evaluates only [short q1] (8 chars < 100) and succeeds.
+  const earlierAssistant = h.api.getMsgs()[1];
+  const regenBtn = { dataset: { act: "regen", i: "1", id: earlierAssistant.id }, disabled: false, closest: () => regenBtn };
+  h.log.dispatchEvent({ type: "click", target: regenBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(chatBodies.length, 1, "Earlier-turn regen must not be falsely blocked by later overflowing turns");
+  assert.deepEqual(chatBodies[0].messages.map((m) => [m.role, m.content]), [["user", "short q1"]]);
+  assert.deepEqual(Array.from(h.api.getMsgs(), (m) => [m.role, m.content]), [
+    ["user", "short q1"],
+    ["assistant", "fresh reply"],
+  ]);
+
+  // Valid trim-retry: Turn 1 overflows (90 + 20), Turn 2 fits (20 < 100).
+  h.api.setMsgs([
+    { role: "user", content: "y".repeat(90) },
+    { role: "assistant", content: "z".repeat(20) },
+    { role: "user", content: "short follow-up" },
+    { role: "assistant", content: "", error: "prompt exceeds context limit", errorOverflow: true },
+  ]);
+  h.api.render();
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.isOverflow(), true, "Untrimmed path should overflow n_ctx");
+
+  const failedNode = h.api.getMsgs()[3];
+  const trimBtn = { dataset: { act: "trim-retry", i: "3", id: failedNode.id }, disabled: false, closest: () => trimBtn };
+  h.log.dispatchEvent({ type: "click", target: trimBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(chatBodies.length, 2, "Valid trim-retry must trim oldest turn and dispatch /v1/chat/completions");
+  assert.deepEqual(chatBodies[1].messages.map((m) => [m.role, m.content]), [["user", "short follow-up"]]);
+  assert.deepEqual(Array.from(h.api.getMsgs(), (m) => [m.role, m.content]), [
+    ["user", "short follow-up"],
+    ["assistant", "fresh reply"],
+  ]);
+});
+
+test("regen, continue, retry, and trim-retry ignore duplicate clicks while submitChecking is active", async () => {
+  const h = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Turn 2" },
+    { role: "assistant", content: "Reply 2", error: "overflow", errorOverflow: true },
+  ]);
+  let chatCalls = 0;
+  let tokenizeAborts = 0;
+  let releaseTokenize = null;
+
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 200, tokenize: true }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      if (releaseTokenize) {
+        await new Promise((resolve, reject) => {
+          if (opts && opts.signal) {
+            opts.signal.addEventListener("abort", () => {
+              tokenizeAborts++;
+              const err = new Error("Aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          }
+          const fn = releaseTokenize;
+          releaseTokenize = () => { fn(); resolve(); };
+        });
+      }
+      const body = JSON.parse(opts.body);
+      const count = (body.messages || []).reduce((s, m) => s + String(m.content || "").length, 0);
+      return { ok: true, json: async () => ({ count, context_max: 200, remaining: Math.max(0, 200 - count) }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\n`, `data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 200, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+
+  for (const [idx, act] of ["regen", "continue", "retry", "trim-retry"].entries()) {
+    h.api.setMsgs([
+      { role: "user", content: "Turn 1" },
+      { role: "assistant", content: "Reply 1" },
+      { role: "user", content: "Turn 2" },
+      { role: "assistant", content: "Reply 2", error: "overflow", errorOverflow: true },
+    ]);
+    h.api.render();
+    const beforeTree = JSON.stringify(h.api.getTree());
+    const aNode = h.api.getMsgs()[3];
+
+    let released = false;
+    releaseTokenize = () => { released = true; };
+    const btn = { dataset: { act, i: "3", id: aNode.id }, disabled: false, closest: () => btn };
+    h.log.dispatchEvent({ type: "click", target: btn });
+    // Second rapid click while /v1/tokenize is still pending must be ignored by submitChecking.
+    h.log.dispatchEvent({ type: "click", target: btn });
+
+    assert.equal(JSON.stringify(h.api.getTree()), beforeTree, `${act} must not mutate tree while submitChecking is pending`);
+    assert.equal(tokenizeAborts, 0, `${act} duplicate click must not abort in-flight /v1/tokenize`);
+
+    const doneFn = releaseTokenize;
+    releaseTokenize = null;
+    doneFn();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(released, true, `${act} in-flight tokenize should resolve`);
+    assert.equal(chatCalls, idx + 1, `${act} should dispatch exactly one /v1/chat/completions after tokenize resolves`);
+  }
+});
+
+
+test("all eight transcript generation handlers hand focus to #send during streaming and settle to #input on completion or abort", async () => {
+  const flush = async (n = 4) => {
+    for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r));
+  };
+
+  async function runActionCase(name, setupAndTrigger, { abortMidStream = false } = {}) {
+    const h = createHarness([]);
+    const send = h.byId.get("send");
+    const input = h.byId.get("input");
+    let releaseStream = null;
+    let streamStarted = false;
+
+    h.setFetch(async (url, init) => {
+      if (String(url).endsWith("/props")) {
+        return { ok: true, json: async () => ({ model: "ds41", n_ctx: 4096, tokenize: true }) };
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        return { ok: true, json: async () => ({ count: 10, context_max: 4096, remaining: 4086 }) };
+      }
+      if (String(url).endsWith("/v1/chat/completions")) {
+        streamStarted = true;
+        return new Promise((resolve, reject) => {
+          if (init && init.signal) {
+            init.signal.addEventListener("abort", () => {
+              const err = new Error("Aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          }
+          releaseStream = () => resolve(makeSseResponse([
+            `data: ${JSON.stringify({ choices: [{ delta: { content: "done" }, finish_reason: "stop" }] })}\n\n`,
+            `data: [DONE]\n\n`,
+          ]));
+        });
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 0, last: {} }) };
+    });
+
+    await h.api.loadProps();
+    await flush();
+    input.value = "";
+    h.document.activeElement = h.document.body;
+
+    setupAndTrigger(h);
+    await flush(6);
+
+    assert.equal(streamStarted, true, `[${name}] expected /v1/chat/completions to start`);
+    assert.equal(h.api.getBusy(), true, `[${name}] expected busy=true while stream is in flight`);
+    assert.equal(h.document.activeElement, send, `[${name}] expected #send to receive focus immediately on generation launch`);
+
+    if (abortMidStream) {
+      h.byId.get("composer").requestSubmit();
+    } else {
+      releaseStream();
+    }
+    await flush(6);
+
+    assert.equal(h.api.getBusy(), false, `[${name}] expected busy=false after stream settles`);
+    assert.equal(h.document.activeElement, input, `[${name}] expected #input to receive focus after empty-composer stream settles`);
+  }
+
+  // 1. regen
+  await runActionCase("regen", (h) => {
+    h.api.setMsgs([{ role: "user", content: "hi" }, { role: "assistant", content: "hello" }]);
+    h.api.render();
+    const a = h.api.getMsgs()[1];
+    const btn = { dataset: { act: "regen", i: "1", id: a.id }, closest: () => btn };
+    h.log.dispatchEvent({ type: "click", target: btn });
+  });
+
+  // 2. continue (also test abort path)
+  await runActionCase("continue", (h) => {
+    h.api.setMsgs([{ role: "user", content: "hi" }, { role: "assistant", content: "partial", meta: { finish: "length" } }]);
+    h.api.render();
+    const a = h.api.getMsgs()[1];
+    const btn = { dataset: { act: "continue", i: "1", id: a.id }, closest: () => btn };
+    h.log.dispatchEvent({ type: "click", target: btn });
+  }, { abortMidStream: true });
+
+  // 3. retry
+  await runActionCase("retry", (h) => {
+    h.api.setMsgs([{ role: "user", content: "hi" }, { role: "assistant", content: "", error: "boom" }]);
+    h.api.render();
+    const a = h.api.getMsgs()[1];
+    const btn = { dataset: { act: "retry", i: "1", id: a.id }, closest: () => btn };
+    h.log.dispatchEvent({ type: "click", target: btn });
+  });
+
+  // 4. trim-retry
+  await runActionCase("trim-retry", (h) => {
+    h.api.setMsgs([
+      { role: "user", content: "turn 1" },
+      { role: "assistant", content: "reply 1" },
+      { role: "user", content: "turn 2" },
+      { role: "assistant", content: "", error: "overflow", errorOverflow: true },
+    ]);
+    h.api.render();
+    const a = h.api.getMsgs()[3];
+    const btn = { dataset: { act: "trim-retry", i: "3", id: a.id }, disabled: false, closest: () => btn };
+    h.log.dispatchEvent({ type: "click", target: btn });
+  });
+
+  // 5. save-send
+  await runActionCase("save-send", (h) => {
+    h.api.setMsgs([{ role: "user", content: "original" }]);
+    h.api.render();
+    const u = h.api.getMsgs()[0];
+    const editBtn = { dataset: { act: "edit", id: u.id }, closest: () => editBtn };
+    h.log.dispatchEvent({ type: "click", target: editBtn });
+    h.api.findInlineEditor(u.id).value = "edited prompt";
+    const saveSendBtn = { dataset: { act: "save-send", id: u.id }, closest: () => saveSendBtn };
+    h.log.dispatchEvent({ type: "click", target: saveSendBtn });
+  });
+
+  // 6. tool-submit
+  await runActionCase("tool-submit", (h) => {
+    h.api.setMsgs([
+      { role: "user", content: "call tool" },
+      { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "f1", arguments: "{}" } }] },
+    ]);
+    h.api.render();
+    const a = h.api.getMsgs()[1];
+    h.api.toolDrafts[`${a.id}:c1`] = "result 1";
+    const btn = { dataset: { act: "tool-submit", id: a.id, callId: "c1" }, closest: (s) => (s === "button[data-act]" ? btn : null) };
+    h.log.dispatchEvent({ type: "click", target: btn });
+  });
+
+  // 7. tool-continue-all
+  await runActionCase("tool-continue-all", (h) => {
+    h.api.setMsgs([
+      { role: "user", content: "call tools" },
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [
+          { id: "c1", type: "function", function: { name: "f1", arguments: "{}" } },
+          { id: "c2", type: "function", function: { name: "f2", arguments: "{}" } },
+        ],
+      },
+    ]);
+    h.api.render();
+    const a = h.api.getMsgs()[1];
+    h.api.toolDrafts[`${a.id}:c1`] = "r1";
+    h.api.toolDrafts[`${a.id}:c2`] = "r2";
+    const btn = { dataset: { act: "tool-continue-all", id: a.id }, closest: () => btn };
+    h.log.dispatchEvent({ type: "click", target: btn });
+  });
+
+  // 8. tool-continue
+  await runActionCase("tool-continue", (h) => {
+    h.api.setMsgs([
+      { role: "user", content: "call tool" },
+      { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "f1", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "c1", content: "r1" },
+    ]);
+    h.api.render();
+    const t = h.api.getMsgs()[2];
+    const btn = { dataset: { act: "tool-continue", id: t.id }, closest: () => btn };
+    h.log.dispatchEvent({ type: "click", target: btn });
+  });
+});
+
+test("blocked pre-send guards restore focus to #send or #input, and 401 or manual focus is preserved on settlement", async () => {
+  const flush = async (n = 6) => {
+    for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r));
+  };
+
+  // Part 1: Overflow-blocked pre-send guards across save-send, tool-submit, tool-continue-all, tool-continue.
+  const h = createHarness([{ role: "user", content: "hi" }]);
+  const input = h.byId.get("input");
+  const send = h.byId.get("send");
+  let chatCalls = 0;
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 50, tokenize: true }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      const body = JSON.parse(opts.body);
+      const total = (body.messages || []).reduce((s, m) => s + String(m.content || "").length, 0);
+      return { ok: true, json: async () => ({ count: total, context_max: 50, remaining: Math.max(0, 50 - total) }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 50, requests: 0, last: {} }) };
+  });
+  await h.api.loadProps();
+  await flush();
+
+  // Blocked save-send
+  h.document.activeElement = h.document.body;
+  const u0 = h.api.getMsgs()[0];
+  const editBtn = { dataset: { act: "edit", id: u0.id }, closest: () => editBtn };
+  h.log.dispatchEvent({ type: "click", target: editBtn });
+  h.api.findInlineEditor(u0.id).value = "x".repeat(80);
+  const saveSendBtn = { dataset: { act: "save-send", id: u0.id }, closest: () => saveSendBtn };
+  h.log.dispatchEvent({ type: "click", target: saveSendBtn });
+  await flush();
+  assert.equal(chatCalls, 0);
+  assert.ok(h.document.activeElement === send || h.document.activeElement === input, "Blocked save-send must focus #send or #input");
+
+  // Blocked tool-submit
+  h.api.setMsgs([
+    { role: "user", content: "hi" },
+    { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "f1", arguments: "{}" } }] },
+  ]);
+  h.api.render();
+  h.document.activeElement = h.document.body;
+  const a0 = h.api.getMsgs()[1];
+  h.api.toolDrafts[`${a0.id}:c1`] = "y".repeat(80);
+  const toolSubmitBtn = { dataset: { act: "tool-submit", id: a0.id, callId: "c1" }, closest: (s) => (s === "button[data-act]" ? toolSubmitBtn : null) };
+  h.log.dispatchEvent({ type: "click", target: toolSubmitBtn });
+  await flush();
+  assert.equal(chatCalls, 0);
+  assert.ok(h.document.activeElement === send || h.document.activeElement === input, "Blocked tool-submit must focus #send or #input");
+
+  // Blocked tool-continue
+  h.document.activeElement = h.document.body;
+  const toolContBtn = { dataset: { act: "tool-continue", id: a0.id }, closest: () => toolContBtn };
+  h.log.dispatchEvent({ type: "click", target: toolContBtn });
+  await flush();
+  assert.equal(chatCalls, 0);
+  assert.ok(h.document.activeElement === send || h.document.activeElement === input, "Blocked tool-continue must focus #send or #input");
+
+  // Blocked tool-continue-all
+  h.api.setMsgs([
+    { role: "user", content: "hi" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [
+        { id: "c1", type: "function", function: { name: "f1", arguments: "{}" } },
+        { id: "c2", type: "function", function: { name: "f2", arguments: "{}" } },
+      ],
+    },
+  ]);
+  h.api.render();
+  h.document.activeElement = h.document.body;
+  const a1 = h.api.getMsgs()[1];
+  h.api.toolDrafts[`${a1.id}:c1`] = "a".repeat(40);
+  h.api.toolDrafts[`${a1.id}:c2`] = "b".repeat(40);
+  const toolContAllBtn = { dataset: { act: "tool-continue-all", id: a1.id }, closest: () => toolContAllBtn };
+  h.log.dispatchEvent({ type: "click", target: toolContAllBtn });
+  await flush();
+  assert.equal(chatCalls, 0);
+  assert.ok(h.document.activeElement === send || h.document.activeElement === input, "Blocked tool-continue-all must focus #send or #input");
+
+  // Part 2: HTTP 401 preserves focus on #f-api-key.
+  const h401 = createHarness([{ role: "user", content: "hi" }, { role: "assistant", content: "old" }]);
+  h401.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions") || String(url).endsWith("/v1/stats")) {
+      return { ok: false, status: 401, text: async () => "unauthorized", json: async () => ({}) };
+    }
+    return { ok: true, status: 200, json: async () => ({ model: "ds41", n_ctx: 4096, count: 4, context_max: 4096, remaining: 4092 }) };
+  });
+  const a401 = h401.api.getMsgs()[1];
+  const regenBtn = { dataset: { act: "regen", i: "1", id: a401.id }, closest: () => regenBtn };
+  h401.log.dispatchEvent({ type: "click", target: regenBtn });
+  await flush(8);
+  assert.equal(h401.document.activeElement, h401.byId.get("f-api-key"), "401 response must keep focus on #f-api-key");
+
+  // Part 3: Manual focus change during streaming is not overwritten on settlement.
+  const hManual = createHarness([{ role: "user", content: "hi" }, { role: "assistant", content: "old" }]);
+  let releaseManual = null;
+  hManual.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return new Promise((resolve) => {
+        releaseManual = () => resolve(makeSseResponse([
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\n`,
+          `data: [DONE]\n\n`,
+        ]));
+      });
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 0, last: {} }) };
+  });
+  const aManual = hManual.api.getMsgs()[1];
+  const regenManual = { dataset: { act: "regen", i: "1", id: aManual.id }, closest: () => regenManual };
+  hManual.log.dispatchEvent({ type: "click", target: regenManual });
+  await flush();
+  assert.equal(hManual.document.activeElement, hManual.byId.get("send"));
+  const toggleSettings = hManual.byId.get("togglesettings");
+  toggleSettings.focus();
+  assert.equal(hManual.document.activeElement, toggleSettings);
+  releaseManual();
+  await flush(8);
+  assert.equal(hManual.document.activeElement, toggleSettings, "Manual focus change during streaming must be preserved after settlement");
 });
