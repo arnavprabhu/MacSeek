@@ -122,6 +122,30 @@ SynthTensor make_tensor(const std::string& name, std::vector<uint64_t> ne, bool 
   return t;
 }
 
+enum class SynthWeightMode { BF16, Q8_0, F16 };
+
+SynthTensor make_tensor_f16(const std::string& name, std::vector<uint64_t> ne, uint64_t& seed, float scale) {
+  SynthTensor t;
+  t.name = name;
+  t.ne = ne;
+  t.gtype = 1u;  // GGML_TYPE_F16
+  size_t nel = 1;
+  for (uint64_t d : ne) nel *= (size_t)d;
+  t.raw.resize(nel * 2);
+  t.f32.resize(nel);
+  for (size_t i = 0; i < nel; i++) {
+    seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+    float v = ((float)(int32_t)(seed >> 32) / 2147483648.0f) * scale;
+    const _Float16 h = (_Float16)v;
+    uint16_t h_bits;
+    memcpy(&h_bits, &h, 2);
+    memcpy(t.raw.data() + i * 2, &h_bits, 2);
+    // VisionEncoder::load stores linear weights as BF16; mirror that in the CPU reference.
+    t.f32[i] = bf16_to_f32(f32_to_bf16((float)h));
+  }
+  return t;
+}
+
 SynthTensor make_tensor_q8_0(const std::string& name, std::vector<uint64_t> ne, uint64_t& seed, float scale) {
   SynthTensor t;
   t.name = name;
@@ -502,15 +526,17 @@ struct SynthTensors {
 // Build a self-contained synthetic mmproj GGUF with NL ViT layers, a 3x3 pixel-unshuffle Aligner and delimiters, and
 // write it to a temp file. Returns the path (caller unlinks); S.ts holds dequantized weights, S.bi the layer indices.
 std::string write_synthetic_mmproj(int NL, int D, int H, int I, int P, int R, int PD, SynthTensors& S,
-                                   bool q8_0_weights = false) {
+                                   SynthWeightMode weight_mode = SynthWeightMode::BF16) {
   uint64_t seed = 42;
   auto& ts = S.ts;
   auto& bi = S.bi;
   ts.clear();
   bi.clear();
   auto add = [&](const std::string& n, std::vector<uint64_t> ne, bool bf16, float sc) -> size_t {
-    if (q8_0_weights && bf16) {
+    if (bf16 && weight_mode == SynthWeightMode::Q8_0) {
       ts.push_back(make_tensor_q8_0(n, ne, seed, sc));
+    } else if (bf16 && weight_mode == SynthWeightMode::F16) {
+      ts.push_back(make_tensor_f16(n, ne, seed, sc));
     } else {
       ts.push_back(make_tensor(n, ne, bf16, seed, sc));
     }
@@ -598,11 +624,12 @@ std::string write_synthetic_mmproj(int NL, int D, int H, int I, int P, int R, in
 // Self-contained Metal 4 ViT + 3x3 Aligner parity check for an NL-layer synthetic mmproj vs an independent CPU FP64
 // reference. When explicit_vh/explicit_vw > 0, uses deterministic synthetic patches of that exact grid size so partial
 // K-tile and Q-tile boundaries (N % 64 in 1..32, 33..63, and 0) are directly exercised; otherwise decodes a 120x80 PNG.
-void run_synthetic_parity(int NL, int explicit_vh = 0, int explicit_vw = 0, bool q8_0_weights = false) {
+void run_synthetic_parity(int NL, int explicit_vh = 0, int explicit_vw = 0,
+                          SynthWeightMode weight_mode = SynthWeightMode::BF16) {
   constexpr int D = 128, H = 2, HD = 64, RD = 32, I = 256, P = 14, R = 3, PD = 256;
   constexpr int kPatchDim = 3 * P * P;
   SynthTensors S;
-  const std::string tmp_gguf = write_synthetic_mmproj(NL, D, H, I, P, R, PD, S, q8_0_weights);
+  const std::string tmp_gguf = write_synthetic_mmproj(NL, D, H, I, P, R, PD, S, weight_mode);
   const auto& ts = S.ts;
   const auto& bi = S.bi;
   const size_t i_pw = S.i_pw, i_pb = S.i_pb, i_pl = S.i_pl, i_m1w = S.i_m1w, i_m1b = S.i_m1b, i_m2w = S.i_m2w,
@@ -969,9 +996,10 @@ int main() {
   run_synthetic_parity(2, 8, 10);
   run_synthetic_parity(2, 10, 11);
   run_synthetic_parity(2, 8, 16);
-  // Q8_0 mmproj linear weights, matching the ISTA-DASLab Q8_0 projector.
-  run_synthetic_parity(2, 0, 0, true);
-  run_synthetic_parity(32, 0, 0, true);
+  // Q8_0 and F16 mmproj linear weights, matching quantized and FP16 projectors.
+  run_synthetic_parity(2, 0, 0, SynthWeightMode::Q8_0);
+  run_synthetic_parity(32, 0, 0, SynthWeightMode::Q8_0);
+  run_synthetic_parity(2, 0, 0, SynthWeightMode::F16);
 
   // 2a. Synthetic 2-layer encoder reused by the grid/LRU/security/HTTP-guard tests below
   {
@@ -1474,6 +1502,24 @@ int main() {
           auto ve_trunc = ds41::VisionEncoder::load(p_trunc, &err, false);
           unlink(p_trunc.c_str());
           CHECK(!ve_trunc && !err.empty());
+
+          // Valid GGUF header with truncated tensor payload must fail cleanly without aborting
+          SynthTensors S_trunc;
+          const std::string full_gguf = write_synthetic_mmproj(2, 128, 2, 256, P, 3, PD, S_trunc, SynthWeightMode::F16);
+          std::ifstream fin(full_gguf, std::ios::binary | std::ios::ate);
+          CHECK(fin.good());
+          const std::streamsize full_sz = fin.tellg();
+          CHECK(full_sz > 128);
+          std::vector<uint8_t> trunc_bytes((size_t)(full_sz - 64));
+          fin.seekg(0);
+          fin.read((char*)trunc_bytes.data(), (std::streamsize)trunc_bytes.size());
+          fin.close();
+          unlink(full_gguf.c_str());
+          const std::string p_trunc_payload = write_raw_temp_file(trunc_bytes.data(), trunc_bytes.size());
+          err.clear();
+          auto ve_trunc_payload = ds41::VisionEncoder::load(p_trunc_payload, &err, false);
+          unlink(p_trunc_payload.c_str());
+          CHECK(!ve_trunc_payload && !err.empty());
         }
 
         // Oversized combined-dimension mmproj (passes individual bounds, exceeds total Metal weight cap)
