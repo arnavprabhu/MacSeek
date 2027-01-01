@@ -323,7 +323,7 @@ std::string ModelBackend::status_json() const {
   r.set("arena", std::move(a));
   json::Value io = json::Value::object();
   io.set("bytes_read", json::Value((long long)cs.bytes_read));
-  io.set("stream_bytes", json::Value((long long)cs.stream_bytes));
+  io.set("stream_bytes", json::Value(0LL));
   io.set("stall_ms", json::Value(cs.stall_ms));
   r.set("io", std::move(io));
   json::Value sp = json::Value::object();

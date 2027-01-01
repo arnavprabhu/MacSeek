@@ -36,7 +36,13 @@ struct TempFile {
   ~TempFile() { if (!path.empty()) unlink(path.c_str()); }
 };
 
-void write_synth_gguf(const std::string& path, const std::vector<TensorSpec>& specs) {
+struct KvI64Spec {
+  std::string key;
+  int64_t val;
+};
+
+void write_synth_gguf(const std::string& path, const std::vector<TensorSpec>& specs,
+                      const std::vector<KvI64Spec>& kvs = {}) {
   std::vector<uint8_t> buf;
   auto put_raw = [&](const void* p, size_t n) {
     const auto* b = (const uint8_t*)p;
@@ -44,11 +50,18 @@ void write_synth_gguf(const std::string& path, const std::vector<TensorSpec>& sp
   };
   auto put_u32 = [&](uint32_t v) { put_raw(&v, 4); };
   auto put_u64 = [&](uint64_t v) { put_raw(&v, 8); };
+  auto put_i64 = [&](int64_t v) { put_raw(&v, 8); };
 
   put_raw("GGUF", 4);
   put_u32(3);
   put_u64((uint64_t)specs.size());
-  put_u64(0);  // nkv
+  put_u64((uint64_t)kvs.size());
+  for (const auto& kv : kvs) {
+    put_u64((uint64_t)kv.key.size());
+    put_raw(kv.key.data(), kv.key.size());
+    put_u32((uint32_t)KvType::I64);
+    put_i64(kv.val);
+  }
   uint64_t max_bytes = 2048;  // >= type_bytes(t, 256) for every GType
   for (const auto& s : specs) {
     put_u64((uint64_t)s.name.size());
@@ -80,54 +93,61 @@ void write_synth_gguf(const std::string& path, const std::vector<TensorSpec>& sp
 void add_layer_specs(std::vector<TensorSpec>& s, const ds41::Config& cfg, int l, GType lin, GType sh, GType rg,
                      GType ru, GType rd, bool with_vl_bias) {
   auto n = [&](const char* suf) { return "blk." + std::to_string(l) + "." + suf; };
-  s.push_back({n("attn_q_a.weight"), lin});
-  s.push_back({n("attn_q_b.weight"), lin});
-  s.push_back({n("attn_kv.weight"), lin});
-  s.push_back({n("attn_output_a.weight"), lin});
-  s.push_back({n("attn_output_b.weight"), lin});
+  s.push_back({n("attn_q_a.weight"), lin, {5120, 1280}});
+  s.push_back({n("attn_q_b.weight"), lin, {1280, 32768}});
+  s.push_back({n("attn_kv.weight"), lin, {5120, 512}});
+  s.push_back({n("attn_output_a.weight"), lin, {4096, 8192}});
+  s.push_back({n("attn_output_b.weight"), lin, {8192, 5120}});
 
-  for (const char* f32 : {"attn_norm.weight", "ffn_norm.weight", "attn_q_a_norm.weight", "attn_kv_a_norm.weight",
-                          "attn_sinks.weight", "hc_attn_fn.weight", "hc_attn_scale.weight", "hc_attn_base.weight",
-                          "hc_ffn_fn.weight", "hc_ffn_scale.weight", "hc_ffn_base.weight"}) {
-    s.push_back({n(f32), GType::F32});
-  }
+  s.push_back({n("attn_norm.weight"), GType::F32, {5120}});
+  s.push_back({n("ffn_norm.weight"), GType::F32, {5120}});
+  s.push_back({n("attn_q_a_norm.weight"), GType::F32, {1280}});
+  s.push_back({n("attn_kv_a_norm.weight"), GType::F32, {512}});
+  s.push_back({n("attn_sinks.weight"), GType::F32, {64}});
+  s.push_back({n("hc_attn_fn.weight"), GType::F32, {20480, 24}});
+  s.push_back({n("hc_attn_scale.weight"), GType::F32, {3}});
+  s.push_back({n("hc_attn_base.weight"), GType::F32, {24}});
+  s.push_back({n("hc_ffn_fn.weight"), GType::F32, {20480, 24}});
+  s.push_back({n("hc_ffn_scale.weight"), GType::F32, {3}});
+  s.push_back({n("hc_ffn_base.weight"), GType::F32, {24}});
+
   s.push_back({n("ffn_gate_inp.weight"), GType::F32, {5120, 384}});
   s.push_back({n("exp_probs_b.bias"), GType::F32, {384}});
   if (with_vl_bias) s.push_back({n("exp_probs_b_vl.bias"), GType::F32, {384}});
 
-  s.push_back({n("ffn_gate_shexp.weight"), sh});
-  s.push_back({n("ffn_up_shexp.weight"), sh});
-  s.push_back({n("ffn_down_shexp.weight"), sh});
-  s.push_back({n("ffn_gate_exps.weight"), rg});
-  s.push_back({n("ffn_up_exps.weight"), ru});
-  s.push_back({n("ffn_down_exps.weight"), rd});
+  s.push_back({n("ffn_gate_shexp.weight"), sh, {5120, 2304}});
+  s.push_back({n("ffn_up_shexp.weight"), sh, {5120, 2304}});
+  s.push_back({n("ffn_down_shexp.weight"), sh, {2304, 5120}});
+  s.push_back({n("ffn_gate_exps.weight"), rg, {5120, 2304, 384}});
+  s.push_back({n("ffn_up_exps.weight"), ru, {5120, 2304, 384}});
+  s.push_back({n("ffn_down_exps.weight"), rd, {2304, 5120, 384}});
 
   if (cfg.is_kv_source(l)) {
-    s.push_back({n("attn_compressor_kv.weight"), GType::BF16});
+    s.push_back({n("attn_compressor_kv.weight"), GType::BF16, {5120, 512}});
     if (l < (int)cfg.compress_ratio.size() && cfg.compress_ratio[l] > 1) {
-      s.push_back({n("attn_compressor_gate.weight"), GType::BF16});
+      s.push_back({n("attn_compressor_gate.weight"), GType::BF16, {5120, 512}});
     }
-    s.push_back({n("attn_compressor_norm.weight"), GType::F32});
-    s.push_back({n("indexer.attn_k.weight"), GType::Q8_0});
-    s.push_back({n("indexer.k_norm.weight"), GType::F32});
+    s.push_back({n("attn_compressor_norm.weight"), GType::F32, {512}});
+    s.push_back({n("indexer.attn_k.weight"), GType::Q8_0, {512, 128}});
+    s.push_back({n("indexer.k_norm.weight"), GType::F32, {128}});
   }
   if (cfg.is_index_source(l)) {
-    s.push_back({n("indexer.attn_q_b.weight"), GType::BF16});
-    s.push_back({n("indexer.proj.weight"), GType::BF16});
+    s.push_back({n("indexer.attn_q_b.weight"), GType::BF16, {1280, 4096}});
+    s.push_back({n("indexer.proj.weight"), GType::BF16, {5120, 32}});
   }
   if (cfg.is_engram(l)) {
-    s.push_back({n("engram_kv.weight"), GType::Q6_K});
-    s.push_back({n("engram_gate.weight"), GType::F32});
+    s.push_back({n("engram_kv.weight"), GType::Q6_K, {6144, 25600}});
+    s.push_back({n("engram_gate.weight"), GType::F32, {5120, 4}});
   }
 }
 
 std::vector<TensorSpec> make_valid_three_layer_specs() {
   const ds41::Config cfg;
   std::vector<TensorSpec> s = {
-      {"token_embd.weight", GType::Q8_0},
-      {"per_layer_token_embd.weight", GType::IQ4_NL},
-      {"output.weight", GType::Q6_K},
-      {"output_norm.weight", GType::F32},
+      {"token_embd.weight", GType::Q8_0, {5120, 129280}},
+      {"per_layer_token_embd.weight", GType::IQ4_NL, {256, 1024}},
+      {"output.weight", GType::Q6_K, {5120, 129280}},
+      {"output_norm.weight", GType::F32, {5120}},
   };
   // Layer 0: plain layer, mimics UD-IQ1_M L20..L26 (IQ2_XXS gate/up + IQ2_S down, Q8_0 shared, VL bias present).
   add_layer_specs(s, cfg, 0, GType::Q6_K, GType::Q8_0, GType::IQ2_XXS, GType::IQ2_XXS, GType::IQ2_S, true);
@@ -141,10 +161,10 @@ std::vector<TensorSpec> make_valid_three_layer_specs() {
 std::vector<TensorSpec> make_valid_full_specs() {
   const ds41::Config cfg;
   std::vector<TensorSpec> s = {
-      {"token_embd.weight", GType::Q6_K},
-      {"per_layer_token_embd.weight", GType::IQ4_NL},
-      {"output.weight", GType::Q6_K},
-      {"output_norm.weight", GType::F32},
+      {"token_embd.weight", GType::Q6_K, {5120, 129280}},
+      {"per_layer_token_embd.weight", GType::IQ4_NL, {256, 1024}},
+      {"output.weight", GType::Q6_K, {5120, 129280}},
+      {"output_norm.weight", GType::F32, {5120}},
   };
   for (int l = 0; l < cfg.n_layers; l++) {
     add_layer_specs(s, cfg, l, l < 27 ? GType::Q6_K : GType::Q5_K,
@@ -182,6 +202,7 @@ bool contains(const std::string& haystack, const std::string& needle) {
 void test_config_invariants() {
   const ds41::Config cfg;
   CHECK(cfg.n_layers == 40);
+  CHECK(cfg.n_experts == 384);
   CHECK(cfg.dim == 5120);
   CHECK(cfg.vocab == 129280);
   CHECK(cfg.norm_eps == 1e-20f);
@@ -284,14 +305,21 @@ void test_validate_gguf_types() {
   TempFile tmp("/tmp/macseek_test_model_types_" + pid + ".gguf");
   TempFile tmp_eng("/tmp/macseek_test_model_types_eng_" + pid + ".gguf");
 
-  auto run = [&](const std::vector<TensorSpec>& specs, int n_layers, std::string* err) {
-    write_synth_gguf(tmp.path, specs);
+  auto make_kvs = [](int n_layers, int n_experts = 384) -> std::vector<KvI64Spec> {
+    return {{"deepseek41.block_count", n_layers}, {"deepseek41.expert_count", n_experts}};
+  };
+  auto run_kvs = [&](const std::vector<TensorSpec>& specs, const std::vector<KvI64Spec>& kvs, int n_layers,
+                     std::string* err) {
+    write_synth_gguf(tmp.path, specs, kvs);
     Gguf g(std::vector<std::string>{tmp.path});
     return ds41::validate_gguf_types(g, n_layers, err);
   };
+  auto run = [&](const std::vector<TensorSpec>& specs, int n_layers, std::string* err) {
+    return run_kvs(specs, make_kvs(n_layers), n_layers, err);
+  };
   auto run_ext = [&](const std::vector<TensorSpec>& specs, const std::vector<TensorSpec>& eng_specs, int n_layers,
                      std::string* err) {
-    write_synth_gguf(tmp.path, specs);
+    write_synth_gguf(tmp.path, specs, make_kvs(n_layers));
     write_synth_gguf(tmp_eng.path, eng_specs);
     Gguf g(std::vector<std::string>{tmp.path});
     Gguf eg(std::vector<std::string>{tmp_eng.path});
@@ -356,15 +384,19 @@ void test_validate_gguf_types() {
     CHECK(!run(specs, 3, &err));
     CHECK(contains(err, "per_layer_token_embd.weight"));
 
-    std::vector<TensorSpec> valid_eng = {{"per_layer_token_embd.weight", GType::F8_E4M3}};
+    std::vector<TensorSpec> valid_eng = {{"per_layer_token_embd.weight", GType::F8_E4M3, {256, 512}}};
     CHECK(run_ext(specs, valid_eng, 3, &err));
     CHECK(err.empty());
 
-    std::vector<TensorSpec> bad_eng = {{"per_layer_token_embd.weight", GType::IQ4_XS}};
+    std::vector<TensorSpec> bad_eng = {{"per_layer_token_embd.weight", GType::IQ4_XS, {256, 512}}};
     CHECK(!run_ext(specs, bad_eng, 3, &err));
     CHECK(contains(err, "per_layer_token_embd.weight"));
     CHECK(contains(err, "IQ4_XS"));
     CHECK(contains(err, "23"));
+
+    std::vector<TensorSpec> bad_eng_shape = {{"per_layer_token_embd.weight", GType::IQ4_NL, {128, 512}}};
+    CHECK(!run_ext(specs, bad_eng_shape, 3, &err));
+    CHECK(contains(err, "per_layer_token_embd.weight"));
 
     std::vector<TensorSpec> empty_eng = {{"other.weight", GType::F32}};
     CHECK(!run_ext(specs, empty_eng, 3, &err));
@@ -654,6 +686,84 @@ void test_validate_gguf_types() {
       CHECK(!run(missing, 40, &err));
       CHECK(contains(err, name));
     }
+  }
+
+  // 22. Metadata count validation: missing or mismatched block_count / expert_count fails.
+  {
+    auto specs = make_valid_three_layer_specs();
+    std::string err;
+    CHECK(!run_kvs(specs, {}, 3, &err));
+    CHECK(contains(err, "deepseek41.block_count"));
+
+    CHECK(!run_kvs(specs, {{"deepseek41.block_count", 2}, {"deepseek41.expert_count", 384}}, 3, &err));
+    CHECK(contains(err, "deepseek41.block_count"));
+
+    CHECK(!run_kvs(specs, {{"deepseek41.block_count", 3}}, 3, &err));
+    CHECK(contains(err, "deepseek41.expert_count"));
+
+    CHECK(!run_kvs(specs, {{"deepseek41.block_count", 3}, {"deepseek41.expert_count", 128}}, 3, &err));
+    CHECK(contains(err, "deepseek41.expert_count"));
+  }
+
+  // 23. BF16 indexer.attn_k.weight shape validation rejects non-[512, 128] shapes.
+  for (const auto& bad_dims : std::vector<std::vector<uint64_t>>{{256, 128}, {512, 64}, {512, 128, 1}}) {
+    auto specs = make_valid_three_layer_specs();
+    set_type(specs, "blk.2.indexer.attn_k.weight", GType::BF16);
+    set_dims(specs, "blk.2.indexer.attn_k.weight", bad_dims);
+    std::string err;
+    CHECK(!run(specs, 3, &err));
+    CHECK(contains(err, "blk.2.indexer.attn_k.weight"));
+  }
+
+  // 24. per_layer_token_embd.weight rejects wrong ne[0] and non-2D ranks.
+  for (const auto& bad_dims : std::vector<std::vector<uint64_t>>{{128, 1024}, {512, 1024}, {256}, {256, 1024, 1}}) {
+    auto specs = make_valid_three_layer_specs();
+    set_dims(specs, "per_layer_token_embd.weight", bad_dims);
+    std::string err;
+    CHECK(!run(specs, 3, &err));
+    CHECK(contains(err, "per_layer_token_embd.weight"));
+  }
+
+  // 25. attn_output_a.weight accepts 3D [4096, r, g] with r*g == 8192 and rejects invalid 2D/3D shapes.
+  {
+    auto specs = make_valid_three_layer_specs();
+    set_dims(specs, "blk.0.attn_output_a.weight", {4096, 128, 64});
+    std::string err;
+    CHECK(run(specs, 3, &err));
+  }
+  for (const auto& bad_dims :
+       std::vector<std::vector<uint64_t>>{{4096, 4096}, {2048, 8192}, {4096, 128, 63}, {2048, 128, 64}, {4096}}) {
+    auto specs = make_valid_three_layer_specs();
+    set_dims(specs, "blk.0.attn_output_a.weight", bad_dims);
+    std::string err;
+    CHECK(!run(specs, 3, &err));
+    CHECK(contains(err, "blk.0.attn_output_a.weight"));
+  }
+
+  // 26. Wrong ranks or shapes across global, per-layer linear/F32, shared, and 3D routed expert tensors.
+  const std::vector<std::pair<const char*, std::vector<uint64_t>>> bad_shapes = {
+      {"token_embd.weight", {5120, 1000}},
+      {"output.weight", {2560, 129280}},
+      {"output_norm.weight", {2560}},
+      {"blk.0.attn_q_a.weight", {5120, 1024}},
+      {"blk.0.attn_norm.weight", {5120, 1}},
+      {"blk.0.hc_attn_fn.weight", {20480, 16}},
+      {"blk.0.hc_attn_scale.weight", {4}},
+      {"blk.1.engram_kv.weight", {6144, 12800}},
+      {"blk.1.engram_gate.weight", {5120, 2}},
+      {"blk.2.attn_compressor_kv.weight", {5120, 256}},
+      {"blk.0.ffn_gate_shexp.weight", {5120, 2048}},
+      {"blk.0.ffn_down_shexp.weight", {2304, 2560}},
+      {"blk.0.ffn_gate_exps.weight", {5120, 2304, 128}},
+      {"blk.0.ffn_gate_exps.weight", {5120, 2304}},
+      {"blk.0.ffn_down_exps.weight", {2304, 5120, 383}},
+  };
+  for (const auto& [name, dims] : bad_shapes) {
+    auto specs = make_valid_three_layer_specs();
+    set_dims(specs, name, dims);
+    std::string err;
+    CHECK(!run(specs, 3, &err));
+    CHECK(contains(err, name));
   }
 }
 

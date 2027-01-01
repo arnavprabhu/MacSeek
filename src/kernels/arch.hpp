@@ -1,6 +1,6 @@
 #pragma once
 // arch: model-specific small kernels for DeepSeek-V4.1-Flash (hyper-connections + Sinkhorn, hc_pre/hc_post + RMSNorm,
-// MoE router, engram gate, engram/embedding row dequant, argmax/top-k sampling, log_softmax, rmsnorm).
+// MoE router, engram gate, engram/embedding row dequant, argmax/top-k sampling, rmsnorm).
 // Host encode functions never commit or wait. Barrier convention: every encode_* inserts barriers between its OWN
 // dependent dispatches; the caller inserts e.barrier() between dependent encode_* calls. See docs/modules/arch.md.
 #include <cstdint>
@@ -86,18 +86,6 @@ void encode_router_fused_n(Enc& e, Buffer x, Buffer W, Buffer bias, Buffer ids, 
 // From precomputed logits [n][384] (any n).
 void encode_router_topk(Enc& e, Buffer logits, Buffer bias, Buffer ids, Buffer w, int n);
 void encode_router_topk_vl(Enc& e, Buffer logits, Buffer bias, Buffer bias_vl, Buffer vl_mask, Buffer ids, Buffer w, int n);
-// Prefill grouped-GEMM routing tables, deterministic: entries (t,k) = t*6+k sorted by expert, then entry index.
-struct RouteLists {
-  Buffer counts;      // u32 [384]
-  Buffer offsets;     // u32 [385] exclusive scan, offsets[384] = 6n
-  Buffer entry;       // u32 [6n]  entry index t*6+k
-  Buffer tok;         // u32 [6n]  token t
-  Buffer w;           // f32 [6n]  routing weight
-  Buffer slot_of;     // u32 [6n]  position of entry t*6+k in the sorted lists
-  int max_tokens = 0;
-  static RouteLists create(int max_tokens);
-};
-void encode_route_lists(Enc& e, Buffer ids, Buffer w, int n, const RouteLists& L);
 
 // ---------------- engram ----------------
 // h [n][4][5120] += gate_j * value, kv [n][25600] = engram_kv output (key [4][5120] then value [5120]),
@@ -107,15 +95,11 @@ void encode_engram_gate(Enc& e, Buffer h, Buffer kv, Buffer w, int n, const Scra
 // Engram table rows (256 values/row, IQ4_NL/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/Q8_0/BF16/F8_E4M3) -> F32 [n_rows][256].
 bool engram_row_supported(int gtype);
 void encode_engram_rows(Enc& e, int gtype, Buffer src, uint32_t row_stride, Buffer dst, int n_rows);
-// IQ4_NL rows (144 B, 256 values) -> F32 [n_rows][256]; src rows row_stride bytes apart (even).
-void encode_iq4nl_rows(Enc& e, Buffer src, uint32_t row_stride, Buffer dst, int n_rows);
 
 // ---------------- embedding ----------------
 // token_embd rows (Q6_K/Q5_K/Q8_0/BF16/F16, row_stride bytes apart) -> h [n][copies][5120] (copies = 4: hc expand).
 bool embed_supported(int gtype);
 void encode_embed(Enc& e, int gtype, Buffer rows, uint32_t row_stride, Buffer h, int n, int copies = 4);
-// Q6_K rows of token_embd (4200 B each, row_stride bytes apart) -> h [n][copies][5120] (copies = 4: hc expand).
-void encode_embed_q6k(Enc& e, Buffer rows, uint32_t row_stride, Buffer h, int n, int copies = 4);
 // Overwrite image-span token positions vl_pos[0..n_vl) in h [n][copies][5120] with vl_emb [n_vl][5120].
 void encode_vl_embed(Enc& e, Buffer h, Buffer vl_emb, Buffer vl_pos, int n_vl, int copies = 4);
 
@@ -129,12 +113,6 @@ void encode_argmax(Enc& e, Buffer logits, int rows, int V, Buffer out_idx, Buffe
 // out_v f32 [rows][64], out_i u32 [rows][64], out_lse f32 [rows]. Single dispatch.
 void encode_topk(Enc& e, Buffer logits, int rows, int V, int k, float temperature, Buffer out_v, Buffer out_i,
                  Buffer out_lse, const Scratch& s);
-// out = in - logsumexp(in) per row (out may alias in).
-void encode_log_softmax(Enc& e, Buffer in, Buffer out, int rows, int V);
-// CPU: temperature + top-p sampling from encode_topk output. p_i = exp(v_i/T - lse); keeps the smallest prefix with
-// cumulative mass >= top_p (renormalized); u in [0,1). Returns the token id.
-uint32_t sample_top_p(const float* vals, const uint32_t* ids, int k, float lse, float temperature, float top_p,
-                      double u);
 
 // ---------------- rmsnorm ----------------
 // y = x * rsqrt(mean(x^2) + eps) * w (w empty: no weight). Strides in elements (0 = dim). y may alias x when !out_f16.

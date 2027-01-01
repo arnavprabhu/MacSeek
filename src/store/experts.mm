@@ -33,7 +33,7 @@ static inline uint64_t rup(uint64_t x, uint64_t a) { return (x + a - 1) / a * a;
 LayerStats& LayerStats::operator+=(const LayerStats& o) {
   hits += o.hits; misses += o.misses; inflight_hits += o.inflight_hits; prefetch_issued += o.prefetch_issued;
   prefetch_used += o.prefetch_used; prefetch_wasted += o.prefetch_wasted; evictions += o.evictions;
-  bytes_read += o.bytes_read; streamed += o.streamed; stream_bytes += o.stream_bytes; stall_ms += o.stall_ms;
+  bytes_read += o.bytes_read; stall_ms += o.stall_ms;
   return *this;
 }
 
@@ -81,7 +81,6 @@ ExpertCacheOptions ExpertCacheOptions::from_env() {
   const char* def_pol = o.stats_path.empty() ? "lfu" : "static";
   std::string p = env_str("MACSEEK_POLICY", def_pol);
   o.policy = p == "lfu" ? PolicyKind::LFU : p == "static" ? PolicyKind::Static : PolicyKind::LRU;
-  o.ring_slots = (int)env_int("MACSEEK_RING_SLOTS", o.ring_slots);
   o.prefault = env_int("MACSEEK_ARENA_PREFAULT", 1) != 0;
   o.wire = env_int("MACSEEK_ARENA_MLOCK", 0) != 0;
   o.class_slack_pct = env_f("MACSEEK_CLASS_SLACK_PCT", 9.0);
@@ -95,7 +94,7 @@ ExpertCacheOptions ExpertCacheOptions::from_env() {
 
 struct ExpertCache::Impl {
   std::shared_ptr<EvictionPolicy> policy;
-  id<MTLSharedEvent> io_ev, ready_ev, consume_ev;
+  id<MTLSharedEvent> io_ev;
   std::vector<std::pair<char*, size_t>> maps;
   std::vector<Buffer> bufs;
   // lease tickets
@@ -103,23 +102,18 @@ struct ExpertCache::Impl {
   std::deque<int> pending;          // remaining not-ready slots for tickets base, base+1, ...
   std::vector<uint8_t> pinset;      // Static: keys that get pinned when loaded
   std::vector<int> pin_quota, pin_count;
-  // bulk-stream ring
-  int K = 0;
-  uint64_t ring_slot_bytes = 0;
-  std::vector<char*> ring_host; std::vector<Buffer> ring_buf; std::vector<uint64_t> ring_gpu;
-  std::mutex rmu; std::condition_variable rcv;
-  struct Job { uint64_t seq; int layer, expert; };
-  std::deque<Job> jobs;
-  uint64_t ring_next = 0, ring_done = 0;   // seqs < ring_done are loaded
-  std::vector<uint8_t> ring_flag;
-  bool stop = false;
-  std::thread feeder;
 };
 
 ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o) : L_(layout), o_(o), p_(std::make_unique<Impl>()) {
   if (o_.align == 0) o_.align = 1;
   if (o_.align > kPage || (o_.align & (o_.align - 1))) { fprintf(stderr, "experts: align must be a power of 2 <= 16384\n"); abort(); }
   const int NL = L_.n_layers, NE = L_.n_experts;
+  if (NL <= 0 || NE <= 0 || (uint64_t)NL > (uint64_t)std::numeric_limits<int>::max() / (uint64_t)NE ||
+      (int)L_.layers.size() < NL) {
+    fprintf(stderr, "experts: invalid layout dimensions (%d layers x %d experts, layers.size=%zu)\n",
+            NL, NE, L_.layers.size());
+    abort();
+  }
   // ---- size classes: exact per-layer regions (max over experts of the 16K-rounded span at offset mod 16K) ----
   L_.build_classes(o_.class_slack_pct, classes_, layer_class_);
   // ---- split the arena across classes ----
@@ -144,13 +138,13 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
     }
     std::vector<std::pair<double, uint32_t>> rank;
     for (int l = 0; l < NL; l++)
-      for (int e = 0; e < NE; e++) rank.push_back({rstats[(size_t)l * NE + e] / classes_[layer_class_[l]].slot_bytes, (uint32_t)(l * NE + e)});
+      for (int e = 0; e < NE; e++) rank.push_back({rstats[(size_t)l * (size_t)NE + (size_t)e] / classes_[layer_class_[l]].slot_bytes, (uint32_t)((uint64_t)l * (uint64_t)NE + (uint64_t)e)});
     std::sort(rank.begin(), rank.end(), [](auto& a, auto& b) { return a.first > b.first; });
     std::vector<int> taken(C, 0);
     for (auto& r : rank) {
       int c = layer_class_[r.second / NE];
       if (classes_[c].slot_bytes > budget) continue;
-      if (taken[c] + classes_[c].n_slots >= (int)(NE * classes_[c].layers.size())) continue;
+      if ((uint64_t)taken[c] + (uint64_t)classes_[c].n_slots >= (uint64_t)NE * (uint64_t)classes_[c].layers.size()) continue;
       taken[c]++; budget -= classes_[c].slot_bytes;
     }
     for (int c = 0; c < C; c++) classes_[c].n_slots += taken[c];
@@ -221,30 +215,9 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
     slot_ready_[s].store(0, std::memory_order_relaxed);
     slot_gu_ready_[s].store(0, std::memory_order_relaxed);
   }
-  p_->policy->init(sc, C, NL * NE);
+  p_->policy->init(sc, C, (int)((uint64_t)NL * (uint64_t)NE));
   // ---- I/O ----
   pool_ = std::make_unique<IoPool>(o_.io_threads, kPage);
-  // ---- ring ----
-  if (o_.ring_slots > 0 && !o_.dry_io) {
-    p_->K = o_.ring_slots;
-    for (auto& c : classes_) p_->ring_slot_bytes = std::max(p_->ring_slot_bytes, c.slot_bytes);
-    size_t bytes = (size_t)p_->K * p_->ring_slot_bytes;
-    char* mem = (char*)mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-    if (mem == MAP_FAILED) { perror("ring mmap"); abort(); }
-    p_->maps.push_back({mem, bytes});
-    Buffer b = dev.wrap(mem, bytes, "expert_ring");
-    p_->bufs.push_back(b);
-    uint64_t gbase = [(__bridge id<MTLBuffer>)b.buf gpuAddress];
-    for (int i = 0; i < p_->K; i++) {
-      p_->ring_host.push_back(mem + (size_t)i * p_->ring_slot_bytes);
-      p_->ring_buf.push_back(b.sub((size_t)i * p_->ring_slot_bytes, p_->ring_slot_bytes));
-      p_->ring_gpu.push_back(gbase + (uint64_t)i * p_->ring_slot_bytes);
-    }
-    p_->ring_flag.assign(p_->K, 0);
-    p_->ready_ev = [mdev newSharedEvent]; p_->ready_ev.signaledValue = 0;
-    p_->consume_ev = [mdev newSharedEvent]; p_->consume_ev.signaledValue = 0;
-    p_->feeder = std::thread([this] { stream_feeder(); });
-  }
   if (!o_.dry_io && !p_->bufs.empty()) resident_ = Device::get().add_resident(p_->bufs);
   // ---- static frequency-pinned set ----
   if (o_.policy == PolicyKind::Static && have_stats) {
@@ -272,12 +245,7 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
 
 ExpertCache::~ExpertCache() {
   { std::unique_lock<std::mutex> lk(mu_); cv_.wait(lk, [&] { return inflight_ == 0; }); }
-  if (p_->feeder.joinable()) {
-    { std::lock_guard<std::mutex> g(p_->rmu); p_->stop = true; }
-    p_->rcv.notify_all();
-    p_->feeder.join();
-  }
-  pool_.reset();   // joins workers (ring loads still queued finish first)
+  pool_.reset();   // joins workers
   if (resident_) Device::get().remove_resident(p_->bufs);
   for (auto& b : p_->bufs) Device::get().release(b);
   for (auto& m : p_->maps) munmap(m.first, m.second);
@@ -360,12 +328,14 @@ void ExpertCache::load_locked(int s, uint32_t k, int prio) {
     return;
   }
   req->priority = prio;
-  req->on_gu_done = [this, s]() {
+  IoRequest* rp = req.get();
+  req->on_gu_done = [this, s, rp]() {
+    if (rp->errors.load(std::memory_order_acquire) != 0) return;
     slot_gu_ready_[s].store(1, std::memory_order_release);
     std::lock_guard<std::mutex> g(mu_);
     cv_.notify_all();
   };
-  req->on_done = [this, s](IoRequest& r) { on_loaded(s, r.bytes.load()); };
+  req->on_done = [this, s](IoRequest& r) { on_loaded(s, r.bytes.load(), r.errors.load()); };
   x.req = req.get();
   x.req_sp = req;
   to_submit_.push_back(std::move(req));
@@ -383,7 +353,7 @@ void ExpertCache::complete_tickets_locked() {
   if (p_->done != before) p_->io_ev.signaledValue = p_->done;
 }
 
-void ExpertCache::on_loaded(int s, uint64_t bytes) {
+void ExpertCache::on_loaded(int s, uint64_t bytes, int errors) {
   std::lock_guard<std::mutex> g(mu_);
   Slot& x = slots_[s];
   const int layer = (int)(x.key / L_.n_experts);
@@ -403,6 +373,29 @@ void ExpertCache::on_loaded(int s, uint64_t bytes) {
     inflight_--;
     cv_.notify_all();
     return;
+  }
+  if (errors > 0) {
+    const int expert = (int)(x.key % L_.n_experts);
+    if (x.ref == 0 && x.waiters.empty()) {
+      fprintf(stderr, "experts: I/O read error (%d) on prefetch layer %d expert %d; dropping slot %d\n",
+              errors, layer, expert, s);
+      if (x.key != ~0u) {
+        if (!x.pinned) p_->policy->on_evict(s, x.key);
+        else if (!p_->pin_count.empty() && p_->pin_count[x.cls] > 0) p_->pin_count[x.cls]--;
+        map_[x.key] = -1;
+      }
+      if (x.prefetched && !x.used) stats_[layer].prefetch_wasted++;
+      x.key = ~0u; x.state = Empty; x.prefetched = x.used = x.pinned = x.cancelled = false;
+      slot_ready_[s].store(0, std::memory_order_release);
+      slot_gu_ready_[s].store(0, std::memory_order_release);
+      free_[x.cls].push_back(s);
+      inflight_--;
+      cv_.notify_all();
+      return;
+    }
+    fprintf(stderr, "experts: fatal I/O read error (%d) on demand load layer %d expert %d (slot %d)\n",
+            errors, layer, expert, s);
+    abort();
   }
   x.state = Ready;
   slot_gu_ready_[s].store(1, std::memory_order_release);
@@ -724,11 +717,6 @@ int ExpertCache::n_pinned() const {
 void ExpertCache::drain() {
   std::unique_lock<std::mutex> lk(mu_);
   cv_.wait(lk, [&] { return inflight_ == 0; });
-  lk.unlock();
-  if (p_->K) {
-    std::unique_lock<std::mutex> rl(p_->rmu);
-    p_->rcv.wait(rl, [&] { return p_->stop || (p_->jobs.empty() && p_->ring_done == p_->ring_next); });
-  }
 }
 
 void ExpertCache::release_slots(const std::vector<int>& sl) {
@@ -805,134 +793,6 @@ void ExpertLease::encode_wait(void* cmdbuf) const {
   [(__bridge id<MTLCommandBuffer>)cmdbuf encodeWaitForEvent:(__bridge id<MTLSharedEvent>)cache_->io_event() value:ticket];
 }
 
-// ---------------- bulk stream ----------------
-std::unique_ptr<ExpertStream> ExpertCache::stream(int layer, const int* ids, int n) {
-  if (!p_->K) { fprintf(stderr, "experts: stream() needs ring_slots > 0\n"); abort(); }
-  auto st = std::make_unique<ExpertStream>();
-  st->cache_ = this; st->layer_ = layer;
-  std::vector<int> cached, miss;
-  {
-    std::lock_guard<std::mutex> g(mu_);
-    for (int i = 0; i < n; i++) (map_[key(layer, ids[i])] >= 0 ? cached : miss).push_back(ids[i]);
-  }
-  std::sort(miss.begin(), miss.end());
-  miss.erase(std::unique(miss.begin(), miss.end()), miss.end());
-  if (!cached.empty()) {
-    st->lease_ = ensure(layer, cached);
-    for (size_t i = 0; i < cached.size(); i++) st->items_.push_back({cached[i], st->lease_.views[i], true, 0});
-  }
-  st->n_cached_ = st->items_.size();
-  const ClassInfo& ci = classes_[layer_class_[layer]];
-  std::lock_guard<std::mutex> g(p_->rmu);
-  for (int e : miss) {
-    uint64_t seq = p_->ring_next++;
-    int r = (int)(seq % p_->K);
-    ExpertView v; v.slot = -1;
-    uint64_t region = 0;
-    for (int m = 0; m < 3; m++) {
-      const ExpertMat& em = L_.layers[layer].mat[m];
-      uint64_t doff = region + (em.base + (uint64_t)e * em.stride) % kPage;
-      v.mat[m] = p_->ring_buf[r].sub(doff, em.len);
-      v.gpu[m] = p_->ring_gpu[r] + doff;
-      v.host[m] = p_->ring_host[r] + doff;
-      v.type[m] = em.type;
-      region += ci.region[m];
-    }
-    st->items_.push_back({e, v, false, seq});
-    p_->jobs.push_back({seq, layer, e});
-  }
-  p_->rcv.notify_all();
-  return st;
-}
-
-void ExpertCache::stream_feeder() {
-  pthread_setname_np("ms.ring");
-  const uint64_t K = (uint64_t)p_->K;
-  for (;;) {
-    Impl::Job j;
-    {
-      std::unique_lock<std::mutex> lk(p_->rmu);
-      p_->rcv.wait(lk, [&] { return p_->stop || !p_->jobs.empty(); });
-      if (p_->stop) return;
-      j = p_->jobs.front(); p_->jobs.pop_front();
-    }
-    // wait until the ring slot's previous occupant (seq - K) has been consumed
-    if (j.seq >= K) {
-      while (p_->consume_ev.signaledValue < j.seq + 1 - K) {
-        [p_->consume_ev waitUntilSignaledValue:j.seq + 1 - K timeoutMS:20];
-        std::lock_guard<std::mutex> g(p_->rmu);
-        if (p_->stop) return;
-      }
-    }
-    const int r = (int)(j.seq % K);
-    const ClassInfo& ci = classes_[layer_class_[j.layer]];
-    auto req = std::make_shared<IoRequest>();
-    uint64_t region = 0;
-    const uint64_t A = o_.align, chunk = o_.read_chunk ? rup(o_.read_chunk, A) : (1ull << 40);
-    for (int m = 0; m < 3; m++) {
-      const ExpertMat& em = L_.layers[j.layer].mat[m];
-      uint64_t off = em.base + (uint64_t)j.expert * em.stride;
-      uint64_t lo = rdown(off, A), hi = std::min(rup(off + em.len, A), em.file_size);
-      char* dst = p_->ring_host[r] + region + (off % kPage) - (off - lo);
-      for (uint64_t a = lo; a < hi; a += chunk) req->chunks.push_back({em.fd, a, (uint32_t)std::min(chunk, hi - a), dst + (a - lo), 0});
-      region += ci.region[m];
-    }
-    const uint64_t seq = j.seq; const int layer = j.layer;
-    auto done = [this, seq, layer, K](uint64_t bytes) {
-      {
-        std::lock_guard<std::mutex> g(mu_);
-        stats_[layer].streamed++; stats_[layer].stream_bytes += bytes;
-      }
-      std::lock_guard<std::mutex> g(p_->rmu);
-      p_->ring_flag[seq % K] = 1;
-      uint64_t before = p_->ring_done;
-      while (p_->ring_done < p_->ring_next && p_->ring_flag[p_->ring_done % K]) { p_->ring_flag[p_->ring_done % K] = 0; p_->ring_done++; }
-      if (p_->ring_done != before) p_->ready_ev.signaledValue = p_->ring_done;
-      p_->rcv.notify_all();
-    };
-    if (o_.dry_io) { done(0); continue; }
-    req->priority = 0;
-    req->on_done = [done](IoRequest& rq) { done(rq.bytes.load()); };
-    pool_->submit(std::move(req));
-  }
-}
-
-ExpertStream::~ExpertStream() = default;
-
-void ExpertStream::wait_ready(size_t i) {
-  const Item& it = items_[i];
-  if (it.cached) { lease_.wait(); return; }
-  auto* p = cache_->p_.get();
-  std::unique_lock<std::mutex> lk(p->rmu);
-  if (p->ring_done > it.seq) return;
-  Timer t;
-  p->rcv.wait(lk, [&] { return p->ring_done > it.seq; });
-  double ms = t.ms();
-  lk.unlock();
-  std::lock_guard<std::mutex> g(cache_->mu_);
-  cache_->stats_[layer_].stall_ms += ms;
-}
-
-void ExpertStream::consumed(size_t i) {
-  const Item& it = items_[i];
-  if (it.cached) return;
-  auto* p = cache_->p_.get();
-  std::lock_guard<std::mutex> g(p->rmu);
-  if (p->consume_ev.signaledValue < it.seq + 1) p->consume_ev.signaledValue = it.seq + 1;
-}
-
-void ExpertStream::encode_wait_ready(void* cb, size_t i) const {
-  const Item& it = items_[i];
-  if (it.cached) { lease_.encode_wait(cb); return; }
-  [(__bridge id<MTLCommandBuffer>)cb encodeWaitForEvent:cache_->p_->ready_ev value:it.seq + 1];
-}
-
-void ExpertStream::encode_consumed(void* cb, size_t i) const {
-  const Item& it = items_[i];
-  if (it.cached) return;
-  [(__bridge id<MTLCommandBuffer>)cb encodeSignalEvent:cache_->p_->consume_ev value:it.seq + 1];
-}
-
 // ---------------- stats ----------------
 LayerStats ExpertCache::layer_stats(int l) const { std::lock_guard<std::mutex> g(mu_); return stats_[l]; }
 LayerStats ExpertCache::total_stats() const {
@@ -948,21 +808,21 @@ std::string ExpertCache::stats_report() const {
   char b[256];
   LayerStats t;
   std::lock_guard<std::mutex> g(mu_);
-  os << "layer   hits  misses  hit%   pf_iss pf_used pf_waste  evict   read_GB  stream  stall_ms\n";
+  os << "layer   hits  misses  hit%   pf_iss pf_used pf_waste  evict   read_GB  stall_ms\n";
   for (int l = 0; l < L_.n_layers; l++) {
     const LayerStats& s = stats_[l];
     t += s;
-    if (!(s.hits + s.misses + s.streamed + s.prefetch_issued)) continue;
-    snprintf(b, sizeof b, "%5d %6llu %7llu %5.1f %8llu %7llu %8llu %6llu %9.3f %7llu %9.2f\n", l, (unsigned long long)s.hits,
+    if (!(s.hits + s.misses + s.prefetch_issued)) continue;
+    snprintf(b, sizeof b, "%5d %6llu %7llu %5.1f %8llu %7llu %8llu %6llu %9.3f %9.2f\n", l, (unsigned long long)s.hits,
              (unsigned long long)s.misses, 100 * s.hit_rate(), (unsigned long long)s.prefetch_issued, (unsigned long long)s.prefetch_used,
-             (unsigned long long)s.prefetch_wasted, (unsigned long long)s.evictions, (s.bytes_read + s.stream_bytes) / 1e9,
-             (unsigned long long)s.streamed, s.stall_ms);
+             (unsigned long long)s.prefetch_wasted, (unsigned long long)s.evictions, s.bytes_read / 1e9,
+             s.stall_ms);
     os << b;
   }
-  snprintf(b, sizeof b, "total %6llu %7llu %5.1f %8llu %7llu %8llu %6llu %9.3f %7llu %9.2f\n", (unsigned long long)t.hits,
+  snprintf(b, sizeof b, "total %6llu %7llu %5.1f %8llu %7llu %8llu %6llu %9.3f %9.2f\n", (unsigned long long)t.hits,
            (unsigned long long)t.misses, 100 * t.hit_rate(), (unsigned long long)t.prefetch_issued, (unsigned long long)t.prefetch_used,
-           (unsigned long long)t.prefetch_wasted, (unsigned long long)t.evictions, (t.bytes_read + t.stream_bytes) / 1e9,
-           (unsigned long long)t.streamed, t.stall_ms);
+           (unsigned long long)t.prefetch_wasted, (unsigned long long)t.evictions, t.bytes_read / 1e9,
+           t.stall_ms);
   os << b;
   return os.str();
 }
@@ -970,9 +830,9 @@ std::string ExpertCache::stats_report() const {
 std::string ExpertCache::describe() const {
   std::ostringstream os;
   char b[256];
-  snprintf(b, sizeof b, "ExpertCache: arena %.2f GiB, %zu slots, policy %s, %d io threads, chunk %zu KiB, align %u, ring %d\n",
+  snprintf(b, sizeof b, "ExpertCache: arena %.2f GiB, %zu slots, policy %s, %d io threads, chunk %zu KiB, align %u\n",
            arena_bytes_ / 1073741824.0, slots_.size(), o_.custom_policy ? "custom" : policy_name(o_.policy), o_.io_threads,
-           o_.read_chunk >> 10, o_.align, p_->K);
+           o_.read_chunk >> 10, o_.align);
   os << b;
   for (size_t c = 0; c < classes_.size(); c++) {
     const ClassInfo& ci = classes_[c];
@@ -1008,17 +868,7 @@ bool ExpertCache::write_routing_stats(const std::string& path) const {
 }
 
 bool ExpertCache::read_routing_stats(const std::string& path, int nl, int ne, std::vector<double>& out) {
-  std::ifstream in(path);
-  if (!in) return false;
-  out.assign((size_t)nl * ne, 0.0);
-  std::string line; int l = 0;
-  while (std::getline(in, line) && l < nl) {
-    if (line.empty() || line[0] == '#') continue;
-    std::istringstream ss(line);
-    for (int e = 0; e < ne; e++) if (!(ss >> out[(size_t)l * ne + e])) return false;
-    l++;
-  }
-  return l == nl;
+  return parse_routing_stats(path, nl, ne, out);
 }
 
 }  // namespace ms
