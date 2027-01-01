@@ -2,6 +2,7 @@
 // Quantized matrix kernels (quant module): host-side encode functions. See docs/modules/quant.md.
 // All functions only encode into the given Enc (never commit/wait). Weights are raw GGUF block rows: a [in -> out]
 // matrix is `rows = out` rows of `cols = in` elements. Activations/outputs are F32 unless documented otherwise.
+#include <string>
 #include "core/metal.hpp"
 #include "kernels/quant_types.hpp"
 
@@ -129,6 +130,14 @@ size_t moe_verify_scratch_bytes(int max_n);   // float[(max_n * 6 + max_n) * kEx
 // Shared expert for n tokens: 1x DRAM weight read, bit-identical to n calls of SharedGu/SharedDown.
 // h_s is at scratch + max_n_routed_offset (specifically scratch + n * 6 * kExpertInter * 4).
 void encode_moe_verify_shared(Enc& e, const MoeDecodeArgs& a, int n, bool do_gu, bool do_down);
+// Portable selection helpers for verify routed gate+up uM/uM8 kernel dispatch (MACSEEK_MOE_GU_UM8, opt-in default off).
+// When enabled for n >= 5, experts with nu 2..4 stay on the MT=4 tile (q_moe_gu_t_r_uM) and only experts with
+// nu 5..8 use the single-pass 8-token tile (q_moe_gu_t_r_uM8).
+bool moe_gu_um8_from_env(bool dflt = false);
+bool moe_verify_use_um8(int n, bool um8_enabled);
+bool moe_verify_use_um8_tile(int n, uint32_t nu, bool um8_enabled);
+std::string moe_verify_um_kernel_name(QType t, bool mt8);
+
 // Routed experts for n tokens: deduplicated gate/up via uniq_table[6*n] (entries with n_uses==0 skipped) +
 // 2D-grid down via ptr_table[n*6] ({g,u,d} per (t,k)). Bit-identical to n calls of Routed.
 // part: 0 = gate+up + barrier + down (default), 1 = gate+up only, 2 = down only (for two-phase I/O overlap).

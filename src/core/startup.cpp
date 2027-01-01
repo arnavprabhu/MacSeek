@@ -1,4 +1,5 @@
 #include "core/startup.hpp"
+#include "kernels/quant.hpp"
 
 #include <sys/stat.h>
 
@@ -457,11 +458,13 @@ std::vector<std::string> warmup_verify_pipelines(const ExpertLayout& layout, int
     push_unique(gu_types, routed_quant_kernel_name(layer.mat[1].type));
     push_unique(down_types, routed_quant_kernel_name(layer.mat[2].type));
   }
+  const bool moe_gu_um8 = q::moe_gu_um8_from_env();
   for (const char* rq : gu_types) {
     add(std::string("q_moe_gu_t_r_2d_") + rq + "_r2");
     add(std::string("q_moe_gu_t_r_u1_") + rq + "_r2");
     add(std::string("q_moe_gu_t_r_u2_") + rq + "_r2");
     add(std::string("q_moe_gu_t_r_uM_") + rq + "_r1");
+    if (moe_gu_um8) add(std::string("q_moe_gu_t_r_uM8_") + rq + "_r1");
   }
   for (const char* rq : down_types) {
     add(std::string("q_moe_down_t_r_b_") + rq + "_r4");

@@ -3,7 +3,7 @@
 MacSeek reads `MACSEEK_*` environment variables through the helpers in `src/core/env.hpp` (`env_int`, `env_bool`, `env_f`, `env_str`) and a small number of direct `getenv()` lookups.
 
 - **Boolean flags**: parsed as integers (`0` = off, non-zero integer = on; unset or empty string uses the default). `MACSEEK_VERBOSE` uses `env_bool()` consistently across `src/model/ds41.mm` (default `true`), `src/app/main.cpp` (default `false`), and `src/store/experts.mm` (default `false`), so `MACSEEK_VERBOSE=0` disables verbose logs everywhere and `MACSEEK_VERBOSE=1` enables them everywhere.
-- **Scope**: this document covers all **239** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
+- **Scope**: this document covers all **240** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
   1. [Tier 1: User-facing runtime variables](#tier-1-user-facing-runtime-variables)
   2. [Tier 2: Advanced tuning variables](#tier-2-advanced-tuning-variables)
   3. [Tier 3: Internal debug, profiling, and test variables](#tier-3-internal-debug-profiling-and-test-variables)
@@ -305,6 +305,7 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_MOE_SD_RSG` | `4` | `src/kernels/quant.mm` | Decode shared MoE down simdgroups per threadgroup. |
 | `MACSEEK_MOE_GU_DEDUP` | `-1` (auto on supported quants for `n >= 2`) | `src/kernels/quant.mm` | Force verify routed gate+up expert deduplication (`0` = off, `1` = on, `-1` = auto). |
 | `MACSEEK_MOE_GU_U2` | `2` | `src/kernels/quant.mm` | Verify gate+up dedup bucket mode: `0` = `u1+uM`, `1` = `u1+u2_r1+uM3+`, `2` = `u1+u2_r2+uM3+`. |
+| `MACSEEK_MOE_GU_UM8` | `0` | `src/kernels/quant_support.cpp`, `src/kernels/quant.mm`, `src/core/startup.cpp` | Opt-in 8-token tile (`MT=8`, `q_moe_gu_t_r_uM8_<type>_r1`) for verify routed gate+up shared experts with `nu >= 5` when `n >= 5` (`1` = enable; `0` = keep 4-token tile `q_moe_gu_t_r_uM_<type>_r1` for all `nu`). Experts with `nu` 2..4 stay on `MT=4` even when enabled. |
 | `MACSEEK_MOEP_TM` | `64` | `src/kernels/quant.mm` | Token tile size for prefill MoE GEMMs. |
 | `MACSEEK_MOEP_PATH` | `1` | `src/kernels/quant.mm` | Prefill MoE kernel family: `1` = register dequant (`q_moe_r*`), `0` = threadgroup dequant (`q_moe_mm_*`). |
 | `MACSEEK_MOEP_LAYOUT_CHECK` | `1` | `src/kernels/quant.mm` | Run a one-time startup GPU cooperative-tensor layout probe before using prefill MoE register path (`1` = probe and fall back to path `0` on mismatch; `0` = skip probe). |

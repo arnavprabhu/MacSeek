@@ -5,6 +5,10 @@
 #include <charconv>
 #include <string_view>
 
+#include <cerrno>
+#include <cstdlib>
+#include <string>
+
 namespace ms::q {
 
 namespace {
@@ -142,5 +146,29 @@ bool matmul_supported(QType t) { return detail::kname(t) != nullptr && t != QTyp
 bool moe_routed_supported(QType t) { return detail::moe_routed_name(t) != nullptr && detail::mm_moe_name(t) != nullptr; }
 
 bool moe_shared_supported(QType t) { return detail::moe_shared_name(t) != nullptr && detail::mm_moe_name(t) != nullptr; }
+
+bool moe_gu_um8_from_env(bool dflt) {
+  const char* v = std::getenv("MACSEEK_MOE_GU_UM8");
+  if (!v || !*v) return dflt;
+  errno = 0;
+  char* end = nullptr;
+  long parsed = std::strtol(v, &end, 10);
+  if (errno == ERANGE || end == v || *end != '\0') return dflt;
+  return parsed != 0;
+}
+
+bool moe_verify_use_um8(int n, bool um8_enabled) {
+  return um8_enabled && n >= 5;
+}
+
+bool moe_verify_use_um8_tile(int n, uint32_t nu, bool um8_enabled) {
+  return moe_verify_use_um8(n, um8_enabled) && nu >= 5u;
+}
+
+std::string moe_verify_um_kernel_name(QType t, bool mt8) {
+  const char* r_gu = detail::moe_routed_name(t);
+  if (!r_gu) return {};
+  return std::string(mt8 ? "q_moe_gu_t_r_uM8_" : "q_moe_gu_t_r_uM_") + r_gu + "_r1";
+}
 
 }  // namespace ms::q

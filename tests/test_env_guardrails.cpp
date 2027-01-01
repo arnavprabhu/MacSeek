@@ -1,5 +1,6 @@
 // CPU guardrail tests for src/core/env.hpp and core roofline MACSEEK_* flags with scoped env restoration.
 #include "core/env.hpp"
+#include "kernels/quant.hpp"
 #include "store/engram.hpp"
 #include "store/memguard.hpp"
 #include "store/prefetch_policy.hpp"
@@ -418,6 +419,24 @@ void test_core_roofline_flags() {
     CHECK(ms::env_int("MACSEEK_FUSED_ROUTER_INIT", 1) == 0, "MACSEEK_FUSED_ROUTER_INIT=0 rollback");
     CHECK(ms::env_int("MACSEEK_LAZY_KV_ALLOC", 1) == 0, "MACSEEK_LAZY_KV_ALLOC=0 rollback");
     CHECK(ms::env_int("MACSEEK_BATCH_LAYOUT_PROBES", 1) == 0, "MACSEEK_BATCH_LAYOUT_PROBES=0 rollback");
+  }
+
+  // MACSEEK_MOE_GU_UM8 (quant_support.cpp: default 0 opt-in, explicit 1 enables MT=8 tile for nu>=5)
+  {
+    ScopedEnv g("MACSEEK_MOE_GU_UM8", nullptr);
+    CHECK(ms::q::moe_gu_um8_from_env() == false, "MACSEEK_MOE_GU_UM8 default 0 (opt-in)");
+    CHECK(ms::q::moe_verify_use_um8(8, ms::q::moe_gu_um8_from_env()) == false,
+          "MACSEEK_MOE_GU_UM8 unset keeps n=8 on MT=4");
+
+    ScopedEnv o1("MACSEEK_MOE_GU_UM8", "1");
+    CHECK(ms::q::moe_gu_um8_from_env() == true, "MACSEEK_MOE_GU_UM8=1 enables opt-in path");
+    CHECK(ms::q::moe_verify_use_um8(8, ms::q::moe_gu_um8_from_env()) == true,
+          "MACSEEK_MOE_GU_UM8=1 enables um8 dispatch at n=8");
+    CHECK(ms::q::moe_verify_use_um8(4, ms::q::moe_gu_um8_from_env()) == false,
+          "MACSEEK_MOE_GU_UM8=1 keeps n=4 on MT=4");
+
+    ScopedEnv o0("MACSEEK_MOE_GU_UM8", "0");
+    CHECK(ms::q::moe_gu_um8_from_env() == false, "MACSEEK_MOE_GU_UM8=0 disables opt-in path");
   }
 
   // MACSEEK_QUANT_ALU_LUT (quant.mm: default 0 = baseline constant LUTs, 1 = opt-in branchless ALU)
