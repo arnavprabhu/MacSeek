@@ -124,6 +124,7 @@ followed by `data: [DONE]\n\n` on `Finish::Error`.
 | `allowed_hosts` | `{}` | Optional extra allowed `Host` values (`host` or `host:port`) for loopback or non-loopback reverse proxies (`403` otherwise) |
 | `max_ui_bytes` | `4 MiB` (`4u << 20`) | Max UI HTML file size (`413` if exceeded) |
 | `max_prompt_bytes` | `4 MiB` (`4u << 20`) | Fallback formatted prompt byte cap when `backend.max_context() == 0` |
+| `max_completion_batch` | `16` | Max prompts in a single `/v1/completions` batch request (`0` = unbounded) |
 | `max_header_bytes` | `64 KiB` (`64u << 10`) | Max HTTP header block size (`431` if exceeded) |
 | `max_header_count` | `128` | Max number of HTTP headers per request (`431` if exceeded) |
 | `max_request_line_bytes` | `8 KiB` (`8u << 10`) | Max HTTP request line length (`431` if exceeded) |
