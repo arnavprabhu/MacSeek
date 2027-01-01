@@ -21,6 +21,7 @@
 #include <limits>
 #include <string_view>
 
+#include "core/base64.hpp"
 #include "core/env.hpp"
 #include "core/model_path.hpp"
 #include "core/timer.hpp"
@@ -37,22 +38,18 @@ inline float f16_to_f32(uint16_t h) {
 }
 
 inline uint16_t f32_to_bf16_bits(float v) {
-  uint32_t u;
-  memcpy(&u, &v, 4);
+  uint32_t u = std::bit_cast<uint32_t>(v);
   if ((u & 0x7FFFFFFFu) <= 0x7F800000u) u += 0x7FFFu + ((u >> 16) & 1u);
   return (uint16_t)(u >> 16);
 }
 
 inline float round_bf16_f32(float v) {
-  uint32_t u = (uint32_t)f32_to_bf16_bits(v) << 16;
-  memcpy(&v, &u, 4);
-  return v;
+  return std::bit_cast<float>((uint32_t)f32_to_bf16_bits(v) << 16);
 }
 
 void bf16_to_f32_array(const uint16_t* src, float* dst, size_t n) {
   for (size_t i = 0; i < n; i++) {
-    uint32_t u = (uint32_t)src[i] << 16;
-    memcpy(&dst[i], &u, 4);
+    dst[i] = std::bit_cast<float>((uint32_t)src[i] << 16);
   }
 }
 
@@ -322,89 +319,6 @@ bool check_image_source_complete(CGImageSourceRef src, const uint8_t* bytes, siz
     return true;
   }
   return true;
-}
-
-bool base64_decode(std::string_view in, std::vector<uint8_t>& out, size_t max_out_bytes,
-                   bool* over_budget = nullptr) {
-  static const int8_t kLut[256] = {
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-2,-2,-1,-1,-2,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -2,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,62,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-3,-1,-1,
-      -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,63,
-      -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
-  if (over_budget) *over_budget = false;
-  out.clear();
-  const size_t est_bytes = (in.size() / 4) * 3 + 3;
-  out.reserve(std::min(est_bytes, max_out_bytes));
-  uint32_t val = 0;
-  int quantum = 0;
-  int pad = 0;
-  for (unsigned char c : in) {
-    int8_t d = kLut[c];
-    if (d == -2) continue;  // whitespace
-    if (d == -3) {          // '=' padding
-      pad++;
-      if (pad > 2) {
-        out.clear();
-        return false;
-      }
-      continue;
-    }
-    if (d < 0 || pad > 0) {
-      out.clear();
-      return false;
-    }
-    val = (val << 6) | (uint32_t)d;
-    quantum++;
-    if (quantum == 4) {
-      if (out.size() + 3 > max_out_bytes) {
-        out.clear();
-        if (over_budget) *over_budget = true;
-        return false;
-      }
-      out.push_back((uint8_t)((val >> 16) & 0xFFu));
-      out.push_back((uint8_t)((val >> 8) & 0xFFu));
-      out.push_back((uint8_t)(val & 0xFFu));
-      val = 0;
-      quantum = 0;
-    }
-  }
-  if (quantum == 0) {
-    if (pad != 0) {
-      out.clear();
-      return false;
-    }
-  } else if (quantum == 1) {
-    out.clear();
-    return false;
-  } else if (quantum == 2) {
-    if ((pad != 0 && pad != 2) || (val & 0x0Fu) != 0) {
-      out.clear();
-      return false;
-    }
-    if (out.size() + 1 > max_out_bytes) {
-      out.clear();
-      if (over_budget) *over_budget = true;
-      return false;
-    }
-    out.push_back((uint8_t)((val >> 4) & 0xFFu));
-  } else if (quantum == 3) {
-    if ((pad != 0 && pad != 1) || (val & 0x03u) != 0) {
-      out.clear();
-      return false;
-    }
-    if (out.size() + 2 > max_out_bytes) {
-      out.clear();
-      if (over_budget) *over_budget = true;
-      return false;
-    }
-    out.push_back((uint8_t)((val >> 10) & 0xFFu));
-    out.push_back((uint8_t)((val >> 2) & 0xFFu));
-  }
-  return !out.empty();
 }
 
 // Pillow-compatible Catmull-Rom bicubic filter (a = -0.5)
@@ -1841,7 +1755,7 @@ bool VisionEncoder::prepare_json_block(const json::Value& block, bool allow_loca
 
       std::vector<uint8_t> raw;
       bool b64_over = false;
-      if (!base64_decode(payload, raw, limits_.max_image_bytes, &b64_over)) {
+      if (!ms::decode_base64_bounded(payload, raw, limits_.max_image_bytes, &b64_over)) {
         if (b64_over) {
           if (over_budget) *over_budget = true;
           if (err) {

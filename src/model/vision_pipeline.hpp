@@ -52,7 +52,6 @@ class VisionPixelBudget {
   explicit VisionPixelBudget(uint64_t max_request_pixels)
       : max_pixels_(max_request_pixels), remaining_(max_request_pixels) {}
 
-  uint64_t max_pixels() const { return max_pixels_; }
   uint64_t remaining() const { return remaining_; }
 
   bool can_fit(uint64_t pixels, std::string* err = nullptr, bool* over_budget = nullptr) const;

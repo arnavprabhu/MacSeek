@@ -12,9 +12,11 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -574,9 +576,126 @@ void test_producer_exception_safety() {
   printf("test_vision_pipeline: producer thread exception safety (bad_alloc, runtime_error, unknown) OK\n");
 }
 
+void test_hash128_bytes() {
+  // 1. Empty and null inputs: safe against nullptr, deterministic, and VisionHashKey zero-hash contract.
+  {
+    const uint8_t dummy = 0x42;
+    uint64_t lo_null = 0, hi_null = 0;
+    uint64_t lo_empty = 0, hi_empty = 0;
+    hash128_bytes(nullptr, 0, lo_null, hi_null);
+    hash128_bytes(&dummy, 0, lo_empty, hi_empty);
+    CHECK(lo_null == lo_empty && hi_null == hi_empty);
+    CHECK(lo_null != hi_null);
+
+    uint64_t lo_null_nonzero = 0, hi_null_nonzero = 0;
+    hash128_bytes(nullptr, 32, lo_null_nonzero, hi_null_nonzero);
+    CHECK(lo_null_nonzero != hi_null_nonzero);
+
+    const VisionHashKey k_null = make_vision_hash_key(nullptr, 0);
+    const VisionHashKey k_empty = make_vision_hash_key(&dummy, 0);
+    const VisionHashKey k_null_len = make_vision_hash_key(nullptr, 16);
+    CHECK(k_null.lo == 0 && k_null.hi == 0 && k_null.len == 0 && !k_null.valid());
+    CHECK(k_empty.lo == 0 && k_empty.hi == 0 && k_empty.len == 0 && !k_empty.valid());
+    CHECK(k_null_len.lo == 0 && k_null_len.hi == 0 && k_null_len.len == 16);
+  }
+
+  // 2. Determinism across repeated calls.
+  {
+    std::vector<uint8_t> buf(137);
+    for (size_t i = 0; i < buf.size(); ++i) buf[i] = static_cast<uint8_t>((i * 73 + 19) & 0xFFu);
+    uint64_t lo1 = 0, hi1 = 0, lo2 = 0, hi2 = 0;
+    hash128_bytes(buf.data(), buf.size(), lo1, hi1);
+    hash128_bytes(buf.data(), buf.size(), lo2, hi2);
+    CHECK(lo1 == lo2 && hi1 == hi2 && lo1 != hi1);
+  }
+
+  // 3. Unaligned buffers (offsets 1..7) produce identical digests to aligned buffers.
+  {
+    const size_t lengths[] = {1, 7, 8, 15, 16, 24, 31, 32, 33, 63, 64, 95, 100};
+    std::vector<uint8_t> storage(128, 0xAA);
+    for (size_t len : lengths) {
+      std::vector<uint8_t> payload(len);
+      for (size_t i = 0; i < len; ++i) payload[i] = static_cast<uint8_t>((i * 37 + len) & 0xFFu);
+
+      uint64_t ref_lo = 0, ref_hi = 0;
+      std::memcpy(storage.data(), payload.data(), len);
+      hash128_bytes(storage.data(), len, ref_lo, ref_hi);
+
+      for (size_t off = 1; off < 8; ++off) {
+        std::fill(storage.begin(), storage.end(), 0x55);
+        std::memcpy(storage.data() + off, payload.data(), len);
+        uint64_t lo = 0, hi = 0;
+        hash128_bytes(storage.data() + off, len, lo, hi);
+        CHECK(lo == ref_lo && hi == ref_hi);
+      }
+    }
+  }
+
+  // 4. Lengths 0..128 bytes: distinct digests for zero-filled and patterned prefixes.
+  {
+    std::vector<uint8_t> zeros(128, 0);
+    std::vector<uint8_t> pattern(128);
+    for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = static_cast<uint8_t>((i * 29 + 3) & 0xFFu);
+
+    std::set<std::pair<uint64_t, uint64_t>> zero_digests;
+    std::set<std::pair<uint64_t, uint64_t>> pat_digests;
+    for (size_t len = 0; len <= 128; ++len) {
+      uint64_t zlo = 0, zhi = 0;
+      hash128_bytes(zeros.data(), len, zlo, zhi);
+      CHECK(zlo != zhi);
+      CHECK(zero_digests.insert({zlo, zhi}).second);
+
+      uint64_t plo = 0, phi = 0;
+      hash128_bytes(pattern.data(), len, plo, phi);
+      CHECK(plo != phi);
+      CHECK(pat_digests.insert({plo, phi}).second);
+    }
+  }
+
+  // 5. Distinct out_lo and out_hi digests across boundary lengths (0, 1, 7, 8, 31, 32, 33, 64).
+  {
+    const size_t boundaries[] = {0, 1, 7, 8, 31, 32, 33, 64};
+    std::vector<uint8_t> zeros(64, 0);
+    std::set<uint64_t> seen_lo;
+    std::set<uint64_t> seen_hi;
+    for (size_t len : boundaries) {
+      uint64_t lo = 0, hi = 0;
+      hash128_bytes(zeros.data(), len, lo, hi);
+      CHECK(lo != hi);
+      CHECK(seen_lo.insert(lo).second);
+      CHECK(seen_hi.insert(hi).second);
+    }
+  }
+
+  // 6. Single-bit flips in every 8-byte lane and every tail byte change both out_lo and out_hi.
+  {
+    const size_t test_lens[] = {63, 64};
+    for (size_t len : test_lens) {
+      std::vector<uint8_t> buf(len);
+      for (size_t i = 0; i < len; ++i) buf[i] = static_cast<uint8_t>((i * 53 + 11) & 0xFFu);
+
+      uint64_t base_lo = 0, base_hi = 0;
+      hash128_bytes(buf.data(), buf.size(), base_lo, base_hi);
+
+      for (size_t pos = 0; pos < len; ++pos) {
+        for (int bit = 0; bit < 8; ++bit) {
+          buf[pos] ^= static_cast<uint8_t>(1u << bit);
+          uint64_t lo = 0, hi = 0;
+          hash128_bytes(buf.data(), buf.size(), lo, hi);
+          CHECK(lo != base_lo && hi != base_hi);
+          buf[pos] ^= static_cast<uint8_t>(1u << bit);
+        }
+      }
+    }
+  }
+
+  printf("test_vision_pipeline: hash128_bytes wide-hash regression tests OK\n");
+}
+
 }  // namespace
 
 int main() {
+  test_hash128_bytes();
   test_single_image_inline_fast_path();
   test_producer_consumer_overlap();
   test_bounded_lookahead_backpressure(1);

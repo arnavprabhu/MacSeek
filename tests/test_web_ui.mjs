@@ -3772,7 +3772,7 @@ test("streaming freezes completed markdown blocks with stable DOM identity and f
   const headingNode = contentSlot.children[0];
   const paraNode = contentSlot.children[1];
   const tailNode = contentSlot.querySelector(".slot-content-tail");
-  assert.equal(headingNode.tagName, "H1");
+  assert.equal(headingNode.tagName, "H3");
   assert.equal(paraNode.tagName, "P");
   assert.ok(tailNode, "Expected .slot-content-tail during live streaming");
 
@@ -3820,7 +3820,7 @@ test("incremental streaming resets cleanly on prefix rewrite or content clear", 
 
   a.content = "# Original\nBody\n\nTail";
   h.api.patchActiveMessage();
-  assert.equal(contentSlot.children[0].tagName, "H1");
+  assert.equal(contentSlot.children[0].tagName, "H3");
 
   // Non-monotonic prefix replacement must reset committed blocks and re-render accurately.
   a.content = "## Replaced\nNew body";
@@ -4632,11 +4632,38 @@ test("@media (forced-colors: active) styles overflow budget bar, invalid banners
     /\.tools-bar\.invalid\s+button\s*\{[^}]*forced-color-adjust:\s*none;[^}]*background:\s*Highlight;[^}]*color:\s*HighlightText;[^}]*border-color:\s*HighlightText;/,
   );
 
+  // Active header buttons (expanded, pressed, confirm) must keep system colors on hover and focus.
+  assert.match(
+    fcBlock,
+    /header\s+\.acts\s+button\[data-confirm="true"\][\s\S]*?header\s+\.acts\s+button\[aria-expanded="true"\]:not\(:disabled\):hover[\s\S]*?header\s+\.acts\s+button\[aria-pressed="true"\]:not\(:disabled\):hover[\s\S]*?header\s+\.acts\s+button\[data-confirm="true"\]:not\(:disabled\):hover[\s\S]*?forced-color-adjust:\s*none;[^}]*background:\s*Highlight;[^}]*color:\s*HighlightText;/,
+  );
+  assert.match(
+    fcBlock,
+    /header\s+\.acts\s+button\[data-confirm="true"\]:focus-visible[\s\S]*?header\s+\.acts\s+button\[aria-expanded="true"\]:not\(:disabled\):hover:focus-visible[\s\S]*?header\s+\.acts\s+button\[aria-pressed="true"\]:not\(:disabled\):hover:focus-visible[\s\S]*?header\s+\.acts\s+button\[data-confirm="true"\]:not\(:disabled\):hover:focus-visible[\s\S]*?outline:\s*2px solid HighlightText;/,
+  );
+
+  // Composer error/notice banners and their dismiss buttons must use system colors.
+  assert.match(
+    fcBlock,
+    /#attach-err\s*,[\s\S]*?#text-attach-notice\s*,[\s\S]*?\.composer-err\s*,[\s\S]*?forced-color-adjust:\s*none;[^}]*background:\s*Highlight;[^}]*color:\s*HighlightText;[^}]*border-left:\s*4px solid Highlight;/,
+  );
+  assert.match(
+    fcBlock,
+    /#attach-err\s+button\s*,[\s\S]*?\.tools-bar\.invalid\s+button\s*\{[^}]*forced-color-adjust:\s*none;[^}]*background:\s*Highlight;[^}]*color:\s*HighlightText;[^}]*border-color:\s*HighlightText;/,
+  );
+  assert.match(
+    fcBlock,
+    /#attach-err\s+button:hover\s*,[\s\S]*?\.tools-bar\.invalid\s+button:hover\s*\{[^}]*forced-color-adjust:\s*none;[^}]*background:\s*Canvas;[^}]*color:\s*CanvasText;[^}]*border-color:\s*CanvasText;/,
+  );
+
   // Missing focus and focus-visible selectors must be present in forced-colors mode.
   assert.match(fcBlock, /\.tc-input:focus\s*\{[^}]*outline:\s*2px solid Highlight;/);
   assert.match(fcBlock, /\.tools-bar\s+button:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /\.tools-bar\.invalid\s+button:hover:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /#attach-err\s+button:hover:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
   assert.match(fcBlock, /\.tc-btn:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
   assert.match(fcBlock, /\.tc-input:focus-visible\s*,[\s\S]*?outline:\s*2px solid Highlight;/);
+  assert.match(fcBlock, /#attach-err\s+button:focus-visible\s*,[\s\S]*?#text-attach-notice\s+button:focus-visible\s*,[\s\S]*?\.tools-bar\.invalid\s+button:focus-visible\s*\{[^}]*outline:\s*2px solid HighlightText;/);
   assert.match(fcBlock, /\.tools-bar\.invalid\s+button:focus-visible\s*\{[^}]*outline:\s*2px solid HighlightText;/);
 });
 
@@ -4857,7 +4884,7 @@ test("sidebar CSS uses fluid reflow and rem-bounded tracks for 200% text scaling
 
   // Requirement 1: desktop .tabs button expands vertically instead of fixed 36px height
   const tabsBtn = rule(".tabs button");
-  assert.match(tabsBtn, /min-height:\s*36px/);
+  assert.match(tabsBtn, /min-height:\s*max\(36px,\s*var\(--target-min\)\)/);
   assert.doesNotMatch(tabsBtn, /(^|[;\s])height:\s*36px/);
   assert.match(tabsBtn, /padding:\s*[^;]*[1-9]/);
 
@@ -5435,6 +5462,11 @@ test("web/index.html enforces global --target-min CSS tokens for buttons across 
   assert.ok(tileRmMatch, "Expected .tile-rm CSS rule");
   assert.ok(tileRmMatch[0].includes("min-width: var(--target-min)") && tileRmMatch[0].includes("min-height: var(--target-min)"));
   assert.doesNotMatch(tileRmMatch[0], /\b(?:width|height):\s*20px\b/, ".tile-rm must not hardcode 20px dimensions");
+
+  // .tabs button respects --target-min floor while keeping 36px desktop minimum
+  const tabsBtnMatch = css.match(/\.tabs\s+button\s*\{[^}]*\}/);
+  assert.ok(tabsBtnMatch, "Expected .tabs button CSS rule");
+  assert.match(tabsBtnMatch[0], /min-height:\s*max\(36px,\s*var\(--target-min\)\)/, ".tabs button should use var(--target-min) floor");
 
   // Coarse-pointer / narrow viewport media query overrides --target-min to 44px and keeps only non-button controls in allowlist
   const coarseMatch = css.match(/@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{([\s\S]*?)\n\}/);
