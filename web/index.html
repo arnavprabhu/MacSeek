@@ -2963,7 +2963,7 @@ function md(src, depth = 0) {
     }
     if (/^\s*$/.test(l)) { i++; continue; }
     const h = l.match(headingRe);
-    if (h) { out.push(`<h${h[1].length}>${inline(esc(h[2]))}</h${h[1].length}>`); i++; continue; }
+    if (h) { const level = Math.min(6, h[1].length + 2); out.push(`<h${level}>${inline(esc(h[2]))}</h${level}>`); i++; continue; }
     if (hrRe.test(l)) { out.push("<hr>"); i++; continue; }
     if (listItemRe.test(l)) {
       const stack = [];
