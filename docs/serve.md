@@ -118,8 +118,8 @@ Returns live engine state as JSON (`{}` on backends without live telemetry, such
 - **`engram`** (present when Engram fetcher is active): `requests`, `rows`, `unique`, `cache_hits`, `hit_rate`, `reads`,
   `bytes_read`, `fetch_ms`.
 - **`memory`** (present when model is loaded; sampled at most once per second): `total`, `available`, `wired`,
-  `compressed`, `swap_used`, `swap_total`, `self_rss`, `self_footprint`, `pressure` (bool), `swap_delta`,
-  `compressed_delta`.
+  `compressed`, `swap_used`, `swap_total`, `self_rss`, `self_footprint`, `pressure` (bool), `pressure_reasons`
+  (array of active triggers: `"swap"`, `"compressed"`, `"model"`), `swap_delta`, `compressed_delta`.
 
 ## HTTP hardening, auth, CORS, and error codes
 

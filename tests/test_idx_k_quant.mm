@@ -4,6 +4,7 @@
 //      verifying that normalized Q8_0 indexer.attn_k retrieves implanted high-salience "needle" tokens outside the
 //      128-token sliding window and matches reference BF16 top-512 selection.
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -28,17 +29,13 @@ using namespace ms;
 namespace {
 
 uint16_t f32_to_bf16(float f) {
-  uint32_t u = 0;
-  memcpy(&u, &f, 4);
+  uint32_t u = std::bit_cast<uint32_t>(f);
   if ((u & 0x7FFFFFFFu) <= 0x7F800000u) u += 0x7FFFu + ((u >> 16) & 1u);
   return (uint16_t)(u >> 16);
 }
 
 float bf16_to_f32(uint16_t b) {
-  uint32_t u = (uint32_t)b << 16;
-  float f = 0.f;
-  memcpy(&f, &u, 4);
-  return f;
+  return std::bit_cast<float>((uint32_t)b << 16);
 }
 
 void quantize_q8_0_row(const float* src, uint8_t* dst, int cols) {
