@@ -436,7 +436,7 @@ form#composer.dragover { outline: 2px solid var(--ink); outline-offset: -4px; ba
 aside { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
 .tabs { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); border-bottom: var(--rule); flex-shrink: 0; }
 .tabs button { border: none; border-right: var(--hair); background: var(--paper); color: var(--ink);
-  min-height: 36px; padding: 6px 8px; cursor: pointer; font-size: var(--fs-sm); font-weight: 500;
+  min-height: max(36px, var(--target-min)); padding: 6px 8px; cursor: pointer; font-size: var(--fs-sm); font-weight: 500;
   text-transform: uppercase; letter-spacing: .12em; min-width: 0; overflow-wrap: anywhere; }
 .tabs button:last-child { border-right: none; }
 .tabs button:not([aria-selected="true"]):hover { background: var(--code-bg); }

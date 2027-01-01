@@ -4857,7 +4857,7 @@ test("sidebar CSS uses fluid reflow and rem-bounded tracks for 200% text scaling
 
   // Requirement 1: desktop .tabs button expands vertically instead of fixed 36px height
   const tabsBtn = rule(".tabs button");
-  assert.match(tabsBtn, /min-height:\s*36px/);
+  assert.match(tabsBtn, /min-height:\s*max\(36px,\s*var\(--target-min\)\)/);
   assert.doesNotMatch(tabsBtn, /(^|[;\s])height:\s*36px/);
   assert.match(tabsBtn, /padding:\s*[^;]*[1-9]/);
 
@@ -5435,6 +5435,11 @@ test("web/index.html enforces global --target-min CSS tokens for buttons across 
   assert.ok(tileRmMatch, "Expected .tile-rm CSS rule");
   assert.ok(tileRmMatch[0].includes("min-width: var(--target-min)") && tileRmMatch[0].includes("min-height: var(--target-min)"));
   assert.doesNotMatch(tileRmMatch[0], /\b(?:width|height):\s*20px\b/, ".tile-rm must not hardcode 20px dimensions");
+
+  // .tabs button respects --target-min floor while keeping 36px desktop minimum
+  const tabsBtnMatch = css.match(/\.tabs\s+button\s*\{[^}]*\}/);
+  assert.ok(tabsBtnMatch, "Expected .tabs button CSS rule");
+  assert.match(tabsBtnMatch[0], /min-height:\s*max\(36px,\s*var\(--target-min\)\)/, ".tabs button should use var(--target-min) floor");
 
   // Coarse-pointer / narrow viewport media query overrides --target-min to 44px and keeps only non-button controls in allowlist
   const coarseMatch = css.match(/@media\s*\(pointer:\s*coarse\),\s*\(max-width:\s*860px\)\s*\{([\s\S]*?)\n\}/);
