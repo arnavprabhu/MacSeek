@@ -13,8 +13,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install Playwright for responsive web UI test
+        run: |
+          VENV_DIR="${RUNNER_TEMP:-/tmp}/playwright-venv"
+          python3 -m venv "$VENV_DIR"
+          "$VENV_DIR/bin/python" -m pip install --disable-pip-version-check playwright
+          if [ ! -x /usr/bin/google-chrome ]; then
+            "$VENV_DIR/bin/python" -m playwright install --with-deps chromium
+          fi
+          echo "$VENV_DIR/bin" >> "$GITHUB_PATH"
+
       - name: Configure CMake (MACSEEK_BUILD_METAL=OFF)
-        run: cmake -S . -B build-cpu -DMACSEEK_BUILD_METAL=OFF -DMACSEEK_REQUIRE_NODE_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build-cpu -DMACSEEK_BUILD_METAL=OFF -DMACSEEK_REQUIRE_NODE_TESTS=ON -DMACSEEK_REQUIRE_PLAYWRIGHT_TESTS=ON -DCMAKE_BUILD_TYPE=Release
 
       - name: Build macseek_core and CPU tests
         run: cmake --build build-cpu --parallel

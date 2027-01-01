@@ -13,7 +13,6 @@ struct MemStatus {
   uint64_t inactive = 0;       // inactive (mostly clean file cache; reclaimable)
   uint64_t speculative = 0;    // speculative read-ahead pages (reclaimable)
   uint64_t purgeable = 0;      // purgeable (reclaimable)
-  uint64_t file_backed = 0;    // external (file-backed) pages: page cache incl. active
   uint64_t active = 0, wired = 0, compressed = 0;   // compressed = bytes occupied by the compressor
   uint64_t swap_total = 0, swap_used = 0;
   uint64_t available = 0;      // free + inactive + speculative + purgeable (what we can take without swapping)
