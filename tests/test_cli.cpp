@@ -1,7 +1,10 @@
 // Non-GPU unit tests for the shared CLI table, parser, help renderer, serve env forwarding, and doc parity.
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <string>
@@ -391,6 +394,150 @@ static void test_doc_parity() {
   }
 }
 
+static void test_numeric_parsers() {
+  std::string err;
+
+  // parse_int: valid values and boundaries.
+  {
+    int v = -999;
+    CHECK(cli::parse_int("0", v, 0, 65535, &err));
+    CHECK_EQ(v, 0);
+    CHECK(cli::parse_int("8080", v, 0, 65535, &err));
+    CHECK_EQ(v, 8080);
+    CHECK(cli::parse_int("65535", v, 0, 65535, &err));
+    CHECK_EQ(v, 65535);
+    CHECK(cli::parse_int("-42", v, -100, 100, &err));
+    CHECK_EQ(v, -42);
+    CHECK(cli::parse_int("2147483647", v));
+    CHECK_EQ(v, std::numeric_limits<int>::max());
+    CHECK(cli::parse_int("-2147483648", v));
+    CHECK_EQ(v, std::numeric_limits<int>::min());
+  }
+
+  // parse_int: malformed, out-of-range, and overflow values.
+  {
+    int v = 12345;
+    for (const char* bad : {"", "abc", "12abc", " 10", "10 ", "+10", "10.5", "-"}) {
+      err.clear();
+      CHECK(!cli::parse_int(bad, v, 0, 65535, &err));
+      CHECK_EQ(v, 12345);
+      CHECK(!err.empty());
+    }
+    for (const char* oor : {"-1", "65536", "65616", "2147483648", "-2147483649", "99999999999999999999"}) {
+      err.clear();
+      CHECK(!cli::parse_int(oor, v, 0, 65535, &err));
+      CHECK_EQ(v, 12345);
+      CHECK(!err.empty());
+    }
+    // --max-tokens > 0 bound.
+    CHECK(!cli::parse_int("0", v, 1, std::numeric_limits<int>::max(), &err));
+    CHECK(!cli::parse_int("-5", v, 1, std::numeric_limits<int>::max(), &err));
+    CHECK(cli::parse_int("1", v, 1, std::numeric_limits<int>::max(), &err));
+    CHECK_EQ(v, 1);
+  }
+
+  // parse_opt_int: defaults and error context.
+  {
+    const auto* serve = cli::find_command("serve");
+    CHECK(serve != nullptr);
+    if (serve) {
+      auto a_def = cli::parse_args(*serve, {});
+      int port = -1;
+      CHECK(cli::parse_opt_int(a_def, "--port", 8080, port, 0, 65535, &err));
+      CHECK_EQ(port, 8080);
+
+      auto a_zero = cli::parse_args(*serve, {"--port", "0", "--max-tokens", "256"});
+      CHECK(cli::parse_opt_int(a_zero, "--port", 8080, port, 0, 65535, &err));
+      CHECK_EQ(port, 0);
+      int max_tok = 0;
+      CHECK(cli::parse_opt_int(a_zero, "--max-tokens", 1024, max_tok, 1, std::numeric_limits<int>::max(), &err));
+      CHECK_EQ(max_tok, 256);
+
+      auto a_bad = cli::parse_args(*serve, {"--port", "65616", "--max-tokens", "0"});
+      err.clear();
+      CHECK(!cli::parse_opt_int(a_bad, "--port", 8080, port, 0, 65535, &err));
+      CHECK(contains(err, "--port"));
+      err.clear();
+      CHECK(!cli::parse_opt_int(a_bad, "--max-tokens", 1024, max_tok, 1, std::numeric_limits<int>::max(), &err));
+      CHECK(contains(err, "--max-tokens"));
+    }
+  }
+
+  // parse_float and parse_opt_float: finite range checks.
+  {
+    float f = -1.f;
+    CHECK(cli::parse_float("0", f, 0.f, std::numeric_limits<float>::max(), &err));
+    CHECK_EQ(f, 0.f);
+    CHECK(cli::parse_float("0.75", f, 0.f, std::numeric_limits<float>::max(), &err));
+    CHECK(std::fabs(f - 0.75f) < 1e-6f);
+    CHECK(cli::parse_float("1e-2", f, 0.f, std::numeric_limits<float>::max(), &err));
+    CHECK(std::fabs(f - 0.01f) < 1e-6f);
+
+    float prev = f;
+    for (const char* bad : {"", "abc", "0.5x", " 0.5", "0.5 ", "-", "nan", "NaN", "-nan", "inf", "-inf",
+                            "Infinity", "1e50", "-0.1"}) {
+      err.clear();
+      CHECK(!cli::parse_float(bad, f, 0.f, std::numeric_limits<float>::max(), &err));
+      CHECK_EQ(f, prev);
+      CHECK(!err.empty());
+    }
+
+    const auto* gen = cli::find_command("gen");
+    CHECK(gen != nullptr);
+    if (gen) {
+      auto a_def = cli::parse_args(*gen, {"-p", "hi"});
+      float temp = 1.f;
+      CHECK(cli::parse_opt_float(a_def, "--temp", 0.f, temp, 0.f, std::numeric_limits<float>::max(), &err));
+      CHECK_EQ(temp, 0.f);
+
+      auto a_bad = cli::parse_args(*gen, {"-p", "hi", "--temp", "nan"});
+      err.clear();
+      CHECK(!cli::parse_opt_float(a_bad, "--temp", 0.f, temp, 0.f, std::numeric_limits<float>::max(), &err));
+      CHECK(contains(err, "--temp"));
+    }
+  }
+
+  // parse_token_ids: bare hyphens, repeated hyphens, non-numeric text, valid negatives, extremes, overflow.
+  {
+    std::vector<int32_t> ids;
+    for (const char* hyphens : {"-", "--", "- -", "---", "foo-bar - baz"}) {
+      err.clear();
+      CHECK(cli::parse_token_ids(hyphens, ids, &err));
+      CHECK(ids.empty());
+    }
+
+    CHECK(cli::parse_token_ids("[10, -1, 20]", ids, &err));
+    CHECK_EQ(ids.size(), static_cast<size_t>(3));
+    if (ids.size() == 3) {
+      CHECK_EQ(ids[0], 10);
+      CHECK_EQ(ids[1], -1);
+      CHECK_EQ(ids[2], 20);
+    }
+
+    CHECK(cli::parse_token_ids("foo-bar 42 --7 - - 0 baz", ids, &err));
+    CHECK_EQ(ids.size(), static_cast<size_t>(3));
+    if (ids.size() == 3) {
+      CHECK_EQ(ids[0], 42);
+      CHECK_EQ(ids[1], -7);
+      CHECK_EQ(ids[2], 0);
+    }
+
+    CHECK(cli::parse_token_ids("2147483647 -2147483648", ids, &err));
+    CHECK_EQ(ids.size(), static_cast<size_t>(2));
+    if (ids.size() == 2) {
+      CHECK_EQ(ids[0], std::numeric_limits<int32_t>::max());
+      CHECK_EQ(ids[1], std::numeric_limits<int32_t>::min());
+    }
+
+    for (const char* ovf : {"2147483648", "-2147483649", "99999999999999999999999999", "1 2147483648 2"}) {
+      err.clear();
+      CHECK(!cli::parse_token_ids(ovf, ids, &err));
+      CHECK(ids.empty());
+      CHECK(!err.empty());
+    }
+  }
+}
+
 int main() {
   test_command_table_completeness();
   test_serve_flag_binding_and_env();
@@ -398,6 +545,7 @@ int main() {
   test_parse_errors();
   test_help_rendering();
   test_doc_parity();
+  test_numeric_parsers();
   printf("test_cli: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

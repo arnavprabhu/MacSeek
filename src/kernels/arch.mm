@@ -231,44 +231,6 @@ void encode_router_topk_vl(Enc& e, Buffer logits, Buffer bias, Buffer bias_vl, B
   e.dispatch_groups((n + 3) / 4, 1, 1, 128);
 }
 
-RouteLists RouteLists::create(int max_tokens) {
-  auto& d = Device::get();
-  RouteLists L;
-  L.max_tokens = max_tokens;
-  size_t ne = (size_t)max_tokens * kTopK;
-  L.counts = d.alloc(kExperts * 4, "arch.route.counts");
-  L.offsets = d.alloc((kExperts + 1) * 4, "arch.route.offsets");
-  L.entry = d.alloc(ne * 4, "arch.route.entry");
-  L.tok = d.alloc(ne * 4, "arch.route.tok");
-  L.w = d.alloc(ne * 4, "arch.route.w");
-  L.slot_of = d.alloc(ne * 4, "arch.route.slot_of");
-  return L;
-}
-
-void encode_route_lists(Enc& e, Buffer ids, Buffer w, int n, const RouteLists& L) {
-  ARCH_PSO(p_count, "arch_route_count");
-  ARCH_PSO(p_scatter, "arch_route_scatter");
-  if (n > L.max_tokens) { fprintf(stderr, "arch: route_lists n=%d > max %d\n", n, L.max_tokens); abort(); }
-  RouterParams P{(uint32_t)n, 0, kRouteScale, 0};
-  e.set_pipeline(p_count);
-  e.set_buffer(0, ids);
-  e.set_buffer(1, L.counts);
-  e.set_value(2, P);
-  e.dispatch_groups(kExperts / 8, 1, 1, 256);
-  e.barrier();
-  e.set_pipeline(p_scatter);
-  e.set_buffer(0, ids);
-  e.set_buffer(1, w);
-  e.set_buffer(2, L.counts);
-  e.set_buffer(3, L.offsets);
-  e.set_buffer(4, L.entry);
-  e.set_buffer(5, L.tok);
-  e.set_buffer(6, L.w);
-  e.set_buffer(7, L.slot_of);
-  e.set_value(8, P);
-  e.dispatch_groups(kExperts / 8, 1, 1, 256);
-}
-
 void encode_engram_gate(Enc& e, Buffer h, Buffer kv, Buffer w, int n, const Scratch& s, Buffer gate_out, Buffer vl_mask) {
   ARCH_PSO(p, "arch_engram_gate");
   if (!gate_out && n > s.max_tokens) { fprintf(stderr, "arch: engram n=%d > scratch\n", n); abort(); }
@@ -314,10 +276,6 @@ void encode_engram_rows(Enc& e, int gtype, Buffer src, uint32_t row_stride, Buff
   }
 }
 
-void encode_iq4nl_rows(Enc& e, Buffer src, uint32_t row_stride, Buffer dst, int n_rows) {
-  encode_engram_rows(e, 20, src, row_stride, dst, n_rows);
-}
-
 void encode_embed(Enc& e, int gtype, Buffer rows, uint32_t row_stride, Buffer h, int n, int copies) {
   ARCH_PSO(p_q6k, "arch_embed_q6k");
   ARCH_PSO(p_q5k, "arch_embed_q5k");
@@ -338,10 +296,6 @@ void encode_embed(Enc& e, int gtype, Buffer rows, uint32_t row_stride, Buffer h,
     fprintf(stderr, "arch: unsupported token_embd type %d\n", gtype);
     abort();
   }
-}
-
-void encode_embed_q6k(Enc& e, Buffer rows, uint32_t row_stride, Buffer h, int n, int copies) {
-  encode_embed(e, 14, rows, row_stride, h, n, copies);
 }
 
 void encode_vl_embed(Enc& e, Buffer h, Buffer vl_emb, Buffer vl_pos, int n_vl, int copies) {
@@ -392,38 +346,6 @@ void encode_topk(Enc& e, Buffer logits, int rows, int V, int k, float temperatur
   e.set_buffer(7, s.counters.sub((kCounterRows + s.max_rows) * 4, (size_t)s.max_rows * 4));
   e.set_value(8, P);
   e.dispatch_groups(G, rows, 1, kSampleT);
-}
-
-void encode_log_softmax(Enc& e, Buffer in, Buffer out, int rows, int V) {
-  ARCH_PSO(p, "arch_log_softmax");
-  uint32_t v = V;
-  e.set_pipeline(p);
-  e.set_buffer(0, in);
-  e.set_buffer(1, out);
-  e.set_value(2, v);
-  e.dispatch_groups(rows, 1, 1, 1024);
-}
-
-uint32_t sample_top_p(const float* vals, const uint32_t* ids, int k, float lse, float temperature, float top_p,
-                      double u) {
-  if (temperature <= 0.0f || k <= 1) return ids[0];
-  const double inv_t = 1.0 / temperature;
-  double probs[kSampleK];
-  double cum = 0.0;
-  int keep = k;
-  for (int i = 0; i < k; i++) {
-    probs[i] = std::exp((double)vals[i] * inv_t - (double)lse);
-    cum += probs[i];
-    if (cum >= top_p) { keep = i + 1; break; }
-  }
-  double tot = 0.0;
-  for (int i = 0; i < keep; i++) tot += probs[i];
-  double target = u * tot, acc = 0.0;
-  for (int i = 0; i < keep; i++) {
-    acc += probs[i];
-    if (target < acc) return ids[i];
-  }
-  return ids[keep - 1];
 }
 
 void encode_rmsnorm(Enc& e, Buffer x, Buffer w, Buffer y, int rows, int dim, float eps, int in_stride,

@@ -4,6 +4,7 @@
 //   prefill: one 2048-token chunk at depth 200K, per-component ms and achieved indexer TFLOP/s
 // Synthetic state (random caches); never loads the model.
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -18,8 +19,7 @@ namespace A = ms::attn;
 static uint64_t rs = 88172645463325252ull;
 static inline uint32_t xr() { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return (uint32_t)rs; }
 static uint16_t rh() {  // random half in about [-2, 2]
-  _Float16 h = (_Float16)(((int)(xr() & 0xFFFF) - 32768) / 16384.0f);
-  uint16_t u; memcpy(&u, &h, 2); return u;
+  return std::bit_cast<uint16_t>(static_cast<_Float16>(((int)(xr() & 0xFFFF) - 32768) / 16384.0f));
 }
 static void fill_f32(Buffer b, float sd) { float* p = (float*)b.cpu(); for (size_t i = 0; i < b.size / 4; i++) p[i] = sd * (((int)(xr() & 0xFFFF) - 32768) / 32768.0f); }
 
