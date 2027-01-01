@@ -1506,7 +1506,6 @@ void Server::stop() {
       int fd = pending_fds_.front();
       pending_fds_.pop_front();
       active_fds_.erase(fd);
-      active_--;
       ::close(fd);
     }
   }
@@ -1552,7 +1551,6 @@ void Server::close_client_fd(int fd) {
   {
     std::lock_guard<std::mutex> plk(pool_mu_);
     active_fds_.erase(fd);
-    active_--;
   }
   ::close(fd);
 }
@@ -1702,7 +1700,6 @@ void Server::accept_loop() {
         if (!stopping_.load(std::memory_order_relaxed) && (int)active_fds_.size() < max_conns_) {
           active_fds_.insert(fd);
           pending_fds_.push_back(fd);
-          active_++;
           accepted = true;
         }
       }
