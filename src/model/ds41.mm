@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <sys/stat.h>
 #include <thread>
 #include <type_traits>
 
@@ -3050,6 +3051,37 @@ bool restore_state(const MemState& st, attn::State& ast, EngramHasher::State& hs
 
 bool Model::save_state(const std::string& path) const {
   return save_state_file(path, cfg_, p_->ast, hasher_->state(), pos_);
+}
+
+uint64_t Model::weights_fingerprint() const {
+  Fnv1a64 h;
+  const uint64_t cfg_fp = state_config_fingerprint(cfg_);
+  h.update_val<uint64_t>(cfg_fp);
+  static constexpr char kDomain[] = "macseek-model-files-v1";
+  h.update(kDomain, sizeof(kDomain) - 1);
+  auto add_file = [&](const std::string& p) {
+    h.update_val<uint64_t>((uint64_t)p.size());
+    h.update(p.data(), p.size());
+    struct stat st{};
+    uint64_t sz = 0;
+    int64_t sec = 0, nsec = 0;
+    if (stat(p.c_str(), &st) == 0) {
+      sz = (uint64_t)st.st_size;
+      sec = (int64_t)st.st_mtime;
+#ifdef __APPLE__
+      nsec = (int64_t)st.st_mtimespec.tv_nsec;
+#else
+      nsec = (int64_t)st.st_mtim.tv_nsec;
+#endif
+    }
+    h.update_val<uint64_t>(sz);
+    h.update_val<int64_t>(sec);
+    h.update_val<int64_t>(nsec);
+  };
+  if (g_)
+    for (int i = 0; i < g_->n_splits(); i++) add_file(g_->path(i));
+  if (engram_g_) add_file(engram_g_->path(0));
+  return h.digest();
 }
 
 bool Model::load_state(const std::string& path) {

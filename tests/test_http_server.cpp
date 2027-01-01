@@ -1494,6 +1494,25 @@ void test_tokenize_image_security_and_budgets(const tok::Tokenizer& tk) {
       CHECK_EQ(vbe_no_img.prepare_calls_, 0);
       srv_no_img.stop();
     }
+    // Tokenizer lacking <｜deepseek_image｜> passes chat formatting with 1 image block but encodes 0
+    // placeholder tokens, directly exercising Server::handle_tokenize's placeholder count mismatch guard.
+    {
+      auto tk_no_img = make_test_tokenizer(/*include_image_token=*/false);
+      CHECK(tk_no_img != nullptr);
+      VisionTestBackend vbe_no_img(*tk_no_img);
+      server::ServerConfig cfg_no_img;
+      cfg_no_img.port = 0;
+      server::Server srv_no_img(*tk_no_img, vbe_no_img, cfg_no_img);
+      std::string err_no_img;
+      CHECK(srv_no_img.start(&err_no_img));
+      Resp r_mm = http_req(
+          srv_no_img.port(), "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image_url","image_url":{"width":64,"height":64}})"), 2000);
+      CHECK_EQ(r_mm.status, 400);
+      CHECK(r_mm.body.find("image placeholder count mismatch") != std::string::npos);
+      CHECK_EQ(vbe_no_img.prepare_calls_, 0);
+      srv_no_img.stop();
+    }
 
     // 1j. inspect_image_header failure propagation (valid base64 non-PNG bytes "hello" -> 400).
     {

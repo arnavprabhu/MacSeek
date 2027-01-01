@@ -603,6 +603,10 @@ function createHarness(initialMsgs = [], opts = {}) {
   let intervalCalls = 0;
   const docListeners = new Map();
 
+  const skipLink = new MockElement("a");
+  skipLink.className = "skip-link";
+  skipLink.setAttribute("href", "#input");
+
   const document = {
     hidden: Boolean(opts.hidden),
     get visibilityState() { return this.hidden ? "hidden" : "visible"; },
@@ -619,6 +623,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     createTextNode: (data) => new MockText(data),
     createDocumentFragment: () => new MockFragment(),
     querySelector: (sel) => {
+      if (sel === ".skip-link") return skipLink;
       if (sel.startsWith("#")) {
         const parts = sel.trim().split(/\s+/);
         let cur = byId.get(parts[0].slice(1)) || null;
@@ -648,6 +653,8 @@ function createHarness(initialMsgs = [], opts = {}) {
     },
   };
 
+  document.body._ownerDocument = document;
+  skipLink._ownerDocument = document;
   document.activeElement = document.body;
   for (const el of byId.values()) el._ownerDocument = document;
   byId.get("zoom-modal").append(byId.get("zoom-close"), byId.get("zoom-img"), byId.get("zoom-fallback"));
@@ -1030,6 +1037,8 @@ test("transcript actions (copy, inline edit, subtree del, #newchat, Alt+Shift+N)
   ]);
 
   // Alt+Shift+N -> first press arms #newchat two-step confirmation, second press clears and renders .empty
+  // #input is focused by default and throughout chatting, so the shortcut must still work from #input.
+  h.byId.get("input").focus();
   h.document.dispatchEvent({ type: "keydown", altKey: true, shiftKey: true, key: "N", code: "KeyN", preventDefault() {} });
   assert.equal(h.byId.get("newchat").dataset.confirm, "true");
   assert.equal(h.api.getMsgs().length, 1);
@@ -8218,4 +8227,116 @@ test("non-final partial nodes and tool_calls nodes omit CONTINUE and show RETRY 
   assert.ok(tcOverflowErr.includes('class="primary" data-act="trim-retry"'));
   assert.ok(tcOverflowErr.includes("TRIM &amp; RETRY"));
   assert.ok(tcOverflowErr.includes("RETRY AS BRANCH"));
+});
+
+test("mobile .skip-link closes showsettings-mobile and focuses #input while respecting #zoom-modal and desktop layout", () => {
+  // Mobile: opening Settings hides .chat; activating .skip-link closes Settings and focuses #input.
+  const m = createHarness([{ role: "user", content: "Hello" }], { mobile: true });
+  const mMain = m.byId.get("main");
+  const mToggle = m.byId.get("togglesettings");
+  const mInput = m.byId.get("input");
+  const mZoom = m.byId.get("zoom-modal");
+  const mZoomClose = m.byId.get("zoom-close");
+  const mSkip = m.document.querySelector(".skip-link");
+
+  mToggle.click();
+  assert.equal(mMain.classList.contains("showsettings-mobile"), true);
+  assert.equal(mToggle.getAttribute("aria-expanded"), "true");
+
+  // Guard: while #zoom-modal is open via showModal(), .skip-link must not close Settings or steal focus.
+  mZoom.showModal();
+  mZoomClose.focus();
+  let preventedModal = false;
+  mSkip.dispatchEvent({ type: "click", preventDefault() { preventedModal = true; } });
+  assert.equal(preventedModal, true);
+  assert.equal(mMain.classList.contains("showsettings-mobile"), true);
+  assert.equal(m.document.activeElement, mZoomClose);
+  mZoom.close();
+
+  // Guard: while #zoom-modal is open via fallback open attribute, .skip-link must still not steal focus.
+  mZoom.setAttribute("open", "");
+  mZoomClose.focus();
+  mSkip.click();
+  assert.equal(mMain.classList.contains("showsettings-mobile"), true);
+  assert.equal(m.document.activeElement, mZoomClose);
+  mZoom.removeAttribute("open");
+
+  // Normal mobile activation closes Settings drawer and focuses #input.
+  let prevented = false;
+  mSkip.dispatchEvent({ type: "click", preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(mMain.classList.contains("showsettings-mobile"), false);
+  assert.equal(mToggle.getAttribute("aria-expanded"), "false");
+  assert.equal(m.document.activeElement, mInput);
+
+  // Desktop: activating .skip-link focuses #input without closing the desktop sidebar.
+  const d = createHarness([{ role: "user", content: "Hello" }], { mobile: false });
+  const dMain = d.byId.get("main");
+  const dToggle = d.byId.get("togglesettings");
+  const dInput = d.byId.get("input");
+  const dSkip = d.document.querySelector(".skip-link");
+  assert.equal(dMain.classList.contains("nosettings"), false);
+  assert.equal(dToggle.getAttribute("aria-expanded"), "true");
+  dSkip.click();
+  assert.equal(dMain.classList.contains("nosettings"), false);
+  assert.equal(dToggle.getAttribute("aria-expanded"), "true");
+  assert.equal(d.document.activeElement, dInput);
+});
+
+test("Alt+Shift+N works while #input is focused and is blocked while #zoom-modal is open or during IME composition", () => {
+  const h = createHarness([{ role: "user", content: "Hello" }]);
+  const newchat = h.byId.get("newchat");
+  const zoomModal = h.byId.get("zoom-modal");
+  const input = h.byId.get("input");
+
+  const pressAltShiftN = (extra = {}) => {
+    let prevented = false;
+    h.document.dispatchEvent({
+      type: "keydown",
+      altKey: true,
+      shiftKey: true,
+      ctrlKey: false,
+      metaKey: false,
+      key: "N",
+      code: "KeyN",
+      preventDefault() { prevented = true; },
+      ...extra,
+    });
+    return prevented;
+  };
+
+  // 1. Blocked while #zoom-modal is open via showModal().
+  h.document.body.focus();
+  zoomModal.showModal();
+  assert.equal(pressAltShiftN(), false);
+  assert.equal(newchat.dataset.confirm, undefined);
+  zoomModal.close();
+
+  // 2. Blocked while #zoom-modal is open via fallback open attribute or .show class.
+  zoomModal.setAttribute("open", "");
+  assert.equal(pressAltShiftN(), false);
+  assert.equal(newchat.dataset.confirm, undefined);
+  zoomModal.removeAttribute("open");
+
+  zoomModal.classList.add("show");
+  assert.equal(pressAltShiftN(), false);
+  assert.equal(newchat.dataset.confirm, undefined);
+  zoomModal.classList.remove("show");
+
+  // 3. Blocked during IME composition.
+  h.document.body.focus();
+  assert.equal(pressAltShiftN({ isComposing: true }), false);
+  assert.equal(newchat.dataset.confirm, undefined);
+
+  // 4. Works normally while #input is focused (#input is focused by default and while chatting).
+  input.focus();
+  assert.equal(h.document.activeElement, input);
+  assert.equal(pressAltShiftN({ target: input }), true);
+  assert.equal(newchat.dataset.confirm, "true");
+  assert.equal(h.api.getMsgs().length, 1);
+
+  // Second press clears, still from #input focus.
+  assert.equal(h.document.activeElement, input);
+  assert.equal(pressAltShiftN(), true);
+  assert.equal(h.api.getMsgs().length, 0);
 });
