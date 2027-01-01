@@ -3,7 +3,7 @@
 MacSeek reads `MACSEEK_*` environment variables through the helpers in `src/core/env.hpp` (`env_int`, `env_bool`, `env_f`, `env_str`) and a small number of direct `getenv()` lookups.
 
 - **Boolean flags**: parsed as integers (`0` = off, non-zero integer = on; unset or empty string uses the default). `MACSEEK_VERBOSE` uses `env_bool()` consistently across `src/model/ds41.mm` (default `true`), `src/app/main.cpp` (default `false`), and `src/store/experts.mm` (default `false`), so `MACSEEK_VERBOSE=0` disables verbose logs everywhere and `MACSEEK_VERBOSE=1` enables them everywhere.
-- **Scope**: this document covers all **241** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
+- **Scope**: this document covers all **242** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
   1. [Tier 1: User-facing runtime variables](#tier-1-user-facing-runtime-variables)
   2. [Tier 2: Advanced tuning variables](#tier-2-advanced-tuning-variables)
   3. [Tier 3: Internal debug, profiling, and test variables](#tier-3-internal-debug-profiling-and-test-variables)
@@ -226,6 +226,7 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_SPEC_RAW_CAL` | `1` | `src/model/spec_drafter.hpp` | Accumulate raw pre-calibration probabilities (`raw_p`) in per-tier speculative acceptance calibration (`0` = calibrated probabilities). |
 | `MACSEEK_SPEC_WARMUP_STEPS` | `4` | `src/model/spec_drafter.hpp` | Minimum `K=1` decode steps before locking per-`K` (`K=2..8`) verify cost EMA entries and enabling >25% `K=1` drift rescaling (`0` = legacy immediate lock). |
 | `MACSEEK_SPEC_RESET_TIER_ON_SYNC` | `1` | `src/model/spec_drafter.hpp` | Reset per-tier speculative acceptance calibration priors on `SpecDrafter::sync_prompt` (`0` = retain prior-turn calibration). |
+| `MACSEEK_SPEC_TRUE_OBS_GATES` | `0` | `src/model/spec_drafter.hpp` | Opt-in: gate Tier 3 trigrams, Tier 4 bigrams, Tier 7b identifier completions, and Tier 7 Rare-IDF bigrams on raw observation counts `Top4Entry::obs` instead of recency-weighted counts (`0` = legacy weighted-count gates; `1` = true observation counts; awaiting live model benchmarks). |
 | `MACSEEK_PARALLEL_WARMUP` | `1` | `src/model/ds41.mm` | Parallelize Metal pipeline compilation in `Model::warmup_verify` across worker threads (`0` = sequential). |
 | `MACSEEK_VERIFY_PF_MAX_ISSUE` | `2` | `src/model/ds41.mm` | Maximum speculative verify prefetches issued per layer. |
 | `MACSEEK_VERIFY_PF_REACH` | `0.50` | `src/model/ds41.mm` | Minimum token reachability probability required to prefetch predicted verify experts. |

@@ -411,6 +411,113 @@ void test_sync_prompt_scenarios(const TestVocab& v) {
   CHECK(d.has_checkpoint());
 }
 
+void test_obs_rollback_and_sync(const TestVocab& v) {
+  // 1) Rollback restores obs[4] in Tier 3: 1 online sighting before checkpoint (obs=1, cnt=2 -> rejected),
+  //    2nd sighting after checkpoint (obs=2 -> accepted), rollback_to() restores obs=1 (rejected) & state_equals().
+  {
+    SpecDrafter::Options opt;
+    opt.min_suffix = 4;
+    opt.use_bigram = false;
+    opt.use_resync = false;
+    opt.use_rare = false;
+    opt.use_byte = false;
+    opt.use_indent = false;
+    opt.true_obs_gates = true;
+
+    SpecDrafter d(opt, nullptr);
+    d.observe_one(10, true, -1.f);
+    d.observe_one(500, true, -1.f);
+    d.observe_one(501, true, -1.f);
+    d.observe_one(502, true, -1.f);  // 1st online sighting: obs=1, cnt=2
+    const size_t ckpt = d.hist_size();
+    d.set_checkpoint();
+
+    // Post-checkpoint 2nd sighting -> obs=2, cnt=4 -> Tier 3 accepts
+    d.observe_one(11, true, -1.f);
+    d.observe_one(500, true, -1.f);
+    d.observe_one(501, true, -1.f);
+    d.observe_one(502, true, -1.f);
+    d.observe_one(12, true, -1.f);
+    d.observe_one(500, true, -1.f);
+    d.observe_one(501, true, -1.f);
+    int32_t out[8] = {};
+    int tier = 0;
+    CHECK(d.propose(501, out, tier) >= 2);
+    CHECK_EQ(tier, 3);
+    CHECK_EQ(out[1], 502);
+
+    // Roll back to checkpoint and query (500, 501): obs must be restored to 1 -> Tier 3 rejects
+    CHECK(d.rollback_to(ckpt));
+    d.observe_one(13, true, -1.f);
+    d.observe_one(500, true, -1.f);
+    d.observe_one(501, true, -1.f);
+    CHECK_EQ(d.propose(501, out, tier), 1);
+    CHECK_EQ(tier, 0);
+
+    // Compare against fresh reference replay
+    SpecDrafter ref(opt, nullptr);
+    ref.observe_one(10, true, -1.f);
+    ref.observe_one(500, true, -1.f);
+    ref.observe_one(501, true, -1.f);
+    ref.observe_one(502, true, -1.f);
+    ref.observe_one(13, true, -1.f);
+    ref.observe_one(500, true, -1.f);
+    ref.observe_one(501, true, -1.f);
+    CHECK(d.state_equals(ref));
+    assert_proposals_equal(d, ref, {501, 500, 502});
+  }
+
+  // 2) sync_prompt() rollback restores Tier 4 obs[4]: 3 deterministic prompt sightings before checkpoint (obs=3),
+  //    4th sighting after checkpoint (obs=4 -> Tier 4 accepts), sync_prompt() rolls back to obs=3 (rejected).
+  {
+    SpecDrafter::Options opt;
+    opt.min_suffix = 4;
+    opt.use_trigram = false;
+    opt.use_resync = false;
+    opt.use_rare = false;
+    opt.use_byte = false;
+    opt.use_indent = false;
+    opt.adaptive = false;
+    opt.true_obs_gates = true;
+
+    std::vector<int32_t> base;
+    for (int r = 0; r < 3; r++) {
+      base.push_back(100 + r);
+      base.push_back(600);
+      base.push_back(601);
+    }
+    const size_t ckpt = base.size();
+    std::vector<int32_t> turn1 = base;
+    turn1.push_back(103);
+    turn1.push_back(600);
+    turn1.push_back(601);  // 4th sighting after checkpoint -> obs=4
+    turn1.push_back(104);
+    turn1.push_back(600);
+
+    SpecDrafter d(opt, nullptr);
+    CHECK(d.sync_prompt(turn1.data(), turn1.size(), ckpt) == SpecDrafter::SyncMode::Incremental);
+    int32_t out[8] = {};
+    int tier = 0;
+    CHECK(d.propose(600, out, tier) >= 2);
+    CHECK_EQ(tier, 4);
+    CHECK_EQ(out[1], 601);
+
+    // Turn 2 diverges at checkpoint without the 4th (600->601) sighting -> RolledBack, obs restored to 3
+    std::vector<int32_t> turn2 = base;
+    turn2.push_back(200);
+    turn2.push_back(600);
+    CHECK(d.sync_prompt(turn2.data(), turn2.size(), ckpt) == SpecDrafter::SyncMode::RolledBack);
+    CHECK_EQ(d.propose(600, out, tier), 1);
+    CHECK_EQ(tier, 0);
+
+    SpecDrafter ref(opt, nullptr);
+    ref.observe(turn2.data(), (int)turn2.size(), false);
+    ref.mark_prompt_end();
+    CHECK(d.state_equals(ref));
+    assert_proposals_equal(d, ref, {600, 601, v.word_ids[0]});
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -418,6 +525,7 @@ int main() {
   test_rollback_bit_exact(v);
   test_edge_cases(v);
   test_sync_prompt_scenarios(v);
+  test_obs_rollback_and_sync(v);
   printf("test_spec_drafter_rollback: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

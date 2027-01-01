@@ -2,6 +2,7 @@
 #include "core/env.hpp"
 #include "kernels/quant.hpp"
 #include "kernels/quant_types.hpp"
+#include "model/spec_drafter.hpp"
 #include "store/engram.hpp"
 #include "store/memguard.hpp"
 #include "store/prefetch_policy.hpp"
@@ -111,6 +112,24 @@ void test_core_roofline_flags() {
 
     ScopedEnv g5("MACSEEK_SPEC", "-3");
     CHECK(std::clamp<int>((int)ms::env_int("MACSEEK_SPEC", 8), 0, 8) == 0, "MACSEEK_SPEC clamped to 0");
+  }
+
+  // MACSEEK_SPEC_TRUE_OBS_GATES (spec_drafter.hpp: default 0 = legacy weighted-count gates, 1 = opt-in)
+  {
+    ScopedEnv g("MACSEEK_SPEC_TRUE_OBS_GATES", nullptr);
+    ms::ds41::SpecDrafter::Options def;
+    CHECK(!def.true_obs_gates, "MACSEEK_SPEC_TRUE_OBS_GATES default 0 (opt-in)");
+
+    {
+      ScopedEnv o1("MACSEEK_SPEC_TRUE_OBS_GATES", "1");
+      ms::ds41::SpecDrafter::Options on;
+      CHECK(on.true_obs_gates, "MACSEEK_SPEC_TRUE_OBS_GATES=1 opt-in");
+    }
+    {
+      ScopedEnv o0("MACSEEK_SPEC_TRUE_OBS_GATES", "0");
+      ms::ds41::SpecDrafter::Options off;
+      CHECK(!off.true_obs_gates, "MACSEEK_SPEC_TRUE_OBS_GATES=0 legacy");
+    }
   }
 
   // MACSEEK_ARENA_*, MACSEEK_GPU_BUDGET_GB, MACSEEK_HEADROOM_GB, MACSEEK_PLANNED_GB
