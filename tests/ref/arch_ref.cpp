@@ -111,25 +111,6 @@ void router(const float* logits, const float* bias, int* ids, float* w, float ro
   for (int k = 0; k < 6; k++) { ids[k] = ord[k]; w[k] = (float)(sc[ord[k]] / (s + 1e-20) * route_scale); }
 }
 
-void route_lists(const int* ids, const float* w, int n, std::vector<uint32_t>& counts, std::vector<uint32_t>& offsets,
-                 std::vector<uint32_t>& entry, std::vector<uint32_t>& tok, std::vector<float>& lw,
-                 std::vector<uint32_t>& slot_of) {
-  const int E = 384, N = n * 6;
-  counts.assign(E, 0);
-  offsets.assign(E + 1, 0);
-  entry.assign(N, 0);
-  tok.assign(N, 0);
-  lw.assign(N, 0);
-  slot_of.assign(N, 0);
-  for (int i = 0; i < N; i++) counts[ids[i]]++;
-  for (int e = 0; e < E; e++) offsets[e + 1] = offsets[e] + counts[e];
-  std::vector<uint32_t> fill(offsets.begin(), offsets.end() - 1);
-  for (int i = 0; i < N; i++) {
-    uint32_t p = fill[ids[i]]++;
-    entry[p] = i; tok[p] = i / 6; lw[p] = w[i]; slot_of[i] = p;
-  }
-}
-
 void engram_gate(float* h, const float* kv, const float* w, float* gate, double eps, double clamp) {
   const float* key = kv;
   const float* val = kv + HCD;
@@ -211,11 +192,6 @@ double logsumexp(const float* x, int n, double scale) {
   double s = 0;
   for (int i = 0; i < n; i++) s += std::exp(x[i] * scale - m);
   return m + std::log(s);
-}
-
-void log_softmax(const float* x, float* y, int n) {
-  double l = logsumexp(x, n);
-  for (int i = 0; i < n; i++) y[i] = (float)(x[i] - l);
 }
 
 }  // namespace ref_arch
