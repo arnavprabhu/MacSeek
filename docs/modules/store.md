@@ -134,7 +134,7 @@ bytes_read, streamed/stream_bytes, stall_ms (CPU time blocked in wait / wait_rea
 ## 4. Engram fetcher (`ms::EngramFetcher`)
 
 ```cpp
-ms::EngramFetcher ef(g);   // EngramOptions::from_env(): MACSEEK_ENGRAM_THREADS (QD), _MODE=exact|4k|16k, _CACHE_MB
+ms::EngramFetcher ef(g);   // EngramOptions::from_env(): MACSEEK_ENGRAM_THREADS (QD), _MODE=exact|4k|16k, _CACHE_MB, _CACHE_OPT
 auto tk = ef.fetch(rows, n, dst);   // async: row i -> dst + i*ef.row_bytes() (dst = contents of a shared MTLBuffer)
 tk.wait();                          // or ef.fetch_sync(...)
 ```
@@ -144,7 +144,10 @@ e.g. 144 B for `IQ4_NL`) are sorted and deduped. When `per_layer_token_embd.weig
 `ds41.mm` loads a standalone external Engram GGUF via `--engram`, `MACSEEK_ENGRAM`, `MACSEEK_ENGRAM_GGUF`, or
 `find_engram_path()` (`src/core/model_path.hpp`, probing `$MACSEEK_MODEL_DIR`, the model directory, its parent, and
 adjacent `engram/` folders for `*engram*.gguf`). Repeats come from a set-associative
-8-way LRU row cache (default 512 MiB, 256 lock stripes, no allocations). Misses become preads on the pool. In 4k/16k
+8-way LRU row cache (default 512 MiB, 256 128-byte aligned `Stripe` locks and per-stripe LRU clocks, no allocations).
+With `MACSEEK_ENGRAM_CACHE_OPT` (default `true`; `0` rolls back to power-of-two set counts and bitmask indexing),
+`cache_sets()` uses exact non-power-of-two set counts sized to `cache_bytes / (8 * row_bytes)` with fast range reduction
+(`((__uint128_t)h * n_sets) >> 64`). Misses become preads on the pool. In 4k/16k
 modes, misses sharing or abutting a block are merged into one read (<= 64 KiB) and read into worker scratch, then
 scattered. A prompt's rows can be fetched asynchronously while layer 0 runs (the hashes depend only on token ids).
 
@@ -177,10 +180,10 @@ tuning higher caps.
 ## 6. Tests (ctest; `cpu` tests verified on Linux/macOS, `metal_gpu` tests require a 64GB+ Mac with Metal 4)
 
 Portable CPU tests (`ctest -L cpu`):
-- `test_gguf` (`tests/test_gguf.cpp`): 1043/1043 tensors match `docs/tensors.txt`; typed metadata (bool, f32, string, int/float/string
+- `test_gguf` (`tests/test_gguf.cpp`): malformed-file and bounds-validation coverage (`type_bytes` divisibility/overflow, `TensorInfo::nelements()` validation/overflow, missing/empty/truncated files, oversized strings/arrays); when the model is present, 1043/1043 tensors match `docs/tensors.txt` plus typed metadata (bool, f32, string, int/float/string
   arrays, u64 multipliers, 43-item compress_ratios, chat template).
 - `test_store_engram` (`tests/test_store_engram.cpp`): synthetic table, all 3 modes. Covers: dedupe, cache hits (no reads on repeat), batch of
-  20000 rows, last row at EOF, no-cache mode. Plus 48 real rows per mode vs plain preads when the model is present.
+  20000 rows, last row at EOF, no-cache mode, exact non-power-of-two `cache_sets()` for 144 B (`IQ4_NL`) / 272 B (`Q8_0`) rows, `MACSEEK_ENGRAM_CACHE_OPT` rollback, 128-byte `Stripe` alignment, `uint32_t` clock-wraparound LRU eviction, and 16-thread concurrent cache stress. Plus 48 real rows per mode vs plain preads when the model is present.
 - `test_store_engram_tickets` (`tests/test_store_engram_tickets.cpp`): concurrent `EngramFetcher::Ticket` (`tk0` / `tk1`) completion ordering on disjoint buffer slices across all read modes, with/without row cache, and repeated buffer reuse.
 - `test_store_io_pool` (`tests/test_store_io_pool.cpp`): `IoPool` priority scheduling, mixed promote+submit shared `batch_id` two-phase `wait_gu()` ordering, `on_chunk` scratch path, error accounting, multi-threaded integrity, and parallel worker wake-up.
 - `test_store_memguard` (`tests/test_store_memguard.cpp`): device-aware startup arena budgeting (`compute_arena_budget()` + `ExpertLayout::coalesced_working_set_bytes()`).

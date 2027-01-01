@@ -4,7 +4,7 @@ Hyper-connections (hc_post / hc_mixes + Sinkhorn / hc_pre + RMSNorm), MoE router
 9-format row dequant), token embedding (5-format row dequant), argmax / Gumbel / top-k sampling, log_softmax and RMSNorm.
 Decode (1 token) and prefill (n tokens) variants. All kernels have CPU references and ctests.
 
-Files: `src/kernels/arch.hpp|.mm` (host API, namespace `ms::arch`), `src/kernels/arch_common.h`, `src/kernels/arch_{hc,router,engram,sample}.metal`
+Files: `src/kernels/arch.hpp|.mm` (host API, namespace `ms::arch`), `src/kernels/arch_support.cpp` (portable CPU capability predicates `embed_supported` and `engram_row_supported` in `macseek_core`), `src/kernels/arch_common.h`, `src/kernels/arch_{hc,router,engram,sample}.metal`
 (Metal, all functions prefixed `arch_`), `src/model/engram_hash.hpp|.cpp` (CPU hashing), `tests/ref/arch_ref.*` (CPU
 references), `tests/ref/arch_testutil.*` (test helpers: small pread of real tensors / GGUF metadata, skipped when the
 model is absent), `tests/test_arch_*.{mm,cpp}`, `bench/arch.mm`, `tools/engram_hash_check.py`, `tools/arch_dequant_check.cpp`.
