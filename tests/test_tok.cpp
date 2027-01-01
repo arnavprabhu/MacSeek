@@ -3353,6 +3353,138 @@ static void test_tokenizer_special_id_bounds() {
   }
 }
 
+static void test_tokenizer_token_table_and_merges() {
+  // 1. Default-constructed (uninitialized) Tokenizer: find_token() returns -1 safely
+  {
+    tok::Tokenizer empty_tk;
+    CHECK_EQ(empty_tk.find_token("a"), -1);
+    CHECK_EQ(empty_tk.find_token(""), -1);
+    CHECK_EQ(empty_tk.find_token("<think>"), -1);
+  }
+
+  // 2. Zero-token vocab fails cleanly and find_token() stays safe
+  {
+    tok::VocabData vd;
+    vd.model = "gpt2";
+    vd.pre = "joyai-llm";
+    tok::Tokenizer tk;
+    std::string err;
+    CHECK(!tk.init(std::move(vd), &err));
+    CHECK(err.find("byte token") != std::string::npos);
+    CHECK_EQ(tk.find_token("a"), -1);
+    CHECK_EQ(tk.find_token(""), -1);
+  }
+
+  const tok::VocabData base = make_test_vocab();
+
+  // 3. Duplicate tokens preserve first-wins for find_token() and merges, plus long (>64B) merge buffer growth
+  {
+    tok::VocabData vd = base;
+    int32_t id_ab_first = (int32_t)vd.tokens.size();
+    vd.tokens.push_back("ab");
+    vd.types.push_back(tok::kTokNormal);
+    vd.tokens.push_back("ab");  // duplicate
+    vd.types.push_back(tok::kTokNormal);
+    vd.tokens.push_back("a");   // duplicate of byte token 'a'
+    vd.types.push_back(tok::kTokNormal);
+    vd.tokens.push_back("b");   // duplicate of byte token 'b'
+    vd.types.push_back(tok::kTokNormal);
+
+    // Long merge (> 64 bytes) to exercise scratch buffer growth
+    std::string long_a(40, 'x');
+    std::string long_b(40, 'y');
+    std::string long_ab = long_a + long_b;
+    vd.tokens.push_back(long_a);
+    vd.types.push_back(tok::kTokNormal);
+    vd.tokens.push_back(long_b);
+    vd.types.push_back(tok::kTokNormal);
+    int32_t id_long_ab = (int32_t)vd.tokens.size();
+    vd.tokens.push_back(long_ab);
+    vd.types.push_back(tok::kTokNormal);
+
+    vd.merges.push_back("a b");
+    vd.merges.push_back(long_a + " " + long_b);
+
+    tok::Tokenizer tk;
+    std::string err;
+    CHECK(tk.init(std::move(vd), &err));
+    CHECK_EQ(tk.find_token("ab"), id_ab_first);
+    CHECK_EQ(tk.find_token("a"), (int32_t)'a');
+    CHECK_EQ(tk.find_token("b"), (int32_t)'b');
+    CHECK_EQ(tk.find_token(long_ab), id_long_ab);
+
+    // Merge uses first-wins IDs for a, b, and ab
+    auto ids = tk.encode("ab");
+    CHECK_EQ(ids.size(), (size_t)1);
+    CHECK_EQ(ids[0], id_ab_first);
+
+    // find_token() misses
+    CHECK_EQ(tk.find_token("nonexistent_token"), -1);
+    CHECK_EQ(tk.find_token(""), -1);
+    CHECK_EQ(tk.find_token("abc"), -1);
+    CHECK_EQ(tk.find_token("<think"), -1);
+  }
+
+  // 4. Missing byte token fails init()
+  {
+    tok::VocabData vd = base;
+    vd.tokens[(size_t)'z'] = "replaced_z";
+    tok::Tokenizer tk;
+    std::string err;
+    CHECK(!tk.init(std::move(vd), &err));
+    CHECK(err.find("byte token") != std::string::npos);
+  }
+
+  // 5. Malformed and missing merges report exact bad count
+  {
+    tok::VocabData vd = base;
+    vd.tokens.push_back("ab");
+    vd.types.push_back(tok::kTokNormal);
+    vd.merges = {
+        "a b",            // valid
+        "nospace",        // bad #1: no space
+        " leadingspace",  // bad #2: space only at index 0 (find(' ', 1) == npos)
+        "missing_a b",    // bad #3: left token missing
+        "a missing_b",    // bad #4: right token missing
+        "a c",            // bad #5: merged token "ac" missing
+    };
+    tok::Tokenizer tk;
+    std::string err;
+    CHECK(!tk.init(std::move(vd), &err));
+    CHECK(err.find("5 merges reference tokens missing") != std::string::npos);
+  }
+
+  // 6. Re-initializing an existing Tokenizer resets TokenTable cleanly (including on failed re-init)
+  {
+    tok::Tokenizer tk;
+    std::string err;
+
+    tok::VocabData v1 = base;
+    int32_t id_v1 = (int32_t)v1.tokens.size();
+    v1.tokens.push_back("only_in_v1");
+    v1.types.push_back(tok::kTokNormal);
+    CHECK(tk.init(std::move(v1), &err));
+    CHECK_EQ(tk.find_token("only_in_v1"), id_v1);
+    CHECK_EQ(tk.find_token("only_in_v2"), -1);
+
+    tok::VocabData v2 = base;
+    int32_t id_v2 = (int32_t)v2.tokens.size();
+    v2.tokens.push_back("only_in_v2");
+    v2.types.push_back(tok::kTokNormal);
+    CHECK(tk.init(std::move(v2), &err));
+    CHECK_EQ(tk.find_token("only_in_v1"), -1);
+    CHECK_EQ(tk.find_token("only_in_v2"), id_v2);
+
+    // Failed re-init with empty vocab must clear stale TokenTable slots
+    tok::VocabData bad_v;
+    bad_v.model = "unsupported";
+    bad_v.pre = "joyai-llm";
+    CHECK(!tk.init(std::move(bad_v), &err));
+    CHECK_EQ(tk.find_token("only_in_v2"), -1);
+    CHECK_EQ(tk.find_token("a"), -1);
+  }
+}
+
 int main() {
   test_json();
   test_chat_vectors();
@@ -3364,6 +3496,7 @@ int main() {
   test_server_validation();
   test_read_gguf_vocab_synth();
   test_tokenizer_special_id_bounds();
+  test_tokenizer_token_table_and_merges();
   if (auto syn = make_synthetic_tokenizer()) {
     test_server_async_sse(*syn);
     test_synthetic_bpe_and_cache(*syn);
