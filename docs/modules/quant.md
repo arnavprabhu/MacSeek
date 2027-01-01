@@ -5,7 +5,7 @@ Branch `mod/quant`. Files:
 | file | content |
 |---|---|
 | `src/kernels/quant_types.hpp` | `ms::q::QType` (= ggml type ids), block geometry helpers (plain C++) |
-| `src/kernels/quant.hpp`, `quant.mm` | host encode functions (`ms::q::encode_*`), launch heuristics, env overrides |
+| `src/kernels/quant.hpp`, `quant.mm`, `src/kernels/quant_support.cpp` | host encode functions (`ms::q::encode_*`), launch heuristics, env overrides, and portable CPU capability predicates / kernel-name lookup helpers (`macseek_core`) |
 | `src/kernels/quant_grids.h` | GENERATED (`tools/gen_quant_grids.py <ggml-common.h> out`): IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / Q1_0 grid VALUES + derived GPU tables |
 | `src/kernels/quant_common.h` | constant tables, unaligned-safe loads, `QMvArgs` |
 | `src/kernels/quant_blocks.h` | per-type block decoders `QB_*` (one static interface, all kernels are templates over it) |
@@ -16,7 +16,7 @@ Branch `mod/quant`. Files:
 | `src/kernels/quant_moe_prefill.metal` | `q_moe_gather`, `q_moe_rgu_*` / `q_moe_rdown_*` (register-dequant grouped GEMM, default), `q_moe_dgu` (dense shared expert), `q_moe_mm_gu_*` / `q_moe_mm_down_*` (threadgroup-tile fallback path), `q_moe_layout_check` (runtime layout probe), `q_moe_reduce` |
 | `src/kernels/quant_bench.metal` | `q_bw_*` bandwidth probes |
 | `tests/ref/dequant.{hpp,cpp}` | CPU reference dequant for all GPU quant types + `IQ4_NL`, `matvec_ref`, `random_blocks` |
-| `tests/test_quant_{ref,matvec,matvec_n,matmul,moe,moe_prefill}.mm`, `tests/test_quant_ref_cpu.cpp`, `tests/test_model_types.cpp`, `tests/quant_test_util.hpp` | ctests |
+| `tests/test_quant_{ref,matvec,matvec_n,matmul,moe,moe_prefill}.mm`, `tests/test_quant_ref_cpu.cpp`, `tests/test_model_types.cpp`, `tests/test_spec_drafter_portability.cpp`, `tests/quant_test_util.hpp` | ctests |
 | `bench/membw.mm`, `bench/qmatvec.mm`, `bench/qmatmul.mm` | microbenchmarks |
 | `docs/dspark_tensors.txt` | tensor table of the dspark draft GGUF (same format as docs/tensors.txt; MXFP4 experts) |
 
@@ -89,13 +89,13 @@ Barriers: the encoder is concurrent (`MTLDispatchTypeConcurrent`). Functions ins
 scratch, with `encode_matmul_h_batch` sharing one barrier pair across disjoint 256-byte aligned W16 slices). Callers must still `e.barrier()` between dependent ops of their own (e.g. matvec output -> next matvec input).
 
 Env overrides (all optional, for tuning; defaults = measured best):
-`MACSEEK_MV_NR/RSG/KS` (matvec launch), `MACSEEK_MVN_NR/SG`, `MACSEEK_MVN_MM_MIN` (n at which matvec_n uses tiles,
+`MACSEEK_MV_NR/RSG/KS` (matvec launch), `MACSEEK_MVB_KQUANT_EXACT` (1 = exact virtual-`ks` verify matvec for `Q2_K`/`Q3_K`/`Q4_K`, default; 0 = `_dot` fallback), `MACSEEK_QUANT_ALU_LUT` (0 = baseline constant-memory LUTs, default; 1 = opt-in branchless ALU sign/grid paths for `Q1_0`/`IQ2_XXS`/`IQ2_XS`), `MACSEEK_MVN_NR/SG`, `MACSEEK_MVN_MM_MIN` (n at which matvec_n uses tiles,
 default 8, 0 = never), `MACSEEK_MM_TILE` (e.g. `128x64_b2`), `MACSEEK_MM_PREDEQ_N` (default 512, 0 = never),
 `MACSEEK_MOE_{GU,D}_{NR,KS,RSG}`.
 MoE prefill: `MACSEEK_MOEP_PATH` (1 = register-dequant kernels, default; 0 = previous threadgroup-tile kernels, with
 `MACSEEK_MOEP_TM` 64|128), `MACSEEK_MOEP_LAYOUT_CHECK` (1 = run one-time `q_moe_layout_check` startup probe and fall
 back to `path = 0` on mismatch, default; 0 = skip probe), `MACSEEK_MOEP_SHDENSE` (1 = shared expert via half pre-dequant + dense GEMMs, default; 0 =
-grouped kernels), launch shapes per token-tile class `MACSEEK_MOEP_RGU64/_RGU48/_RGU/_RGU16` (gate/up) and
+grouped kernels), `MACSEEK_MOEP_DEQQ_OPT` (0 = baseline register-path `QDeqq`, default; 1 = opt-in optimized `QDeqq` with 2 KB TG-staged 2-bit packed `IQ2_S` grid, vectorized loads, and `TK=64` down for `IQ1_S`/`IQ1_M`/`Q1_0`), launch shapes per token-tile class `MACSEEK_MOEP_RGU64/_RGU48/_RGU/_RGU16` (gate/up) and
 `MACSEEK_MOEP_RD64/_RD48/_RD/_RD16` (down), format `TMxTNkTKsNSG` (instantiated set in quant_moe_prefill.metal; "0"
 turns a class off, except the 32-token one), `MACSEEK_MOEP_SKIP` (PROFILING ONLY, wrong output: bit mask 1 gather,
 2 routed gate/up, 4 shared gate/up, 8 routed down, 16 shared down, 32 reduce, 64 << c routed tile class c).
@@ -166,14 +166,15 @@ Cooperative layout (probed at runtime by `q_moe_layout_check` / `moe_prefill_lay
 K quad q = (L&1) | ((L>>3)&1)<<1 and row rr = ((L>>1)&3) | ((L>>4)&1)<<2; element 4*(RB*g + rb) + c is k = 16g + 4q + c,
 row rr + 8rb. If a GPU's right-input layout differs across any of the 12 `(TM, TN, TK)` shapes, `encode_moe_prefill` logs
 one diagnostic line and automatically falls back to the threadgroup-tile path (`path = 0`). Each lane decodes runs of 4
-consecutive weights of a row (`QDeqq`: IQ1_S / IQ1_M / IQ2_S read their grids from device memory to keep TG mem at 16 B;
+consecutive weights of a row (`QDeqq`: IQ1_S / IQ1_M / IQ2_S read their grids from device memory to keep TG mem at 16 B,
+or with opt-in `MACSEEK_MOEP_DEQQ_OPT=1` stage a 2-bit packed 2 KB `IQ2_S` grid in threadgroup memory;
 IQ2_XXS / IQ2_XS / IQ3_XXS / IQ3_S copy their 2–8 KB grids into threadgroup memory; generic `Q::deq4` handles Q2_K–Q8_0,
 MXFP4, BF16). gate/up keeps two accumulators (gate, up) per simdgroup; the destination epilogue uses one 8-byte `half4` H
 store when 4 valid consecutive rows of one token align, and falls back to bounds-checked scalar stores otherwise. Token
 tiles: an expert with m tokens gets ceil(m/64) tiles (one weight dequantization per tile):
 full 64-token tiles + the smallest of 64/48/32/16 that holds the remainder (padding 1.12x on the real distribution vs
 1.52x for fixed 64). Launch shapes (TMxTN, K step): gate/up 64x16, 48x16, 32x32, 16x32 (K 64 for IQ1_S, 32 for IQ2_XXS:
-registers); down 64x32, 48x32, 32x64, 16x64 (K 32); 4 simdgroups per threadgroup. The config space is flat (+-1%).
+registers); down 64x32, 48x32, 32x64, 16x64 (K 32 by default; opt-in `TK=64` for `IQ1_S`/`IQ1_M`/`Q1_0` when `MACSEEK_MOEP_DEQQ_OPT=1`); 4 simdgroups per threadgroup. The config space is flat (+-1%).
 
 Shared expert (all n tokens, default): gate and up are dequantized to half into W16 slots 0–1 (concurrently with the
 gather), then `q_moe_dgu` (dense 64x64 x2 tiles from device memory + SwiGLU epilogue) runs concurrently with routed

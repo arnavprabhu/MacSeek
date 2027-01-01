@@ -1,5 +1,5 @@
 // Expert I/O microbenchmarks on the real GGUF (reads <= ~8 GB per full run; RAM <= ~2.5 GB).
-//   bench_experts_io [sections] [--iters N]     sections: lat conc stream cpu sim  (default: all)
+//   bench_experts_io [sections] [--iters N]     sections: pick lat conc cpu sim  (default: all)
 // Page-cache hygiene: experts whose pages are resident in the unified page cache (mincore on a PROT_READ mapping)
 // are never chosen, and no expert is read twice in one run, so every number is a real SSD read.
 #import <Metal/Metal.h>
@@ -150,24 +150,6 @@ int main(int argc, char** argv) {
     std::vector<double> all; for (auto& v : lat) all.insert(all.end(), v.begin(), v.end());
     printf("%d experts, %.2f GB in %.1f ms: %.2f GB/s; per-ensure p50 %.2f ms p99 %.2f ms\n", C * per, ts.bytes_read / 1e9, ms,
            ts.bytes_read / (ms * 1e6), pct(all, .5), pct(all, .99));
-  }
-
-  if (on("stream")) {
-    printf("\n== bulk stream (prefill): one layer, cold experts through the ring, CPU consumer ==\n");
-    for (int ring : {8, 16}) {
-      ExpertCacheOptions o; o.arena_bytes = 2ull << 30; o.io_threads = 16; o.read_chunk = 1 << 20; o.ring_slots = ring;
-      ExpertCache cache(L, o);
-      int l = 3 + ring;   // different layer per config
-      auto ids = P.pick(l, 48);
-      Timer t;
-      auto st = cache.stream(l, ids.data(), (int)ids.size());
-      for (size_t i = 0; i < st->items().size(); i++) { st->wait_ready(i); st->consumed(i); }
-      double ms = t.ms();
-      auto ls = cache.layer_stats(l);
-      total_read += ls.stream_bytes;
-      printf("ring %2d: %llu experts, %.2f GB in %.1f ms: %.2f GB/s (consumer stall %.1f ms)\n", ring, ls.streamed, ls.stream_bytes / 1e9, ms,
-             ls.stream_bytes / (ms * 1e6), ls.stall_ms);
-    }
   }
 
   if (on("cpu") || on("sim")) {

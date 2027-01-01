@@ -5,6 +5,7 @@
 #include "kernels/quant_grids.h"
 #include "ref/dequant.hpp"
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -25,8 +26,8 @@ static const uint8_t kSigns[128] = {Q_KSIGNS_IQ2XS_VALUES};
 static const int8_t kIQ4NL[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 static const int8_t kFP4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
 
-static inline uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
-static inline float bitsf(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+static inline uint32_t fbits(float f) { return std::bit_cast<uint32_t>(f); }
+static inline float bitsf(uint32_t u) { return std::bit_cast<float>(u); }
 static inline void wr16(uint8_t* p, uint16_t v) { memcpy(p, &v, 2); }
 static inline void wr32(uint8_t* p, uint32_t v) { memcpy(p, &v, 4); }
 
