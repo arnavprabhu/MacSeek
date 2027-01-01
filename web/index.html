@@ -3202,7 +3202,7 @@ function toolsHtml(m, idx, isLatest = false, path = getActivePath()) {
   const dis = busy ? " disabled" : "";
   const eid = esc(m.id || "");
   const br = branchHtml(m, busy);
-  const canContinue = role === "assistant" && isLatest && m.meta && (m.meta.finish === "length" || m.meta.finish === "stopped");
+  const canContinue = role === "assistant" && isLatest && m.meta && (m.meta.finish === "length" || m.meta.finish === "stopped" || m.meta.finish === "interrupted");
   const canToolContinue = role === "tool" && canContinueAfterTool(idx, path);
   const btns = role === "assistant"
     ? (canContinue ? `<button type="button" class="primary" data-act="continue" data-i="${idx}" data-id="${eid}" aria-label="Continue model message ${num}"${dis}>CONTINUE</button>` : "") +
@@ -4807,6 +4807,7 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
   else render();
   ctrl = new AbortController();
   const t0 = performance.now(); let first = null;
+  let hasOutput = false;
   prefillTarget = a;
   scheduleStats();
   try {
@@ -4846,77 +4847,111 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
       renderApiBox();
     }
     const rd = r.body.getReader(); const dec = new TextDecoder(); let buf = "";
-    for (;;) {
-      const { value, done } = await rd.read(); if (done) break;
-      buf += dec.decode(value, { stream: true });
+    let sawDone = false;
+    let sawFinishReason = false;
+    const processEvent = (ev) => {
+      for (const line of ev.split("\n")) {
+        if (!line.startsWith("data:")) continue;
+        const d = line.slice(5).trim();
+        if (d === "[DONE]") { sawDone = true; continue; }
+        let j; try { j = JSON.parse(d); } catch { continue; }
+        if (j && j.error) {
+          const parsed = parseApiError(j.error, "Generation failed (backend returned error)");
+          const err = new Error(parsed.message);
+          if (parsed.code) err.code = parsed.code;
+          throw err;
+        }
+        const ch = j.choices && j.choices[0];
+        if (ch && ch.delta) {
+          const hasToolDelta = Array.isArray(ch.delta.tool_calls) && ch.delta.tool_calls.length > 0;
+          if (ch.delta.reasoning_content || ch.delta.content || hasToolDelta) {
+            hasOutput = true;
+            if (first == null) {
+              first = performance.now() - t0;
+              if (prefillTarget === a) {
+                prefillTarget = null;
+                scheduleStats();
+              }
+            }
+            delete a.progress;
+            delete a.progressPct;
+            delete a.progressKind;
+          }
+          if (ch.delta.reasoning_content) {
+            if (continuePostThink) a.content += ch.delta.reasoning_content;
+            else a.reasoning = (a.reasoning || "") + ch.delta.reasoning_content;
+          }
+          if (ch.delta.content) a.content += ch.delta.content;
+          if (hasToolDelta) {
+            if (!a.tool_calls) a.tool_calls = [];
+            for (let idxPos = 0; idxPos < ch.delta.tool_calls.length; idxPos++) {
+              const tc = ch.delta.tool_calls[idxPos];
+              const slot = typeof tc.index === "number" ? tc.index : idxPos;
+              if (!a.tool_calls[slot]) a.tool_calls[slot] = { id: "", type: "function", function: { name: "", arguments: "" } };
+              const dst = a.tool_calls[slot];
+              if (tc.id) dst.id = tc.id;
+              if (tc.type) dst.type = tc.type;
+              if (tc.function) {
+                if (tc.function.name) dst.function.name += tc.function.name;
+                if (tc.function.arguments != null) {
+                  dst.function.arguments += typeof tc.function.arguments === "string"
+                    ? tc.function.arguments
+                    : JSON.stringify(tc.function.arguments);
+                }
+              }
+            }
+          }
+        }
+        if (ch && typeof ch.finish_reason === "string" && ch.finish_reason) {
+          sawFinishReason = true;
+          const nextMeta = sanitizeMeta(Object.assign({}, a.meta, { finish: ch.finish_reason }));
+          if (nextMeta) a.meta = nextMeta;
+          if (ch.finish_reason === "error" && !a.error) {
+            a.error = "Generation failed (backend returned error)";
+            a.errorOverflow = false;
+          }
+        }
+        if (j.timings && typeof j.timings === "object" && !Array.isArray(j.timings)) {
+          const nextMeta = sanitizeMeta(Object.assign({}, a.meta, { t: j.timings }));
+          if (nextMeta) a.meta = nextMeta;
+        }
+        renderSoon();
+      }
+    };
+    const drainBuffer = (flushTail) => {
+      buf = buf.replace(/\r\n/g, "\n");
       let k;
       while ((k = buf.indexOf("\n\n")) >= 0) {
         const ev = buf.slice(0, k); buf = buf.slice(k + 2);
-        for (const line of ev.split("\n")) {
-          if (!line.startsWith("data:")) continue;
-          const d = line.slice(5).trim(); if (d === "[DONE]") continue;
-          let j; try { j = JSON.parse(d); } catch { continue; }
-          if (j && j.error) {
-            const parsed = parseApiError(j.error, "Generation failed (backend returned error)");
-            const err = new Error(parsed.message);
-            if (parsed.code) err.code = parsed.code;
-            throw err;
-          }
-          const ch = j.choices && j.choices[0];
-          if (ch && ch.delta) {
-            const hasToolDelta = Array.isArray(ch.delta.tool_calls) && ch.delta.tool_calls.length > 0;
-            if (ch.delta.reasoning_content || ch.delta.content || hasToolDelta) {
-              if (first == null) {
-                first = performance.now() - t0;
-                if (prefillTarget === a) {
-                  prefillTarget = null;
-                  scheduleStats();
-                }
-              }
-              delete a.progress;
-              delete a.progressPct;
-              delete a.progressKind;
-            }
-            if (ch.delta.reasoning_content) {
-              if (continuePostThink) a.content += ch.delta.reasoning_content;
-              else a.reasoning = (a.reasoning || "") + ch.delta.reasoning_content;
-            }
-            if (ch.delta.content) a.content += ch.delta.content;
-            if (hasToolDelta) {
-              if (!a.tool_calls) a.tool_calls = [];
-              for (let idxPos = 0; idxPos < ch.delta.tool_calls.length; idxPos++) {
-                const tc = ch.delta.tool_calls[idxPos];
-                const slot = typeof tc.index === "number" ? tc.index : idxPos;
-                if (!a.tool_calls[slot]) a.tool_calls[slot] = { id: "", type: "function", function: { name: "", arguments: "" } };
-                const dst = a.tool_calls[slot];
-                if (tc.id) dst.id = tc.id;
-                if (tc.type) dst.type = tc.type;
-                if (tc.function) {
-                  if (tc.function.name) dst.function.name += tc.function.name;
-                  if (tc.function.arguments != null) {
-                    dst.function.arguments += typeof tc.function.arguments === "string"
-                      ? tc.function.arguments
-                      : JSON.stringify(tc.function.arguments);
-                  }
-                }
-              }
-            }
-          }
-          if (ch && typeof ch.finish_reason === "string" && ch.finish_reason) {
-            const nextMeta = sanitizeMeta(Object.assign({}, a.meta, { finish: ch.finish_reason }));
-            if (nextMeta) a.meta = nextMeta;
-            if (ch.finish_reason === "error" && !a.error) {
-              a.error = "Generation failed (backend returned error)";
-              a.errorOverflow = false;
-            }
-          }
-          if (j.timings && typeof j.timings === "object" && !Array.isArray(j.timings)) {
-            const nextMeta = sanitizeMeta(Object.assign({}, a.meta, { t: j.timings }));
-            if (nextMeta) a.meta = nextMeta;
-          }
-          renderSoon();
-        }
+        processEvent(ev);
       }
+      if (flushTail && buf.trim()) {
+        const tail = buf; buf = "";
+        processEvent(tail);
+      }
+    };
+    for (;;) {
+      const { value, done } = await rd.read();
+      if (value) buf += dec.decode(value, { stream: true });
+      if (done) {
+        buf += dec.decode();
+        drainBuffer(true);
+        break;
+      }
+      drainBuffer(false);
+    }
+    if (!sawFinishReason && (!sawDone || !hasOutput)) {
+      if (hasOutput) {
+        const nextMeta = sanitizeMeta(Object.assign({}, a.meta, { finish: "interrupted" }));
+        if (nextMeta) a.meta = nextMeta;
+      } else if (continueNode && prevFinish && !(a.meta && a.meta.finish)) {
+        const nextMeta = sanitizeMeta(Object.assign({}, a.meta, { finish: prevFinish }));
+        if (nextMeta) a.meta = nextMeta;
+      }
+      a.error = hasOutput
+        ? "Stream interrupted before completion"
+        : "Stream ended unexpectedly without a response";
+      a.errorOverflow = false;
     }
   } catch (e) {
     if (e.name !== "AbortError") {
@@ -4924,6 +4959,9 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
       a.errorOverflow = isContextOverflowError(a.error, e && e.code);
       if (continueNode && prevFinish && !(a.meta && a.meta.finish)) {
         const nextMeta = sanitizeMeta(Object.assign({}, a.meta, { finish: prevFinish }));
+        if (nextMeta) a.meta = nextMeta;
+      } else if (hasOutput && !(a.meta && a.meta.finish)) {
+        const nextMeta = sanitizeMeta(Object.assign({}, a.meta, { finish: "interrupted" }));
         if (nextMeta) a.meta = nextMeta;
       }
     } else {
