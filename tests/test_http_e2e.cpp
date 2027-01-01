@@ -5,6 +5,7 @@
 // EchoBackend parity, and non-GPU multimodal guard paths.
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -3761,6 +3762,222 @@ void test_empty_messages_rejection(const tok::Tokenizer& tk) {
   srv.stop();
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------
+// Area 9: SSE shutdown termination emits structured server_shutdown error event before data: [DONE]\n\n
+// ---------------------------------------------------------------------------------------------------------------
+void test_sse_shutdown_error_event(const tok::Tokenizer& tk) {
+  auto verify_shutdown_sse = [](const Resp& r) {
+    CHECK_EQ(r.status, 200);
+    const std::string done_marker = "data: [DONE]\n\n";
+    size_t done_pos = r.body.find(done_marker);
+    CHECK(done_pos != std::string::npos);
+
+    // Parse all SSE JSON payloads before [DONE] and verify a structured server_shutdown error event was emitted.
+    bool saw_shutdown_err = false;
+    bool saw_stop_finish = false;
+    size_t pos = 0;
+    while (pos < done_pos) {
+      size_t end = r.body.find("\n\n", pos);
+      if (end == std::string::npos || end > done_pos) break;
+      std::string ev = r.body.substr(pos, end - pos);
+      pos = end + 2;
+      if (ev.rfind("data: ", 0) != 0) continue;
+      std::string payload = ev.substr(6);
+      if (payload == "[DONE]") break;
+      json::Value j = json::parse_or_null(payload);
+      if (j.is_object() && j["error"].is_object()) {
+        if (j["error"]["code"].str() == "server_shutdown" &&
+            j["error"]["type"].str() == "server_error" &&
+            !j["error"]["message"].str().empty()) {
+          saw_shutdown_err = true;
+        }
+      }
+      if (j.is_object() && j["choices"].is_array() && j["choices"].size() > 0 &&
+          j["choices"][0]["finish_reason"].is_string() &&
+          j["choices"][0]["finish_reason"].str() == "stop") {
+        saw_stop_finish = true;
+      }
+    }
+    CHECK(saw_shutdown_err);
+    CHECK(!saw_stop_finish);
+  };
+
+  // Case 1: Active SSE stream aborted mid-generation + queued SSE stream aborted while waiting on gen_mu_.
+  const std::vector<std::pair<std::string, std::string>> endpoints = {
+      {"/v1/chat/completions",
+       R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"thinking_mode":"chat","max_tokens":16})"},
+      {"/v1/completions", R"({"prompt":"hi","stream":true,"max_tokens":16})"},
+  };
+
+  for (const auto& [path, body] : endpoints) {
+    MockBackend be(tk, "shutdown-model");
+    std::mutex mu;
+    std::condition_variable cv;
+    bool first_entered = false;
+    bool release_first = false;
+    const std::vector<int32_t> tok_hi = tk.encode("partial", true, false);
+
+    be.custom_gen = [&](const std::vector<int32_t>&, const server::GenParams&,
+                        const std::function<bool(int32_t)>& emit) -> server::Finish {
+      // Emit one token so active stream has partial output, then pause until server shutdown begins.
+      if (!tok_hi.empty()) {
+        if (!emit(tok_hi[0])) return server::Finish::Cancelled;
+      }
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        first_entered = true;
+      }
+      cv.notify_all();
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait_for(lk, std::chrono::seconds(5), [&] { return release_first; });
+      }
+      // Next emit observes stopping_ and returns false -> Finish::Cancelled.
+      for (size_t i = 1; i < tok_hi.size(); i++) {
+        if (!emit(tok_hi[i])) return server::Finish::Cancelled;
+      }
+      return server::Finish::Stop;
+    };
+
+    server::ServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.max_connections = 8;
+    cfg.worker_threads = 4;
+    cfg.ui_path = "";
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    int port = srv.port();
+
+    Resp r_active;
+    std::thread t_active([&] { r_active = http_req(port, "POST", path, body); });
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      CHECK(cv.wait_for(lk, std::chrono::seconds(5), [&] { return first_entered; }));
+    }
+
+    // Queue a second SSE request behind gen_mu_. Wait until its SSE response headers arrive; this proves the
+    // request body was fully read and handle_chat() reached streaming setup before shutdown begins.
+    int fd_queued = connect_to(port);
+    CHECK(fd_queued >= 0);
+    std::string queued_req =
+        "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+        "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+    CHECK(server::send_all(fd_queued, queued_req.data(), queued_req.size()));
+    std::string queued_buf;
+    const auto headers_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (queued_buf.find("\r\n\r\n") == std::string::npos &&
+           std::chrono::steady_clock::now() < headers_deadline) {
+      struct pollfd pfd{};
+      pfd.fd = fd_queued;
+      pfd.events = POLLIN;
+      if (::poll(&pfd, 1, 50) > 0) {
+        char tmp[1024];
+        ssize_t k = ::recv(fd_queued, tmp, sizeof tmp, 0);
+        if (k <= 0) break;
+        queued_buf.append(tmp, (size_t)k);
+      }
+    }
+    CHECK(queued_buf.find("\r\n\r\n") != std::string::npos);
+
+    // Trigger shutdown, wait until Server::stop() has actually set stopping_, then release the active stream.
+    std::thread stopper([&] { srv.stop(); });
+    const auto stopping_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!srv.is_stopping() && std::chrono::steady_clock::now() < stopping_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(srv.is_stopping());
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      release_first = true;
+    }
+    cv.notify_all();
+
+    stopper.join();
+    t_active.join();
+
+    Resp r_queued;
+    CHECK(read_resp(fd_queued, queued_buf, r_queued));
+    ::close(fd_queued);
+
+    CHECK_EQ(be.call_count, 1);
+    verify_shutdown_sse(r_active);
+    verify_shutdown_sse(r_queued);
+  }
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------
+// Area 9b: Server::stop() stays bounded when an active non-SSE client stalls reading a large response
+// ---------------------------------------------------------------------------------------------------------------
+void test_stop_bounded_with_stalled_client(const tok::Tokenizer& tk) {
+  MockBackend be(tk, "stall-model");
+  be.ctx = 131072;
+  be.set_reply_text("ok");
+
+  server::ServerConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  cfg.max_connections = 4;
+  cfg.worker_threads = 2;
+  cfg.write_timeout_ms = 2000;
+  server::Server srv(tk, be, cfg);
+  std::string err;
+  CHECK(srv.start(&err));
+  const int port = srv.port();
+
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(fd >= 0);
+  int rcvbuf = 4096;
+  (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons((uint16_t)port);
+  inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+  CHECK(::connect(fd, (sockaddr*)&addr, sizeof addr) == 0);
+
+  json::Value rq = json::Value::object();
+  rq.set("content", json::Value(std::string(200000, 'a')));
+  rq.set("tokens", json::Value(true));
+  const std::string body = rq.dump();
+  const std::string req =
+      "POST /v1/tokenize HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+      "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+  CHECK(server::send_all(fd, req.data(), req.size(), 5000));
+
+  // Wait until the server has begun writing the multi-megabyte response; then stop without reading it.
+  struct pollfd pfd{};
+  pfd.fd = fd;
+  pfd.events = POLLIN;
+  CHECK(::poll(&pfd, 1, 5000) > 0);
+
+  std::mutex mu;
+  std::condition_variable cv;
+  bool done = false;
+  const auto t0 = std::chrono::steady_clock::now();
+  std::thread stopper([&] {
+    srv.stop();
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      done = true;
+    }
+    cv.notify_all();
+  });
+  bool finished = false;
+  {
+    std::unique_lock<std::mutex> lk(mu);
+    finished = cv.wait_for(lk, std::chrono::milliseconds(1500), [&] { return done; });
+  }
+  const double stop_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+  CHECK(finished);
+  CHECK(stop_ms < 1000.0);
+  stopper.join();
+  ::close(fd);
+}
+
 }  // namespace
 
 int main() {
@@ -3775,6 +3992,8 @@ int main() {
   test_multimodal_guards(*tk);
   test_http10_and_http11_sse_framing(*tk);
   test_json_parse_caps(*tk);
+  test_sse_shutdown_error_event(*tk);
+  test_stop_bounded_with_stalled_client(*tk);
   test_thinking_without_think_end_vocab();
   test_empty_messages_rejection(*tk);
   fprintf(stderr, "test_http_e2e: %d passed, %d failed\n", g_pass, g_fail);

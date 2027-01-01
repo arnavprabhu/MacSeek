@@ -219,7 +219,8 @@ void test_core_roofline_flags() {
   }
 
   // MACSEEK_AUTO_ARENA (default 0, opt-in 1), MACSEEK_PF_SLOT_AUTO (default 0, opt-in 1),
-  // MACSEEK_PF_COUNT_INFLIGHT (default 0, opt-in 1), MACSEEK_ARENA_REMAINDER (default 1, rollback 0),
+  // MACSEEK_PF_COUNT_INFLIGHT (default 0, opt-in 1), MACSEEK_PF_BULK_QDEPTH_CAP (default 0, override),
+  // MACSEEK_ARENA_REMAINDER (default 1, rollback 0),
   // and explicit MACSEEK_ARENA_GB / MACSEEK_ARENA_CAP_GB / MACSEEK_GPU_BUDGET_GB / MACSEEK_GPU_MARGIN_GB / --arena-gb overrides.
   {
     ScopedEnv g_auto("MACSEEK_AUTO_ARENA", nullptr);
@@ -232,6 +233,7 @@ void test_core_roofline_flags() {
     ScopedEnv g_rem("MACSEEK_ARENA_REMAINDER", nullptr);
     ScopedEnv g_pfa("MACSEEK_PF_SLOT_AUTO", nullptr);
     ScopedEnv g_pfi("MACSEEK_PF_COUNT_INFLIGHT", nullptr);
+    ScopedEnv g_pfb("MACSEEK_PF_BULK_QDEPTH_CAP", nullptr);
 
     CHECK(ms::env_int("MACSEEK_ARENA_REMAINDER", 1) == 1, "MACSEEK_ARENA_REMAINDER default 1");
     {
@@ -242,12 +244,32 @@ void test_core_roofline_flags() {
     auto pf_def = ms::PrefetchEnvConfig::from_env();
     CHECK(!pf_def.slot_auto, "MACSEEK_PF_SLOT_AUTO default 0");
     CHECK(!pf_def.count_inflight, "MACSEEK_PF_COUNT_INFLIGHT default 0");
+    CHECK(pf_def.bulk_qdepth_cap == 0, "MACSEEK_PF_BULK_QDEPTH_CAP default 0");
+    {
+      ScopedEnv o_pfa("MACSEEK_PF_SLOT_AUTO", "1");
+      auto pf_auto = ms::PrefetchEnvConfig::from_env();
+      CHECK(pf_auto.slot_auto, "MACSEEK_PF_SLOT_AUTO=1 opt-in");
+      CHECK(!pf_auto.count_inflight, "MACSEEK_PF_COUNT_INFLIGHT stays default 0 with only SLOT_AUTO=1");
+    }
+    {
+      ScopedEnv o_pfi("MACSEEK_PF_COUNT_INFLIGHT", "1");
+      auto pf_inflight = ms::PrefetchEnvConfig::from_env();
+      CHECK(!pf_inflight.slot_auto, "MACSEEK_PF_SLOT_AUTO stays default 0 with only COUNT_INFLIGHT=1");
+      CHECK(pf_inflight.count_inflight, "MACSEEK_PF_COUNT_INFLIGHT=1 opt-in");
+    }
     {
       ScopedEnv o_pfa("MACSEEK_PF_SLOT_AUTO", "1");
       ScopedEnv o_pfi("MACSEEK_PF_COUNT_INFLIGHT", "1");
+      ScopedEnv o_pfb("MACSEEK_PF_BULK_QDEPTH_CAP", "32");
       auto pf_on = ms::PrefetchEnvConfig::from_env();
-      CHECK(pf_on.slot_auto, "MACSEEK_PF_SLOT_AUTO=1 opt-in");
-      CHECK(pf_on.count_inflight, "MACSEEK_PF_COUNT_INFLIGHT=1 opt-in");
+      CHECK(pf_on.slot_auto, "MACSEEK_PF_SLOT_AUTO=1 opt-in with COUNT_INFLIGHT=1");
+      CHECK(pf_on.count_inflight, "MACSEEK_PF_COUNT_INFLIGHT=1 opt-in with SLOT_AUTO=1");
+      CHECK(pf_on.bulk_qdepth_cap == 32, "MACSEEK_PF_BULK_QDEPTH_CAP=32 override");
+    }
+    {
+      ScopedEnv o_pfb("MACSEEK_PF_BULK_QDEPTH_CAP", "-5");
+      auto pf_bulk_neg = ms::PrefetchEnvConfig::from_env();
+      CHECK(pf_bulk_neg.bulk_qdepth_cap == 0, "negative MACSEEK_PF_BULK_QDEPTH_CAP clamps to 0");
     }
 
     const uint64_t mxfp4_ws = (uint64_t)(269.30 * 1073741824.0);

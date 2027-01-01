@@ -1,11 +1,12 @@
 // Pure-CPU unit and simulation tests for slot-aware decode/verify prefetch policy.
 // Covers:
 //  1) Default mode (MACSEEK_PF_SLOT_AUTO=0, MACSEEK_PF_COUNT_INFLIGHT=0) and opt-in =1 behavior
-//  2) Slot-size threshold selection (MACSEEK_PF_LARGE_SLOT_MB)
+//  2) Slot-size threshold selection (MACSEEK_PF_LARGE_SLOT_MB) and IQ1_S non-activation
 //  3) Explicit environment override precedence (MACSEEK_PRED_K, MACSEEK_PRED_MAX_MISS,
-//     MACSEEK_PF_QDEPTH_CAP, MACSEEK_DEC_LATE_PF, MACSEEK_VERIFY_LATE_PF)
-//  4) qdepth_cap admission logic (prefetch_admit_limit)
-//  5) 2,560-slot MXFP4 (18.00 MiB) LFU prefetch simulation using ms::make_policy(PolicyKind::LFU)
+//     MACSEEK_PF_QDEPTH_CAP, MACSEEK_PF_BULK_QDEPTH_CAP, MACSEEK_DEC_LATE_PF, MACSEEK_VERIFY_LATE_PF)
+//  4) All SLOT_AUTO/COUNT_INFLIGHT rollback/opt-in combinations and explicit overrides
+//  5) Speculative vs bulk qdepth_cap admission logic (prefetch_admit_limit, effective_prefetch_qdepth_cap)
+//  6) 2,560-slot MXFP4 (18.00 MiB) LFU prefetch simulation using ms::make_policy(PolicyKind::LFU)
 #include "store/experts.hpp"
 #include "store/prefetch_policy.hpp"
 
@@ -47,16 +48,19 @@ void clear_prefetch_env() {
   unsetenv("MACSEEK_PRED_K");
   unsetenv("MACSEEK_PRED_MAX_MISS");
   unsetenv("MACSEEK_PF_QDEPTH_CAP");
+  unsetenv("MACSEEK_PF_BULK_QDEPTH_CAP");
   unsetenv("MACSEEK_DEC_LATE_PF");
   unsetenv("MACSEEK_VERIFY_LATE_PF");
 }
 
 void test_defaults_and_thresholds() {
-  // 1) Default mode (MACSEEK_PF_SLOT_AUTO=0, MACSEEK_PF_COUNT_INFLIGHT=0): exact legacy values regardless of slot size.
+  // 1) Default mode (MACSEEK_PF_SLOT_AUTO=0, MACSEEK_PF_COUNT_INFLIGHT=0, MACSEEK_PF_BULK_QDEPTH_CAP=0):
+  // exact legacy values regardless of slot size.
   clear_prefetch_env();
   PrefetchEnvConfig env = PrefetchEnvConfig::from_env();
   CHECK(!env.slot_auto, "default slot_auto should be false");
   CHECK(!env.count_inflight, "default count_inflight should be false");
+  CHECK(env.bulk_qdepth_cap == 0, "default bulk_qdepth_cap should be 0, got %d", env.bulk_qdepth_cap);
   CHECK(env.large_slot_bytes == 12ull * kMiB, "default threshold should be 12 MiB");
 
   constexpr uint64_t k12MiB = 12 * kMiB;
@@ -67,6 +71,7 @@ void test_defaults_and_thresholds() {
     CHECK(p.pred_k == 8, "legacy pred_k=%d expected 8", p.pred_k);
     CHECK(p.pred_max_miss == 0, "legacy pred_max_miss=%d expected 0", p.pred_max_miss);
     CHECK(p.qdepth_cap == 0, "legacy qdepth_cap=%d expected 0", p.qdepth_cap);
+    CHECK(p.bulk_qdepth_cap == 0, "legacy bulk_qdepth_cap=%d expected 0", p.bulk_qdepth_cap);
     CHECK(p.dec_late_pf, "legacy dec_late_pf should be true");
     CHECK(p.verify_late_pf, "legacy verify_late_pf should be true");
   }
@@ -77,22 +82,25 @@ void test_defaults_and_thresholds() {
   env = PrefetchEnvConfig::from_env();
   CHECK(env.slot_auto, "slot_auto should be true when MACSEEK_PF_SLOT_AUTO=1");
   CHECK(env.count_inflight, "count_inflight should be true when MACSEEK_PF_COUNT_INFLIGHT=1");
+  CHECK(env.bulk_qdepth_cap == 0, "default bulk_qdepth_cap should be 0, got %d", env.bulk_qdepth_cap);
 
   // IQ1_S (6.66 MiB) and exact boundary (12.00 MiB) stay at legacy defaults.
   for (uint64_t sb : {kIq1sSlotBytes, k12MiB}) {
     PrefetchPolicy p = resolve_prefetch_policy(env, sb);
     CHECK(!p.large_slot_active, "slot %llu B should not exceed 12 MiB threshold", (unsigned long long)sb);
-    CHECK(p.pred_k == 8 && p.pred_max_miss == 0 && p.qdepth_cap == 0 && p.dec_late_pf && p.verify_late_pf,
+    CHECK(p.pred_k == 8 && p.pred_max_miss == 0 && p.qdepth_cap == 0 && p.bulk_qdepth_cap == 0 &&
+              p.dec_late_pf && p.verify_late_pf,
           "small/boundary slot should stay at legacy defaults");
   }
 
   // Just above 12 MiB and MXFP4 (18.00 MiB) activate MXFP4-tuned defaults when opted in.
   for (uint64_t sb : {k12MiB + kPage, kMxfp4SlotBytes}) {
     PrefetchPolicy p = resolve_prefetch_policy(env, sb);
-    CHECK(p.large_slot_active, "slot %llu B should activate large-slot profile", (unsigned long long)sb);
+    CHECK(p.large_slot_active, "slot %llu B should activate large-slot profile when opted in", (unsigned long long)sb);
     CHECK(p.pred_k == 6, "auto pred_k=%d expected 6", p.pred_k);
     CHECK(p.pred_max_miss == 2, "auto pred_max_miss=%d expected 2", p.pred_max_miss);
     CHECK(p.qdepth_cap == 4, "auto qdepth_cap=%d expected 4", p.qdepth_cap);
+    CHECK(p.bulk_qdepth_cap == 0, "auto bulk_qdepth_cap=%d expected 0", p.bulk_qdepth_cap);
     CHECK(!p.dec_late_pf, "auto dec_late_pf should be false");
     CHECK(!p.verify_late_pf, "auto verify_late_pf should be false");
   }
@@ -111,6 +119,98 @@ void test_defaults_and_thresholds() {
   env = PrefetchEnvConfig::from_env();
   CHECK(resolve_prefetch_policy(env, kIq1sSlotBytes).large_slot_active,
         "6.66 MiB slot should exceed 6 MiB threshold");
+
+  // Custom threshold is ignored while slot_auto is at its default 0.
+  clear_prefetch_env();
+  setenv("MACSEEK_PF_LARGE_SLOT_MB", "6", 1);
+  env = PrefetchEnvConfig::from_env();
+  CHECK(!resolve_prefetch_policy(env, kIq1sSlotBytes).large_slot_active,
+        "threshold must not activate large-slot profile without MACSEEK_PF_SLOT_AUTO=1");
+
+  clear_prefetch_env();
+}
+
+void test_rollback_and_override_combinations() {
+  constexpr uint64_t k12MiB = 12 * kMiB;
+  struct Combo {
+    const char* slot_auto;
+    const char* count_inflight;
+    bool want_slot_auto;
+    bool want_count_inflight;
+  };
+  const Combo combos[] = {
+      {"0", "0", false, false},
+      {"0", "1", false, true},
+      {"1", "0", true, false},
+      {"1", "1", true, true},
+  };
+
+  // Exhaustive SLOT_AUTO x COUNT_INFLIGHT matrix: flags parse independently, and only SLOT_AUTO
+  // controls activation of the large-slot decode/verify profile.
+  for (const Combo& c : combos) {
+    clear_prefetch_env();
+    setenv("MACSEEK_PF_SLOT_AUTO", c.slot_auto, 1);
+    setenv("MACSEEK_PF_COUNT_INFLIGHT", c.count_inflight, 1);
+    PrefetchEnvConfig env = PrefetchEnvConfig::from_env();
+    CHECK(env.slot_auto == c.want_slot_auto, "SLOT_AUTO=%s should parse to %d", c.slot_auto,
+          (int)c.want_slot_auto);
+    CHECK(env.count_inflight == c.want_count_inflight, "COUNT_INFLIGHT=%s should parse to %d", c.count_inflight,
+          (int)c.want_count_inflight);
+    CHECK(env.bulk_qdepth_cap == 0, "bulk cap should stay default 0 for combo %s/%s", c.slot_auto,
+          c.count_inflight);
+
+    for (uint64_t sb : {kIq1sSlotBytes, kMxfp4SlotBytes}) {
+      PrefetchPolicy p = resolve_prefetch_policy(env, sb);
+      const bool expect_large = c.want_slot_auto && sb > k12MiB;
+      CHECK(p.large_slot_active == expect_large, "combo %s/%s slot %llu B large_slot_active expected %d",
+            c.slot_auto, c.count_inflight, (unsigned long long)sb, (int)expect_large);
+      if (expect_large) {
+        CHECK(p.pred_k == 6 && p.pred_max_miss == 2 && p.qdepth_cap == 4 && !p.dec_late_pf && !p.verify_late_pf,
+              "combo %s/%s must select large-slot profile", c.slot_auto, c.count_inflight);
+      } else {
+        CHECK(p.pred_k == 8 && p.pred_max_miss == 0 && p.qdepth_cap == 0 && p.dec_late_pf && p.verify_late_pf,
+              "combo %s/%s must keep legacy profile", c.slot_auto, c.count_inflight);
+      }
+      CHECK(p.bulk_qdepth_cap == 0, "combo %s/%s bulk cap expected 0", c.slot_auto, c.count_inflight);
+    }
+  }
+
+  // SLOT_AUTO=0 with COUNT_INFLIGHT=1 keeps legacy policy, but explicit caps still apply and are
+  // still used by mode-aware admission.
+  clear_prefetch_env();
+  setenv("MACSEEK_PF_SLOT_AUTO", "0", 1);
+  setenv("MACSEEK_PF_COUNT_INFLIGHT", "1", 1);
+  setenv("MACSEEK_PF_QDEPTH_CAP", "3", 1);
+  setenv("MACSEEK_PF_BULK_QDEPTH_CAP", "12", 1);
+  PrefetchEnvConfig env = PrefetchEnvConfig::from_env();
+  PrefetchPolicy p = resolve_prefetch_policy(env, kMxfp4SlotBytes);
+  CHECK(!env.slot_auto && env.count_inflight, "SLOT_AUTO=0/COUNT_INFLIGHT=1 flags expected");
+  CHECK(!p.large_slot_active, "SLOT_AUTO=0/COUNT_INFLIGHT=1 must not activate large-slot profile");
+  CHECK(p.pred_k == 8 && p.pred_max_miss == 0 && p.dec_late_pf && p.verify_late_pf,
+        "SLOT_AUTO=0/COUNT_INFLIGHT=1 must keep legacy thresholded values");
+  CHECK(p.qdepth_cap == 3, "explicit MACSEEK_PF_QDEPTH_CAP=3 expected, got %d", p.qdepth_cap);
+  CHECK(p.bulk_qdepth_cap == 12, "explicit MACSEEK_PF_BULK_QDEPTH_CAP=12 expected, got %d", p.bulk_qdepth_cap);
+  CHECK(effective_prefetch_qdepth_cap(p, PrefetchMode::Speculative) == 3,
+        "rollback + COUNT_INFLIGHT=1 should use explicit speculative cap 3");
+  CHECK(effective_prefetch_qdepth_cap(p, PrefetchMode::Bulk) == 12,
+        "rollback + COUNT_INFLIGHT=1 should use explicit bulk cap 12");
+
+  // SLOT_AUTO=1 with COUNT_INFLIGHT=0 still activates large-slot caps; explicit QDEPTH_CAP overrides auto 4.
+  clear_prefetch_env();
+  setenv("MACSEEK_PF_SLOT_AUTO", "1", 1);
+  setenv("MACSEEK_PF_COUNT_INFLIGHT", "0", 1);
+  setenv("MACSEEK_PF_QDEPTH_CAP", "7", 1);
+  env = PrefetchEnvConfig::from_env();
+  p = resolve_prefetch_policy(env, kMxfp4SlotBytes);
+  CHECK(env.slot_auto && !env.count_inflight, "SLOT_AUTO=1/COUNT_INFLIGHT=0 flags expected");
+  CHECK(p.large_slot_active, "SLOT_AUTO=1/COUNT_INFLIGHT=0 should activate large-slot profile");
+  CHECK(p.pred_k == 6 && p.pred_max_miss == 2 && !p.dec_late_pf && !p.verify_late_pf,
+        "SLOT_AUTO=1/COUNT_INFLIGHT=0 should keep auto profile values");
+  CHECK(p.qdepth_cap == 7, "explicit MACSEEK_PF_QDEPTH_CAP=7 must override auto 4, got %d", p.qdepth_cap);
+  CHECK(effective_prefetch_qdepth_cap(p, PrefetchMode::Speculative) == 7,
+        "speculative effective cap should be explicit 7");
+  CHECK(effective_prefetch_qdepth_cap(p, PrefetchMode::Bulk) == 0,
+        "bulk effective cap should remain 0 without MACSEEK_PF_BULK_QDEPTH_CAP");
 
   clear_prefetch_env();
 }
@@ -181,6 +281,84 @@ void test_qdepth_admission() {
   CHECK(prefetch_admit_limit(4, 0, 2) == 2, "min(room=4, max_issue=2) expected 2");
   CHECK(prefetch_admit_limit(4, 3, 2) == 1, "min(room=1, max_issue=2) expected 1");
   CHECK(prefetch_admit_limit(4, 4, 2) == 0, "at cap with max_issue=2 expected 0");
+
+  // Default env (slot policy off) leaves both modes uncapped unless max_issue is set.
+  clear_prefetch_env();
+  const PrefetchPolicy default_pol = resolve_prefetch_policy(PrefetchEnvConfig::from_env(), kMxfp4SlotBytes);
+  CHECK(effective_prefetch_qdepth_cap(default_pol, PrefetchMode::Speculative) == 0,
+        "default speculative effective cap expected 0");
+  CHECK(effective_prefetch_qdepth_cap(default_pol, PrefetchMode::Bulk) == 0,
+        "default bulk effective cap expected 0");
+  CHECK(prefetch_admit_limit(default_pol, PrefetchMode::Speculative, 16, 0) == -1,
+        "default speculative mode should be unbounded without max_issue");
+  CHECK(prefetch_admit_limit(default_pol, PrefetchMode::Speculative, 16, 256) == 256,
+        "default speculative mode should respect max_issue=256");
+  CHECK(prefetch_admit_limit(default_pol, PrefetchMode::Bulk, 16, 0) == -1,
+        "default bulk mode should be unbounded without max_issue");
+  CHECK(prefetch_admit_limit(default_pol, PrefetchMode::Bulk, 16, 256) == 256,
+        "default bulk mode should respect max_issue=256");
+
+  // Mode-aware admission on MXFP4-T4 with opt-in slot policy (qdepth_cap=4, bulk_qdepth_cap=0).
+  setenv("MACSEEK_PF_SLOT_AUTO", "1", 1);
+  const PrefetchPolicy mxfp4_pol = resolve_prefetch_policy(PrefetchEnvConfig::from_env(), kMxfp4SlotBytes);
+  CHECK(effective_prefetch_qdepth_cap(mxfp4_pol, PrefetchMode::Speculative) == 4,
+        "MXFP4 speculative effective cap expected 4");
+  CHECK(effective_prefetch_qdepth_cap(mxfp4_pol, PrefetchMode::Bulk) == 0,
+        "MXFP4 bulk effective cap expected 0 with opt-in slot policy");
+
+  // Speculative mode enforces qdepth_cap=4 against pending prefetches.
+  CHECK(prefetch_admit_limit(mxfp4_pol, PrefetchMode::Speculative, 0, 0) == 4,
+        "speculative room=4 expected 4");
+  CHECK(prefetch_admit_limit(mxfp4_pol, PrefetchMode::Speculative, 3, 2) == 1,
+        "speculative min(room=1, max_issue=2) expected 1");
+  CHECK(prefetch_admit_limit(mxfp4_pol, PrefetchMode::Speculative, 4, 2) == 0,
+        "speculative at cap expected 0");
+
+  // Bulk mode bypasses decode qdepth_cap=4 and admits full pf_lead (256 experts) when bulk_qdepth_cap=0.
+  CHECK(prefetch_admit_limit(mxfp4_pol, PrefetchMode::Bulk, 0, 0) == -1,
+        "bulk with bulk_qdepth_cap=0 must be unbounded (-1)");
+  CHECK(prefetch_admit_limit(mxfp4_pol, PrefetchMode::Bulk, 16, 0) == -1,
+        "bulk must bypass decode qdepth_cap even with 16 pending prefetches");
+  CHECK(prefetch_admit_limit(mxfp4_pol, PrefetchMode::Bulk, 16, 256) == 256,
+        "bulk with max_issue=256 must admit all 256 experts");
+
+  // Positive MACSEEK_PF_BULK_QDEPTH_CAP caps Bulk mode without affecting Speculative qdepth_cap.
+  setenv("MACSEEK_PF_BULK_QDEPTH_CAP", "64", 1);
+  const PrefetchPolicy bulk_capped = resolve_prefetch_policy(PrefetchEnvConfig::from_env(), kMxfp4SlotBytes);
+  CHECK(effective_prefetch_qdepth_cap(bulk_capped, PrefetchMode::Speculative) == 4,
+        "speculative cap must stay 4 when bulk cap is 64");
+  CHECK(effective_prefetch_qdepth_cap(bulk_capped, PrefetchMode::Bulk) == 64,
+        "bulk cap expected 64");
+  CHECK(prefetch_admit_limit(bulk_capped, PrefetchMode::Bulk, 0, 256) == 64,
+        "bulk cap=64 with pending=0 expected 64");
+  CHECK(prefetch_admit_limit(bulk_capped, PrefetchMode::Bulk, 40, 256) == 24,
+        "bulk cap=64 with pending=40 expected 24");
+  CHECK(prefetch_admit_limit(bulk_capped, PrefetchMode::Bulk, 64, 256) == 0,
+        "bulk cap=64 at cap expected 0");
+
+  // Non-positive MACSEEK_PF_BULK_QDEPTH_CAP clamps to 0 (uncapped).
+  setenv("MACSEEK_PF_BULK_QDEPTH_CAP", "-8", 1);
+  const PrefetchPolicy bulk_neg = resolve_prefetch_policy(PrefetchEnvConfig::from_env(), kMxfp4SlotBytes);
+  CHECK(bulk_neg.bulk_qdepth_cap == 0, "negative MACSEEK_PF_BULK_QDEPTH_CAP should clamp to 0");
+  CHECK(prefetch_admit_limit(bulk_neg, PrefetchMode::Bulk, 16, 0) == -1,
+        "negative bulk cap should remain unbounded");
+
+  // Rollback (SLOT_AUTO=0, COUNT_INFLIGHT=1) with explicit speculative cap: Bulk still bypasses it.
+  clear_prefetch_env();
+  setenv("MACSEEK_PF_SLOT_AUTO", "0", 1);
+  setenv("MACSEEK_PF_COUNT_INFLIGHT", "1", 1);
+  setenv("MACSEEK_PF_QDEPTH_CAP", "3", 1);
+  const PrefetchPolicy rollback_pol = resolve_prefetch_policy(PrefetchEnvConfig::from_env(), kMxfp4SlotBytes);
+  CHECK(effective_prefetch_qdepth_cap(rollback_pol, PrefetchMode::Speculative) == 3,
+        "rollback explicit speculative cap expected 3");
+  CHECK(effective_prefetch_qdepth_cap(rollback_pol, PrefetchMode::Bulk) == 0,
+        "rollback bulk mode must bypass explicit decode cap");
+  CHECK(prefetch_admit_limit(rollback_pol, PrefetchMode::Speculative, 2, 0) == 1,
+        "rollback speculative cap=3 with pending=2 expected 1");
+  CHECK(prefetch_admit_limit(rollback_pol, PrefetchMode::Bulk, 2, 256) == 256,
+        "rollback bulk with max_issue=256 expected 256");
+
+  clear_prefetch_env();
 }
 
 // Deterministic xorshift64* PRNG for reproducible simulation traces.
@@ -443,6 +621,7 @@ void test_2560_slot_lfu_simulation() {
   clear_prefetch_env();
   const PrefetchPolicy base_pol = resolve_prefetch_policy(PrefetchEnvConfig::from_env(), kMxfp4SlotBytes);
   setenv("MACSEEK_PF_SLOT_AUTO", "1", 1);
+  setenv("MACSEEK_PF_COUNT_INFLIGHT", "1", 1);
   const PrefetchPolicy auto_pol = resolve_prefetch_policy(PrefetchEnvConfig::from_env(), kMxfp4SlotBytes);
   clear_prefetch_env();
 
@@ -472,6 +651,7 @@ void test_2560_slot_lfu_simulation() {
 
 int main() {
   test_defaults_and_thresholds();
+  test_rollback_and_override_combinations();
   test_override_precedence();
   test_qdepth_admission();
   test_2560_slot_lfu_simulation();
