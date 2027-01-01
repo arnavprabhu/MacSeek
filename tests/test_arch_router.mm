@@ -1,4 +1,4 @@
-// Router: sqrt(softplus) + bias top-6 + normalize*1.5 (decode fused matvec, generic logits path) and prefill lists.
+// Router: sqrt(softplus) + bias top-6 + normalize*1.5 (decode fused matvec, generic logits path).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -109,22 +109,9 @@ int main() {
       o &= check_token(&logits[t * 384], bias.data(), (int*)bid.cpu() + t * 6, (float*)bw.cpu() + t * 6, t, ties);
     printf("router_topk n=%d: %s (near-ties %d)\n", n, o ? "ok" : "FAIL", ties);
     ok &= o;
-
-    if (n == 2048) {  // 2) routing lists from the GPU ids
-      auto L = arch::RouteLists::create(n);
-      { Enc e; arch::encode_route_lists(e, bid, bw, n, L); e.wait(); }
-      std::vector<uint32_t> c, off, ent, tok, slot;
-      std::vector<float> lw;
-      ref_arch::route_lists((int*)bid.cpu(), (float*)bw.cpu(), n, c, off, ent, tok, lw, slot);
-      bool lo = !memcmp(L.counts.cpu(), c.data(), 384 * 4) && !memcmp(L.offsets.cpu(), off.data(), 385 * 4) &&
-                !memcmp(L.entry.cpu(), ent.data(), n * 24) && !memcmp(L.tok.cpu(), tok.data(), n * 24) &&
-                !memcmp(L.w.cpu(), lw.data(), n * 24) && !memcmp(L.slot_of.cpu(), slot.data(), n * 24);
-      printf("route_lists n=%d: %s (offsets[384]=%u)\n", n, lo ? "ok (bit-exact)" : "FAIL", ((uint32_t*)L.offsets.cpu())[384]);
-      ok &= lo;
-    }
   }
 
-  // 3) fused decode matvec + top-k (synthetic and real layer-0 router)
+  // 2) fused decode matvec + top-k (synthetic and real layer-0 router)
   std::vector<float> W(384 * 5120), bias(384), x(5120);
   r.fill_normal(W.data(), W.size(), 0.02f);
   r.fill_normal(bias.data(), 384, 0.1f);

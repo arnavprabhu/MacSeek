@@ -1,6 +1,10 @@
 #include "core/cli.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <sstream>
 
@@ -356,6 +360,132 @@ void apply_serve_env(const ParsedArgs& args) {
       setenv("MACSEEK_SPEC", args.get("--spec").c_str(), 1);
     }
   }
+}
+
+bool parse_int(std::string_view s, int& out, int min_val, int max_val, std::string* err) {
+  if (s.empty()) {
+    if (err) *err = "expected integer, got empty string";
+    return false;
+  }
+  int v = 0;
+  auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+  if (ec == std::errc::result_out_of_range) {
+    if (err) {
+      *err = "integer out of range [" + std::to_string(min_val) + ", " + std::to_string(max_val) + "]: '" +
+             std::string(s) + "'";
+    }
+    return false;
+  }
+  if (ec != std::errc{} || ptr != s.data() + s.size()) {
+    if (err) *err = "expected integer, got '" + std::string(s) + "'";
+    return false;
+  }
+  if (v < min_val || v > max_val) {
+    if (err) {
+      *err = "integer out of range [" + std::to_string(min_val) + ", " + std::to_string(max_val) + "]: '" +
+             std::string(s) + "'";
+    }
+    return false;
+  }
+  out = v;
+  return true;
+}
+
+bool parse_opt_int(const ParsedArgs& args, std::string_view opt, int default_val, int& out, int min_val, int max_val,
+                   std::string* err) {
+  if (!args.has(opt)) {
+    out = default_val;
+    return true;
+  }
+  std::string raw = args.get(opt);
+  std::string sub_err;
+  if (!parse_int(raw, out, min_val, max_val, &sub_err)) {
+    if (err) *err = "invalid value for " + std::string(opt) + ": " + sub_err;
+    return false;
+  }
+  return true;
+}
+
+bool parse_float(std::string_view s, float& out, float min_val, float max_val, std::string* err) {
+  if (s.empty()) {
+    if (err) *err = "expected finite number, got empty string";
+    return false;
+  }
+  if (s.find('\0') != std::string_view::npos ||
+      std::isspace(static_cast<unsigned char>(s.front())) ||
+      std::isspace(static_cast<unsigned char>(s.back()))) {
+    if (err) *err = "expected finite number, got '" + std::string(s) + "'";
+    return false;
+  }
+  std::string buf(s);
+  errno = 0;
+  char* end = nullptr;
+  float v = std::strtof(buf.c_str(), &end);
+  if (end != buf.c_str() + buf.size()) {
+    if (err) *err = "expected finite number, got '" + std::string(s) + "'";
+    return false;
+  }
+  if (errno == ERANGE || !std::isfinite(v)) {
+    if (err) *err = "number out of finite float range: '" + std::string(s) + "'";
+    return false;
+  }
+  if (v < min_val || v > max_val) {
+    if (err) {
+      std::ostringstream os;
+      os << "number out of range [" << min_val << ", " << max_val << "]: '" << s << "'";
+      *err = os.str();
+    }
+    return false;
+  }
+  out = v;
+  return true;
+}
+
+bool parse_opt_float(const ParsedArgs& args, std::string_view opt, float default_val, float& out, float min_val,
+                     float max_val, std::string* err) {
+  if (!args.has(opt)) {
+    out = default_val;
+    return true;
+  }
+  std::string raw = args.get(opt);
+  std::string sub_err;
+  if (!parse_float(raw, out, min_val, max_val, &sub_err)) {
+    if (err) *err = "invalid value for " + std::string(opt) + ": " + sub_err;
+    return false;
+  }
+  return true;
+}
+
+bool parse_token_ids(std::string_view src, std::vector<int32_t>& out, std::string* err) {
+  out.clear();
+  std::string buf(src);
+  const char* p = buf.c_str();
+  const char* const end = p + buf.size();
+  while (p < end) {
+    if ((*p >= '0' && *p <= '9') || *p == '-') {
+      errno = 0;
+      char* e = nullptr;
+      long v = std::strtol(p, &e, 10);
+      if (e == p) {
+        p++;
+        continue;
+      }
+      if (errno == ERANGE ||
+          v < static_cast<long>(std::numeric_limits<int32_t>::min()) ||
+          v > static_cast<long>(std::numeric_limits<int32_t>::max())) {
+        if (err) {
+          *err = "token ID out of int32 range: '" + std::string(p, static_cast<size_t>(e - p)) + "'";
+        }
+        out.clear();
+        return false;
+      }
+      out.push_back(static_cast<int32_t>(v));
+      p = e;
+    } else {
+      p++;
+    }
+  }
+  return true;
 }
 
 }  // namespace ms::cli

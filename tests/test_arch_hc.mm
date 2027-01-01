@@ -1,4 +1,5 @@
 // hc_step (hc_post + hc_mixes/Sinkhorn + hc_pre + RMSNorm): decode fused/split/rows and prefill MMA/rows vs CPU ref.
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -260,9 +261,7 @@ static bool prefill_f16_exact(const HcData& w, arch_test::Rng& r, const arch::Sc
   const uint16_t* dual16 = (const uint16_t*)bxo_dual16.cpu();
   bool ok16 = true, ok_dual16 = true;
   for (size_t i = 0; i < (size_t)n * 5120; i++) {
-    _Float16 exp_h = (_Float16)base_x[i];
-    uint16_t exp_bits;
-    memcpy(&exp_bits, &exp_h, 2);
+    const uint16_t exp_bits = std::bit_cast<uint16_t>(static_cast<_Float16>(base_x[i]));
     if (got16[i] != exp_bits) ok16 = false;
     if (dual16[i] != exp_bits) ok_dual16 = false;
   }
