@@ -196,8 +196,7 @@ uint16_t f32_to_f16_bits(float v) {
   return std::bit_cast<uint16_t>(static_cast<_Float16>(v));
 #else
   // IEEE-754 binary32 -> binary16 round-to-nearest-even.
-  uint32_t f = 0;
-  std::memcpy(&f, &v, 4);
+  const uint32_t f = std::bit_cast<uint32_t>(v);
   const uint32_t sign = (f >> 16) & 0x8000u;
   const uint32_t exp = (f >> 23) & 0xFFu;
   const uint32_t mant = f & 0x7FFFFFu;
@@ -280,8 +279,7 @@ void quantize_router_pred_layer_bf16(const uint16_t* src, uint8_t* dst, int rows
     for (int b = 0; b < nb; b++) {
       const uint16_t* s = src + (size_t)r * (size_t)cols + (size_t)b * 32;
       for (int i = 0; i < 32; i++) {
-        uint32_t u = ((uint32_t)s[i]) << 16;
-        std::memcpy(&x[i], &u, 4);
+        x[i] = std::bit_cast<float>(((uint32_t)s[i]) << 16);
       }
       uint8_t* blk = dst + (size_t)r * rb + (size_t)b * bb;
       quantize_router_pred_block(x, blk, pred_q4);

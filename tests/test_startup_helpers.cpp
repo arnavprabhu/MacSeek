@@ -5,6 +5,7 @@
 //   4. Model-aware warmup_verify pipeline selection from ExpertLayout
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -349,10 +350,8 @@ void test_router_transforms() {
       }
       // Generate exact-BF16 floats in [-3.5, 3.5] (low 16 bits zero).
       float v = ((float)(int32_t)(next_u32() % 2001) - 1000.0f) * 0.0035f;
-      uint32_t u = 0;
-      std::memcpy(&u, &v, 4);
-      u &= 0xFFFF0000u;
-      std::memcpy(&v, &u, 4);
+      uint32_t u = std::bit_cast<uint32_t>(v) & 0xFFFF0000u;
+      v = std::bit_cast<float>(u);
       raw_u32[l][i] = u;
       raw_f32[l][i] = v;
     }
@@ -457,8 +456,7 @@ void test_router_transforms() {
       const uint32_t orig_u = raw_u32[bad_layer][bad_idx];
       const float orig_f = raw_f32[bad_layer][bad_idx];
       uint32_t perturbed_u = orig_u | 0x0001u;
-      float perturbed_f = 0.0f;
-      std::memcpy(&perturbed_f, &perturbed_u, 4);
+      const float perturbed_f = std::bit_cast<float>(perturbed_u);
       raw_u32[bad_layer][bad_idx] = perturbed_u;
       raw_f32[bad_layer][bad_idx] = perturbed_f;
 
