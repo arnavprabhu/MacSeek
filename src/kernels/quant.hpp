@@ -23,6 +23,11 @@ const char* kname(QType t);
 const char* moe_routed_name(QType t);
 const char* moe_shared_name(QType t);
 const char* mm_moe_name(QType t);
+int gpu_qk(QType t);
+int gpu_lpb(QType t);
+bool mxfp4_opt_env();
+MvCfg matvec_auto_cfg(QType t, int rows, int cols, bool mxfp4_opt);
+MvCfg apply_matvec_cfg_overrides(MvCfg base, MvCfg explicit_cfg, MvCfg env_cfg);
 }  // namespace detail
 
 // Launch shape encode_matvec would use for this matrix (auto table + MACSEEK_MV_* overrides): splitting a matrix into

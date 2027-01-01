@@ -450,6 +450,25 @@ void test_core_roofline_flags() {
     ScopedEnv o0("MACSEEK_QUANT_ALU_LUT", "0");
     CHECK(ms::env_int("MACSEEK_QUANT_ALU_LUT", 0) == 0, "MACSEEK_QUANT_ALU_LUT=0 baseline");
   }
+
+  // MACSEEK_MXFP4_OPT (quant_support.cpp / quant.mm: default 0 = baseline, 1 = opt-in RawHdr + LUT + ks=1 auto_cfg)
+  {
+    ScopedEnv g("MACSEEK_MXFP4_OPT", nullptr);
+    CHECK(ms::env_int("MACSEEK_MXFP4_OPT", 0) == 0, "MACSEEK_MXFP4_OPT default 0");
+    CHECK(!ms::q::detail::mxfp4_opt_env(), "mxfp4_opt_env() default false");
+
+    {
+      ScopedEnv o1("MACSEEK_MXFP4_OPT", "1");
+      CHECK(ms::env_int("MACSEEK_MXFP4_OPT", 0) != 0, "MACSEEK_MXFP4_OPT=1 opt-in");
+      CHECK(ms::q::detail::mxfp4_opt_env(), "mxfp4_opt_env() opt-in true");
+
+      ScopedEnv o0("MACSEEK_MXFP4_OPT", "0");
+      CHECK(ms::env_int("MACSEEK_MXFP4_OPT", 0) == 0, "MACSEEK_MXFP4_OPT=0 baseline");
+      CHECK(!ms::q::detail::mxfp4_opt_env(), "mxfp4_opt_env() explicit 0 false");
+    }
+    CHECK(ms::env_int("MACSEEK_MXFP4_OPT", 0) == 0, "MACSEEK_MXFP4_OPT restored to default 0");
+    CHECK(!ms::q::detail::mxfp4_opt_env(), "mxfp4_opt_env() restored to false");
+  }
 }
 
 bool is_env_name_char(char c) {
