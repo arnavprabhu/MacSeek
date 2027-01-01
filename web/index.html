@@ -204,7 +204,7 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
 .cursor::after { content: "█"; content: "█" / ""; animation: blink 0.8s steps(2, jump-none) infinite; margin-left: 1px; }
 @media (prefers-reduced-motion: reduce) {
   .dot.busy, .cursor::after, .progress.indet i { animation: none; }
-  .progress.indet i { left: 0; width: 100%; opacity: .35; }
+  .progress.indet i { left: 0; width: 100%; background: var(--mute); }
 }
 .err { border: var(--rule); padding: 14px 16px; background: var(--paper); color: var(--ink); }
 .err .err-msg { text-transform: uppercase; font-size: var(--fs-sm); font-weight: 700; letter-spacing: .06em; line-height: 1.5; }
@@ -714,6 +714,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   .dot { forced-color-adjust: none; background: CanvasText; }
   .dot.off { background: Canvas; outline: 1px solid CanvasText; }
   .progress i,
+  .progress.indet i,
   .hbar i,
   .budget-fill { forced-color-adjust: none; background: Highlight; }
   header .acts button[aria-expanded="true"],
