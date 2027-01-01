@@ -416,6 +416,8 @@ bool read_headers(int fd, std::string& buf, HttpRequest& rq, size_t& content_len
   int cl_count = 0;
   int te_count = 0;
   int host_count = 0;
+  int origin_count = 0;
+  int auth_count = 0;
   std::string cl_val;
   std::string te_val;
   while (pos < head.size()) {
@@ -447,11 +449,31 @@ bool read_headers(int fd, std::string& buf, HttpRequest& rq, size_t& content_len
       te_val = val;
     } else if (name == "host") {
       host_count++;
+    } else if (name == "origin") {
+      origin_count++;
+    } else if (name == "authorization") {
+      auth_count++;
     }
-    rq.headers[std::move(name)] = std::move(val);
+    if (name == "connection") {
+      auto it = rq.headers.find(name);
+      if (it == rq.headers.end()) {
+        rq.headers.emplace(std::move(name), std::move(val));
+      } else if (!val.empty()) {
+        if (!it->second.empty()) it->second += ", ";
+        it->second += val;
+      }
+    } else {
+      rq.headers[std::move(name)] = std::move(val);
+    }
   }
   if (host_count > 1) {
     return fail(400, ReadError::BadRequest, "duplicate Host header");
+  }
+  if (origin_count > 1) {
+    return fail(400, ReadError::BadRequest, "duplicate Origin header");
+  }
+  if (auth_count > 1) {
+    return fail(400, ReadError::BadRequest, "duplicate Authorization header");
   }
   if (cl_count > 1) {
     return fail(400, ReadError::BadRequest, "duplicate Content-Length header");
@@ -494,6 +516,10 @@ bool read_headers(int fd, std::string& buf, HttpRequest& rq, size_t& content_len
   return true;
 }
 
+static bool is_valid_quoted_char(unsigned char c) {
+  return c == '\t' || (c >= 0x20 && c != 0x7F);
+}
+
 static bool parse_chunk_size_line(std::string_view line, size_t& size_out, bool& overflow_out) {
   overflow_out = false;
   if (line.empty() || has_cr_lf_nul(line)) return false;
@@ -516,8 +542,68 @@ static bool parse_chunk_size_line(std::string_view line, size_t& size_out, bool&
     i++;
   }
   if (i == 0) return false;
-  while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) i++;
-  if (i < line.size() && line[i] != ';') return false;
+
+  auto skip_bws = [&]() {
+    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) i++;
+  };
+
+  // RFC 9112 §7.1.1:
+  //   chunk-ext      = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
+  //   chunk-ext-name = token
+  //   chunk-ext-val  = token / quoted-string
+  // Bare trailing whitespace with no following ';' is not permitted.
+  while (i < line.size()) {
+    skip_bws();
+    if (i >= line.size() || line[i] != ';') return false;
+    i++;  // consume ';'
+    skip_bws();
+
+    const size_t name_start = i;
+    while (i < line.size() && is_tchar(static_cast<unsigned char>(line[i]))) i++;
+    if (i == name_start) return false;
+
+    const size_t after_name = i;
+    skip_bws();
+    if (i == line.size()) {
+      if (i > after_name) return false;
+      break;
+    }
+    if (line[i] == ';') continue;
+    if (line[i] != '=') return false;
+    i++;  // consume '='
+    skip_bws();
+    if (i >= line.size()) return false;
+
+    if (line[i] == '"') {
+      // RFC 9110 §5.6.4: quoted-string = DQUOTE *( qdtext / quoted-pair ) DQUOTE
+      i++;  // consume opening '"'
+      bool closed = false;
+      while (i < line.size()) {
+        const unsigned char c = static_cast<unsigned char>(line[i]);
+        if (c == '"') {
+          i++;  // consume closing '"'
+          closed = true;
+          break;
+        }
+        if (c == '\\') {
+          i++;
+          if (i >= line.size()) return false;
+          const unsigned char esc = static_cast<unsigned char>(line[i]);
+          if (!is_valid_quoted_char(esc)) return false;
+          i++;
+          continue;
+        }
+        if (!is_valid_quoted_char(c)) return false;
+        i++;
+      }
+      if (!closed) return false;
+    } else {
+      const size_t val_start = i;
+      while (i < line.size() && is_tchar(static_cast<unsigned char>(line[i]))) i++;
+      if (i == val_start) return false;
+    }
+  }
+
   size_out = val;
   return true;
 }
@@ -599,6 +685,8 @@ bool read_body(int fd, std::string& buf, HttpRequest& rq, size_t content_length,
 
     rq.body.clear();
     std::string line;
+    size_t chunk_overhead_bytes = 0;
+    size_t chunk_count = 0;
     for (;;) {
       if (!read_crlf_line(kMaxChunkLineBytes, 400, ReadError::BadRequest, "chunk header line too long", line)) {
         return false;
@@ -608,8 +696,15 @@ bool read_body(int fd, std::string& buf, HttpRequest& rq, size_t content_length,
       if (!parse_chunk_size_line(line, chunk_size, overflow)) {
         return fail(400, ReadError::BadRequest, "invalid chunk size");
       }
+      chunk_overhead_bytes += line.size() + 2;
+      if (chunk_overhead_bytes > kMaxChunkOverheadBytes) {
+        return fail(413, ReadError::TooLarge, "chunked framing overhead too large");
+      }
       if (chunk_size == 0 && !overflow) {
         break;
+      }
+      if (++chunk_count > kMaxChunkCount) {
+        return fail(413, ReadError::TooLarge, "too many chunks");
       }
       if (overflow || chunk_size > max_body || rq.body.size() > max_body - chunk_size ||
           chunk_size > rq.body.max_size() - rq.body.size()) {
@@ -643,6 +738,10 @@ bool read_body(int fd, std::string& buf, HttpRequest& rq, size_t content_length,
         return fail(400, ReadError::BadRequest, "malformed chunk terminator");
       }
       cursor += 2;
+      chunk_overhead_bytes += 2;
+      if (chunk_overhead_bytes > kMaxChunkOverheadBytes) {
+        return fail(413, ReadError::TooLarge, "chunked framing overhead too large");
+      }
       compact_if_needed();
     }
 
@@ -1747,6 +1846,32 @@ static RouteKind classify_route(std::string_view path) {
   return RouteKind::NotFound;
 }
 
+struct ConnectionTokens {
+  bool close = false;
+  bool keep_alive = false;
+};
+
+// RFC 9110 §7.6.1: Connection is a comma-separated list of case-insensitive tokens.
+static ConnectionTokens parse_connection_header(std::string_view value) {
+  ConnectionTokens out;
+  size_t pos = 0;
+  while (pos <= value.size()) {
+    size_t comma = value.find(',', pos);
+    std::string_view seg = (comma == std::string_view::npos) ? value.substr(pos) : value.substr(pos, comma - pos);
+    std::string_view tok = trim_ows(seg);
+    if (!tok.empty()) {
+      if (iequals_ascii(tok, "close")) {
+        out.close = true;
+      } else if (iequals_ascii(tok, "keep-alive")) {
+        out.keep_alive = true;
+      }
+    }
+    if (comma == std::string_view::npos) break;
+    pos = comma + 1;
+  }
+  return out;
+}
+
 void Server::serve_conn(int fd) {
   std::string buf;
   bool first_req = true;
@@ -1786,8 +1911,8 @@ void Server::serve_conn(int fd) {
       return;
     }
     first_req = false;
-    std::string conn = lower(rq.header("connection"));
-    bool keep_alive = rq.version == "HTTP/1.1" ? conn != "close" : conn == "keep-alive";
+    const ConnectionTokens conn = parse_connection_header(rq.header("connection"));
+    bool keep_alive = (rq.version == "HTTP/1.1") ? !conn.close : (conn.keep_alive && !conn.close);
     if (keep_alive) {
       std::lock_guard<std::mutex> lk(pool_mu_);
       if (!pending_fds_.empty()) keep_alive = false;
@@ -1911,7 +2036,23 @@ void Server::serve_conn(int fd) {
       continue;
     }
 
-    // Authenticated POST to a known body-accepting endpoint
+    // Authenticated POST to a known body-accepting endpoint: validate Origin and Content-Type
+    // before buffering any request body (check Origin first so cross-origin non-JSON gets 403).
+    if (!request_origin_allowed(rq, bound_host_, port_, cfg_.cors_origins)) {
+      const bool ka = keep_alive && !has_unread_body;
+      if (!send_response(fd, 403, error_json("origin not allowed"), ka, cors_hdrs, wto) || !ka) {
+        return;
+      }
+      continue;
+    }
+    if (!is_json_content_type(rq.header("content-type"))) {
+      const bool ka = keep_alive && !has_unread_body;
+      if (!send_response(fd, 415, error_json("Content-Type must be application/json"), ka, cors_hdrs, wto) || !ka) {
+        return;
+      }
+      continue;
+    }
+
     if (!read_body(fd, buf, rq, content_length, cfg_.max_body_bytes, &err, &status, rt, &err_kind)) {
       send_read_error(cors_hdrs);
       return;
