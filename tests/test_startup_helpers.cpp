@@ -4,13 +4,17 @@
 //   3. Bit-exact parallel router BF16 check, F32->BF16 copy, and pred_w Q4_0 / Q8_0 quantization
 //   4. Model-aware warmup_verify pipeline selection from ExpertLayout
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -567,6 +571,422 @@ void test_warmup_verify_pipelines() {
   }
 }
 
+// ---- 5. Async slot-guarded arena prefault with sync prefix ----
+
+std::vector<ExpertClassInfo> make_prefault_classes() {
+  // Mirrors UD-IQ1_S 3-class layout (~7 MiB, ~8 MiB, ~9 MiB slots) scaled to realistic counts.
+  std::vector<ExpertClassInfo> classes(3);
+  classes[0].slot_bytes = 7 * kMiB;
+  classes[0].n_slots = 1000;
+  classes[0].layers = {0, 1, 2, 3};
+  classes[1].slot_bytes = 8 * kMiB;
+  classes[1].n_slots = 500;
+  classes[1].layers = {4, 5};
+  classes[2].slot_bytes = 9 * kMiB;
+  classes[2].n_slots = 250;
+  classes[2].layers = {6};
+  return classes;
+}
+
+std::vector<std::vector<int>> make_free_lists(const std::vector<ExpertClassInfo>& classes) {
+  int total = 0;
+  std::vector<int> slot_cls;
+  for (size_t c = 0; c < classes.size(); c++) {
+    for (int i = 0; i < classes[c].n_slots; i++) {
+      slot_cls.push_back((int)c);
+      total++;
+    }
+  }
+  std::vector<std::vector<int>> free_lists(classes.size());
+  // Match ExpertCache::ExpertCache: push high-to-low so back() is lowest index, front() is highest index.
+  for (int s = total - 1; s >= 0; s--) {
+    free_lists[(size_t)slot_cls[(size_t)s]].push_back(s);
+  }
+  return free_lists;
+}
+
+void test_arena_prefault_planning() {
+  const auto classes = make_prefault_classes();
+
+  // 5a. Disabled modes: prefault=0, dry_io=1, wired=1 (mlock).
+  {
+    ArenaPrefaultConfig cfg;
+    cfg.prefault = false;
+    auto p = plan_arena_prefault(classes, cfg);
+    CHECK(p.mode == ArenaPrefaultMode::Disabled);
+    CHECK(p.total_sync_slots == 0 && p.total_async_slots == 0 && p.bg_threads == 0);
+
+    cfg = ArenaPrefaultConfig{};
+    cfg.dry_io = true;
+    p = plan_arena_prefault(classes, cfg);
+    CHECK(p.mode == ArenaPrefaultMode::Disabled);
+
+    cfg = ArenaPrefaultConfig{};
+    cfg.wired = true;
+    p = plan_arena_prefault(classes, cfg);
+    CHECK(p.mode == ArenaPrefaultMode::Disabled);
+  }
+
+  // 5b. MACSEEK_ARENA_PREFAULT_ASYNC=0 rollback -> exact legacy SyncFull mode.
+  {
+    ArenaPrefaultConfig cfg;
+    cfg.prefault = true;
+    cfg.async = false;
+    auto p = plan_arena_prefault(classes, cfg);
+    CHECK(p.mode == ArenaPrefaultMode::SyncFull);
+    CHECK(p.sync_slots_per_class[0] == 1000);
+    CHECK(p.sync_slots_per_class[1] == 500);
+    CHECK(p.sync_slots_per_class[2] == 250);
+    CHECK(p.total_sync_slots == 1750);
+    CHECK(p.total_async_slots == 0);
+    CHECK(p.bg_threads == 0);
+  }
+
+  // 5c. Default SyncPrefixAsyncTail with 512 MiB budget and floor 12 slots/class.
+  {
+    ArenaPrefaultConfig cfg;
+    cfg.sync_budget_bytes = 512 * kMiB;
+    cfg.min_slots_per_class = 12;
+    cfg.bg_threads = 2;
+    auto p = plan_arena_prefault(classes, cfg);
+    CHECK(p.mode == ArenaPrefaultMode::SyncPrefixAsyncTail);
+    for (size_t c = 0; c < classes.size(); c++) {
+      CHECK(p.sync_slots_per_class[c] >= 12);
+      CHECK(p.sync_slots_per_class[c] + p.async_slots_per_class[c] == classes[c].n_slots);
+    }
+    CHECK(p.sync_bytes <= cfg.sync_budget_bytes);
+    CHECK(p.sync_bytes + 9 * kMiB > cfg.sync_budget_bytes);  // budget tightly utilized
+    CHECK(p.total_sync_slots + p.total_async_slots == 1750);
+    CHECK(p.total_async_slots > 1600);
+    CHECK(p.bg_threads == 2);
+  }
+
+  // 5d. Tiny sync budget (0 MiB) still enforces safe per-class slot floor.
+  {
+    ArenaPrefaultConfig cfg;
+    cfg.sync_budget_bytes = 0;
+    cfg.min_slots_per_class = 12;
+    cfg.bg_threads = 99;  // clamped to 8
+    auto p = plan_arena_prefault(classes, cfg);
+    CHECK(p.mode == ArenaPrefaultMode::SyncPrefixAsyncTail);
+    CHECK(p.sync_slots_per_class[0] == 12);
+    CHECK(p.sync_slots_per_class[1] == 12);
+    CHECK(p.sync_slots_per_class[2] == 12);
+    CHECK(p.total_sync_slots == 36);
+    CHECK(p.total_async_slots == 1714);
+    CHECK(p.bg_threads == 8);
+  }
+
+  // 5e. Sync budget >= total arena -> all slots prefaulted synchronously, 0 bg threads spawned.
+  {
+    ArenaPrefaultConfig cfg;
+    cfg.sync_budget_bytes = 64 * kGiB;
+    auto p = plan_arena_prefault(classes, cfg);
+    CHECK(p.mode == ArenaPrefaultMode::SyncPrefixAsyncTail);
+    CHECK(p.total_sync_slots == 1750);
+    CHECK(p.total_async_slots == 0);
+    CHECK(p.bg_threads == 0);
+  }
+}
+
+void test_arena_prefault_pressure_checks() {
+  MemStatus base;
+  base.total = 64 * kGiB;
+  base.available = 20 * kGiB;
+  base.swap_used = 100 * kMiB;
+
+  // Healthy: no swap growth, plenty of headroom.
+  MemStatus ok = base;
+  ok.available = 10 * kGiB;
+  CHECK(check_prefault_memory_pressure(base, ok, 3 * kGiB, 0) == PrefaultStopReason::None);
+
+  // Any swap growth with slack=0 -> SwapGrew.
+  MemStatus swapped = ok;
+  swapped.swap_used = base.swap_used + 16384;
+  CHECK(check_prefault_memory_pressure(base, swapped, 3 * kGiB, 0) == PrefaultStopReason::SwapGrew);
+
+  // Within explicit swap slack -> None; beyond -> SwapGrew.
+  CHECK(check_prefault_memory_pressure(base, swapped, 3 * kGiB, 64 * 1024) == PrefaultStopReason::None);
+  swapped.swap_used = base.swap_used + 128 * kMiB;
+  CHECK(check_prefault_memory_pressure(base, swapped, 3 * kGiB, 64 * kMiB) == PrefaultStopReason::SwapGrew);
+
+  // Available below headroom -> LowAvailableMemory; exact equality -> None.
+  MemStatus low = base;
+  low.available = 3 * kGiB - 1;
+  CHECK(check_prefault_memory_pressure(base, low, 3 * kGiB, 0) == PrefaultStopReason::LowAvailableMemory);
+  low.available = 3 * kGiB;
+  CHECK(check_prefault_memory_pressure(base, low, 3 * kGiB, 0) == PrefaultStopReason::None);
+}
+
+void test_arena_prefault_claim_order_and_exclusivity() {
+  // 2 classes: class 0 has 6 slots [0..5], class 1 has 6 slots [6..11].
+  // Sync prefix = 2 per class: [0, 1] and [6, 7] are Touched; [2..5] and [8..11] are Untouched.
+  std::vector<ExpertClassInfo> classes(2);
+  classes[0].slot_bytes = 64 * 1024;
+  classes[0].n_slots = 6;
+  classes[1].slot_bytes = 64 * 1024;
+  classes[1].n_slots = 6;
+
+  ArenaPrefaultConfig cfg;
+  cfg.min_slots_per_class = 2;
+  cfg.sync_budget_bytes = 0;
+  cfg.bg_threads = 2;
+  const ArenaPrefaultPlan plan = plan_arena_prefault(classes, cfg);
+  CHECK(plan.sync_slots_per_class[0] == 2 && plan.sync_slots_per_class[1] == 2);
+
+  auto free_lists = make_free_lists(classes);
+  // Verify initial free_lists ordering: back() is low index (0 and 6), front() is high index (5 and 11).
+  CHECK(free_lists[0].back() == 0 && free_lists[0].front() == 5);
+  CHECK(free_lists[1].back() == 6 && free_lists[1].front() == 11);
+
+  ArenaPrefaultScheduler sched;
+  sched.init(classes, plan);
+  CHECK(sched.slot_state_locked(0) == SlotPrefaultState::Touched);
+  CHECK(sched.slot_state_locked(1) == SlotPrefaultState::Touched);
+  CHECK(sched.slot_state_locked(2) == SlotPrefaultState::Untouched);
+  CHECK(sched.slot_state_locked(6) == SlotPrefaultState::Touched);
+  CHECK(sched.slot_state_locked(8) == SlotPrefaultState::Untouched);
+
+  // Claim 1: class 0, highest untouched index = 5.
+  int cls = -1, slot = -1;
+  CHECK(sched.claim_next_locked(free_lists, cls, slot));
+  CHECK(cls == 0 && slot == 5);
+  CHECK(sched.slot_state_locked(5) == SlotPrefaultState::Claimed);
+  CHECK(sched.in_progress_locked() == 1);
+  // Slot 5 must NOT be in free_lists[0] while claimed (exclusive ownership).
+  CHECK(std::find(free_lists[0].begin(), free_lists[0].end(), 5) == free_lists[0].end());
+
+  // Claim 2: round-robins to class 1, highest untouched index = 11.
+  CHECK(sched.claim_next_locked(free_lists, cls, slot));
+  CHECK(cls == 1 && slot == 11);
+  CHECK(sched.slot_state_locked(11) == SlotPrefaultState::Claimed);
+  CHECK(sched.in_progress_locked() == 2);
+  CHECK(std::find(free_lists[1].begin(), free_lists[1].end(), 11) == free_lists[1].end());
+
+  // Release slot 5 completed -> transitions to Touched and lands at free_lists[0].back() for demand reuse.
+  sched.release_slot_locked(free_lists, 0, 5, true);
+  CHECK(sched.slot_state_locked(5) == SlotPrefaultState::Touched);
+  CHECK(sched.in_progress_locked() == 1);
+  CHECK(free_lists[0].back() == 5);
+
+  // Release slot 11 incomplete (cancelled) -> returns to Untouched and back into free_lists[1].
+  sched.release_slot_locked(free_lists, 1, 11, false);
+  CHECK(sched.slot_state_locked(11) == SlotPrefaultState::Untouched);
+  CHECK(sched.in_progress_locked() == 0);
+  CHECK(std::find(free_lists[1].begin(), free_lists[1].end(), 11) != free_lists[1].end());
+}
+
+void test_arena_prefault_concurrent_demand_and_teardown() {
+  constexpr size_t kPage = 16384;
+  constexpr size_t kPagesPerSlot = 8;  // 128 KiB per slot
+  constexpr size_t kSlotBytes = kPage * kPagesPerSlot;
+
+  std::vector<ExpertClassInfo> classes(2);
+  classes[0].slot_bytes = kSlotBytes;
+  classes[0].n_slots = 40;
+  classes[1].slot_bytes = kSlotBytes;
+  classes[1].n_slots = 40;
+
+  ArenaPrefaultConfig cfg;
+  cfg.min_slots_per_class = 4;
+  cfg.sync_budget_bytes = 0;
+  cfg.bg_threads = 2;
+  const ArenaPrefaultPlan plan = plan_arena_prefault(classes, cfg);
+
+  // 5f. Concurrent background prefault + simulated demand take_slot_locked / IoPool writes.
+  {
+    const size_t total_slots = 80;
+    std::vector<std::vector<char>> bufs(total_slots, std::vector<char>(kSlotBytes, (char)0x5A));
+    auto free_lists = make_free_lists(classes);
+
+    // Sync-touch prefix slots [0..3] and [40..43].
+    const std::atomic<bool> never_cancel{false};
+    for (int s : {0, 1, 2, 3, 40, 41, 42, 43}) {
+      CHECK(prefault_touch_pages(bufs[(size_t)s].data(), kSlotBytes, kPage, never_cancel));
+    }
+
+    std::mutex mu;
+    std::condition_variable cv;
+    ArenaPrefaultScheduler sched;
+    sched.init(classes, plan);
+
+    // Track active demand slots to assert zero overlap with background prefaulting.
+    std::vector<uint8_t> active_demand(total_slots, 0);
+    std::atomic<bool> overlap_detected{false};
+    std::atomic<bool> demand_done{false};
+
+    MemStatus base;
+    base.total = 64 * kGiB;
+    base.available = 20 * kGiB;
+    base.swap_used = 0;
+
+    std::vector<std::thread> bg;
+    for (int t = 0; t < 2; t++) {
+      bg.emplace_back([&] {
+        run_arena_prefault_worker(
+            sched, mu, cv, free_lists,
+            [&](int /*cls*/, int slot, const std::atomic<bool>& cancel_flag) {
+              {
+                std::lock_guard<std::mutex> g(mu);
+                if (active_demand[(size_t)slot]) overlap_detected.store(true);
+              }
+              return prefault_touch_pages(bufs[(size_t)slot].data(), kSlotBytes, kPage, cancel_flag, 2);
+            },
+            base, [&] { return base; }, 3 * kGiB, 0, 4);
+      });
+    }
+
+    // Demand thread repeatedly pops from free_lists[c].back(), writes a non-zero pattern, verifies it stays intact.
+    std::thread demand([&] {
+      for (int iter = 0; iter < 60; iter++) {
+        const int c = iter & 1;
+        int s = -1;
+        {
+          std::unique_lock<std::mutex> lk(mu);
+          cv.wait(lk, [&] { return !free_lists[(size_t)c].empty(); });
+          s = free_lists[(size_t)c].back();
+          free_lists[(size_t)c].pop_back();
+          active_demand[(size_t)s] = 1;
+        }
+        // Simulate IoPool writing payload bytes to every page of the active slot.
+        const char marker = (char)(0x11 + (iter % 100));
+        for (size_t off = 0; off < kSlotBytes; off += kPage) bufs[(size_t)s][off] = marker;
+        std::this_thread::yield();
+        for (size_t off = 0; off < kSlotBytes; off += kPage) {
+          if (bufs[(size_t)s][off] != marker) overlap_detected.store(true);
+        }
+        {
+          std::lock_guard<std::mutex> g(mu);
+          active_demand[(size_t)s] = 0;
+          free_lists[(size_t)c].push_back(s);
+          cv.notify_all();
+        }
+      }
+      demand_done.store(true);
+    });
+
+    demand.join();
+    for (auto& t : bg) t.join();
+
+    CHECK(!overlap_detected.load());
+    std::lock_guard<std::mutex> g(mu);
+    CHECK(sched.in_progress_locked() == 0);
+    CHECK(free_lists[0].size() == 40 && free_lists[1].size() == 40);
+    const auto st = sched.stats_locked();
+    CHECK(st.stop_reason == PrefaultStopReason::Completed);
+    CHECK(st.async_slots_claimed == st.async_slots_completed);
+    CHECK(st.async_slots_completed > 0);
+  }
+
+  // 5g. Memory-pressure early stop: SwapGrew halts background workers before touching all tail slots.
+  {
+    auto free_lists = make_free_lists(classes);
+    std::mutex mu;
+    std::condition_variable cv;
+    ArenaPrefaultScheduler sched;
+    sched.init(classes, plan);
+
+    MemStatus base;
+    base.total = 64 * kGiB;
+    base.available = 20 * kGiB;
+    base.swap_used = 0;
+
+    std::atomic<int> probes{0};
+    std::vector<std::thread> bg;
+    for (int t = 0; t < 2; t++) {
+      bg.emplace_back([&] {
+        run_arena_prefault_worker(
+            sched, mu, cv, free_lists,
+            [](int, int, const std::atomic<bool>&) { return true; },
+            base,
+            [&] {
+              MemStatus cur = base;
+              if (probes.fetch_add(1) >= 1) cur.swap_used = 16384;  // trigger SwapGrew
+              return cur;
+            },
+            3 * kGiB, 0, 2);
+      });
+    }
+    for (auto& t : bg) t.join();
+    std::lock_guard<std::mutex> g(mu);
+    const auto st = sched.stats_locked();
+    CHECK(st.stop_reason == PrefaultStopReason::SwapGrew);
+    CHECK(st.async_slots_completed < plan.total_async_slots);
+    CHECK(sched.in_progress_locked() == 0);
+    CHECK(free_lists[0].size() == 40 && free_lists[1].size() == 40);
+  }
+
+  // 5h. Memory-pressure early stop: LowAvailableMemory halts background workers early.
+  {
+    auto free_lists = make_free_lists(classes);
+    std::mutex mu;
+    std::condition_variable cv;
+    ArenaPrefaultScheduler sched;
+    sched.init(classes, plan);
+
+    MemStatus base;
+    base.total = 64 * kGiB;
+    base.available = 10 * kGiB;
+    base.swap_used = 0;
+
+    std::vector<std::thread> bg;
+    for (int t = 0; t < 2; t++) {
+      bg.emplace_back([&] {
+        run_arena_prefault_worker(
+            sched, mu, cv, free_lists,
+            [](int, int, const std::atomic<bool>&) { return true; },
+            base,
+            [&] {
+              MemStatus cur = base;
+              cur.available = 2 * kGiB;  // below 3 GiB headroom
+              return cur;
+            },
+            3 * kGiB, 0, 2);
+      });
+    }
+    for (auto& t : bg) t.join();
+    std::lock_guard<std::mutex> g(mu);
+    const auto st = sched.stats_locked();
+    CHECK(st.stop_reason == PrefaultStopReason::LowAvailableMemory);
+    CHECK(st.async_slots_completed < plan.total_async_slots);
+    CHECK(sched.in_progress_locked() == 0);
+    CHECK(free_lists[0].size() == 40 && free_lists[1].size() == 40);
+  }
+
+  // 5i. Rapid construct-and-destroy cancellation stress test (32 iterations).
+  for (int iter = 0; iter < 32; iter++) {
+    std::vector<std::vector<char>> bufs(80, std::vector<char>(kSlotBytes, (char)0x33));
+    auto free_lists = make_free_lists(classes);
+    std::mutex mu;
+    std::condition_variable cv;
+    ArenaPrefaultScheduler sched;
+    sched.init(classes, plan);
+
+    MemStatus base;
+    base.total = 64 * kGiB;
+    base.available = 20 * kGiB;
+    std::vector<std::thread> bg;
+    for (int t = 0; t < 2; t++) {
+      bg.emplace_back([&] {
+        run_arena_prefault_worker(
+            sched, mu, cv, free_lists,
+            [&](int /*cls*/, int slot, const std::atomic<bool>& cancel_flag) {
+              return prefault_touch_pages(bufs[(size_t)slot].data(), kSlotBytes, kPage, cancel_flag, 1);
+            },
+            base, [&] { return base; }, 3 * kGiB, 0, 4);
+      });
+    }
+    if (iter % 2 == 0) std::this_thread::yield();
+    sched.cancel();
+    for (auto& t : bg) t.join();
+    std::lock_guard<std::mutex> g(mu);
+    CHECK(sched.in_progress_locked() == 0);
+    CHECK(free_lists[0].size() == 40 && free_lists[1].size() == 40);
+    const auto st = sched.stats_locked();
+    CHECK(st.stop_reason == PrefaultStopReason::Cancelled || st.stop_reason == PrefaultStopReason::Completed);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -574,6 +994,10 @@ int main() {
   test_metallib_resolution();
   test_router_transforms();
   test_warmup_verify_pipelines();
+  test_arena_prefault_planning();
+  test_arena_prefault_pressure_checks();
+  test_arena_prefault_claim_order_and_exclusivity();
+  test_arena_prefault_concurrent_demand_and_teardown();
   printf("test_startup_helpers: all checks OK\n");
   return 0;
 }

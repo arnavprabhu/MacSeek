@@ -4,10 +4,13 @@
 #include "store/experts.hpp"
 
 #include "core/env.hpp"
+#include "core/startup.hpp"
 #include "core/timer.hpp"
 #include "store/io_pool.hpp"
+#include "store/memguard.hpp"
 #include "store/prefetch_policy.hpp"
 
+#include <pthread.h>
 #include <sys/mman.h>
 
 #include <algorithm>
@@ -83,6 +86,12 @@ ExpertCacheOptions ExpertCacheOptions::from_env() {
   o.policy = p == "lfu" ? PolicyKind::LFU : p == "static" ? PolicyKind::Static : PolicyKind::LRU;
   o.ring_slots = (int)env_int("MACSEEK_RING_SLOTS", o.ring_slots);
   o.prefault = env_int("MACSEEK_ARENA_PREFAULT", 1) != 0;
+  o.prefault_async = env_int("MACSEEK_ARENA_PREFAULT_ASYNC", 1) != 0;
+  long sync_mb = env_int("MACSEEK_ARENA_PREFAULT_SYNC_MB", 512);
+  o.prefault_sync_bytes = sync_mb > 0 ? ((size_t)sync_mb << 20) : 0;
+  o.prefault_threads = std::clamp<int>((int)env_int("MACSEEK_ARENA_PREFAULT_THREADS", 2), 1, 8);
+  double hr_gb = env_f("MACSEEK_HEADROOM_GB", 3.0);
+  o.prefault_headroom_bytes = hr_gb > 0.0 ? (uint64_t)(hr_gb * 1073741824.0) : 0;
   o.wire = env_int("MACSEEK_ARENA_MLOCK", 0) != 0;
   o.class_slack_pct = env_f("MACSEEK_CLASS_SLACK_PCT", 9.0);
   o.pf_cold = env_int("MACSEEK_PF_COLD", 1) != 0;
@@ -114,6 +123,10 @@ struct ExpertCache::Impl {
   std::vector<uint8_t> ring_flag;
   bool stop = false;
   std::thread feeder;
+  // background slot-guarded tail prefault
+  ArenaPrefaultScheduler prefault_sched;
+  std::vector<std::thread> prefault_workers;
+  MemStatus prefault_mem_base;
 };
 
 ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o) : L_(layout), o_(o), p_(std::make_unique<Impl>()) {
@@ -191,7 +204,16 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
     wired = true;
     for (auto& m : p_->maps) if (mlock(m.first, m.second) != 0) { perror("experts: mlock failed (continuing unwired)"); wired = false; break; }
   }
-  if (o_.prefault && !o_.dry_io && !wired) {   // parallel first touch of every page
+  ArenaPrefaultConfig pf_cfg;
+  pf_cfg.prefault = o_.prefault;
+  pf_cfg.async = o_.prefault_async;
+  pf_cfg.wired = wired;
+  pf_cfg.dry_io = o_.dry_io;
+  pf_cfg.sync_budget_bytes = o_.prefault_sync_bytes;
+  pf_cfg.bg_threads = o_.prefault_threads;
+  pf_cfg.headroom_bytes = o_.prefault_headroom_bytes;
+  const ArenaPrefaultPlan pf_plan = plan_arena_prefault(classes_, pf_cfg);
+  if (pf_plan.mode == ArenaPrefaultMode::SyncFull) {   // legacy synchronous full-arena parallel first touch
     std::vector<std::pair<char*, size_t>> parts;
     for (auto& m : p_->maps) for (size_t off = 0; off < m.second; off += 256ull << 20) parts.push_back({m.first + off, std::min<size_t>(256ull << 20, m.second - off)});
     std::atomic<size_t> next{0};
@@ -200,6 +222,23 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
       for (size_t i; (i = next++) < parts.size();) for (size_t o = 0; o < parts[i].second; o += kPage) parts[i].first[o] = 0;
     });
     for (auto& t : th) t.join();
+  } else if (pf_plan.mode == ArenaPrefaultMode::SyncPrefixAsyncTail && pf_plan.total_sync_slots > 0) {
+    // Synchronously zero-touch only the lowest-index prefix slots per class (popped first from free_[c]).
+    std::vector<std::pair<char*, size_t>> sync_ranges;
+    sync_ranges.reserve(pf_plan.total_sync_slots);
+    size_t class_base = 0;
+    for (int c = 0; c < C; c++) {
+      const int n_sync = pf_plan.sync_slots_per_class[(size_t)c];
+      const size_t sb = (size_t)classes_[c].slot_bytes;
+      for (int i = 0; i < n_sync; i++) {
+        sync_ranges.push_back({slots_[class_base + (size_t)i].host, sb});
+      }
+      class_base += (size_t)classes_[c].n_slots;
+    }
+    const std::atomic<bool> never_cancel{false};
+    parallel_for_bounded(sync_ranges.size(), true, 8, [&](size_t idx) {
+      prefault_touch_pages(sync_ranges[idx].first, sync_ranges[idx].second, kPage, never_cancel);
+    });
   }
   free_.assign(C, {});
   for (int s = (int)slots_.size() - 1; s >= 0; s--) free_[slots_[s].cls].push_back(s);
@@ -268,9 +307,36 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
       }
     }
   }
+  // ---- background slot-guarded tail prefault (spawned last after all cache state is initialized) ----
+  if (pf_plan.mode == ArenaPrefaultMode::SyncPrefixAsyncTail && pf_plan.total_async_slots > 0 && pf_plan.bg_threads > 0) {
+    p_->prefault_mem_base = mem_status();
+    p_->prefault_sched.init(classes_, pf_plan);
+    const uint64_t headroom_bytes = pf_cfg.headroom_bytes;
+    const uint64_t swap_slack_bytes = pf_cfg.swap_slack_bytes;
+    const int pressure_interval = pf_cfg.pressure_check_interval;
+    p_->prefault_workers.reserve((size_t)pf_plan.bg_threads);
+    for (int t = 0; t < pf_plan.bg_threads; t++) {
+      p_->prefault_workers.emplace_back([this, headroom_bytes, swap_slack_bytes, pressure_interval] {
+        pthread_setname_np("ms.prefault");
+        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+        run_arena_prefault_worker(
+            p_->prefault_sched, mu_, cv_, free_,
+            [this](int cls, int slot, const std::atomic<bool>& cancel_flag) {
+              return prefault_touch_pages(slots_[(size_t)slot].host, (size_t)classes_[(size_t)cls].slot_bytes, kPage,
+                                          cancel_flag);
+            },
+            p_->prefault_mem_base, [] { return mem_status(); }, headroom_bytes, swap_slack_bytes, pressure_interval);
+      });
+    }
+  }
 }
 
 ExpertCache::~ExpertCache() {
+  if (!p_->prefault_workers.empty()) {
+    p_->prefault_sched.cancel();
+    for (auto& t : p_->prefault_workers) if (t.joinable()) t.join();
+    p_->prefault_workers.clear();
+  }
   { std::unique_lock<std::mutex> lk(mu_); cv_.wait(lk, [&] { return inflight_ == 0; }); }
   if (p_->feeder.joinable()) {
     { std::lock_guard<std::mutex> g(p_->rmu); p_->stop = true; }
