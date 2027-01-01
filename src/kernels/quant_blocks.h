@@ -136,7 +136,7 @@ struct QB_Q4_0 {
   }
 };
 
-// ---------------- MXFP4: {uchar e; uchar qs[16]} 17 B (odd block size -> byte loads; split nibbles: lo=0..15, hi=16..31)
+// ---------------- MXFP4: {uchar e; uchar qs[16]} 17 B (odd block size -> packed_uchar4 loads; split nibbles: lo=0..15, hi=16..31)
 struct QB_MXFP4 {
   static constexpr constant int QK = 32, BB = 17, LPB = 4, EPL = 8, X4 = 2;
   static constexpr constant bool HAS_RAW_HDR = false;
@@ -157,7 +157,8 @@ struct QB_MXFP4 {
     return float((nib & 8u) ? -v : v);
   }
   static inline void fp4_8(device const uchar* p, thread float4& lo, thread float4& hi) {
-    const uint b0 = p[0], b1 = p[1], b2 = p[2], b3 = p[3];
+    const uchar4 b = *(device const packed_uchar4*)p;
+    const uint b0 = b.x, b1 = b.y, b2 = b.z, b3 = b.w;
     lo = float4(fp4_val(b0 & 15u), fp4_val(b1 & 15u), fp4_val(b2 & 15u), fp4_val(b3 & 15u));
     hi = float4(fp4_val(b0 >> 4),  fp4_val(b1 >> 4),  fp4_val(b2 >> 4),  fp4_val(b3 >> 4));
   }
