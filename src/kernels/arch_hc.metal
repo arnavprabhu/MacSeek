@@ -241,6 +241,84 @@ kernel void arch_hc_step_n(device const float* h_in [[buffer(0)]],
                            tgi, tid, T, sg, lane, red, &flag);
 }
 
+// Prefill step part 1 body shared by arch_hc_post_pre_n (F16Out = false) and arch_hc_post_pre_n_f16 (F16Out = true).
+// hc_post (optional) + hc_pre + RMSNorm; writes rstd_h[t] = rsqrt(mean(h_new^2) + eps) for the mixes kernel.
+// h_out may alias h_in. Gating xp_reg[16] and x_out16 behind `if constexpr (F16Out)` keeps zero xp_reg[16]
+// register-pressure overhead on the default FP32 path.
+template <bool F16Out>
+inline void arch_hc_post_pre_n_body(device const float* h_in,
+                                    device float* h_out,
+                                    device const float* x_sub,
+                                    device const float* mix_prev,
+                                    device const float* norm_w,
+                                    device float* x_out,
+                                    device float* rstd_h,
+                                    constant ArchHcParams& p,
+                                    device half* x_out16,
+                                    uint t,
+                                    ushort tid,
+                                    ushort T,
+                                    ushort sg,
+                                    ushort lane,
+                                    threadgroup float* scratch) {
+  const ushort nsg = T / 32;
+  device const float* hi = h_in + (ulong)t * ARCH_HCD;
+  device float* ho = h_out + (ulong)t * ARCH_HCD;
+  device const float* mp = mix_prev + (ulong)t * ARCH_MIX;
+  device float* xo = x_out + (ulong)t * ARCH_DIM;
+  float pre[4], post[4], comb[16];
+  for (uint i = 0; i < 4; i++) { pre[i] = mp[i]; post[i] = mp[4 + i]; }
+  for (uint i = 0; i < 16; i++) comb[i] = mp[8 + i];
+  float xp_reg[F16Out ? 16 : 1];  // ARCH_DIM (5120) / T (512) == 10 <= 16
+  float ssh = 0.0f, ssx = 0.0f;
+  uint k = 0;
+  for (uint d = tid; d < ARCH_DIM; d += T) {
+    float hn[4];
+    for (uint j = 0; j < 4; j++) hn[j] = hi[j * ARCH_DIM + d];
+    if (p.has_post) {
+      float xs = x_sub[(ulong)t * ARCH_DIM + d];
+      float r[4];
+      for (uint i = 0; i < 4; i++) {
+        float acc = post[i] * xs;
+        for (uint j = 0; j < 4; j++) acc += comb[4 * j + i] * hn[j];
+        r[i] = acc;
+      }
+      for (uint i = 0; i < 4; i++) { hn[i] = r[i]; ho[i * ARCH_DIM + d] = r[i]; }
+    }
+    float xp = pre[0] * hn[0] + pre[1] * hn[1] + pre[2] * hn[2] + pre[3] * hn[3];
+    if constexpr (F16Out) {
+      if (k < 16) xp_reg[k] = xp;
+      else if (p.has_pre) xo[d] = xp;
+      k++;
+    } else {
+      if (p.has_pre) xo[d] = xp;
+    }
+    ssh += hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2] + hn[3] * hn[3];
+    ssx += xp * xp;
+  }
+  ssh = arch_tg_sum(ssh, scratch, sg, lane, nsg);
+  ssx = arch_tg_sum(ssx, scratch, sg, lane, nsg);
+  float rx = rsqrt(ssx / float(ARCH_DIM) + p.norm_eps);
+  if (tid == 0) rstd_h[t] = rsqrt(ssh / float(ARCH_HCD) + p.norm_eps);
+  if constexpr (F16Out) {
+    if (p.has_pre || p.has_pre16) {
+      device half* xo16 = x_out16 + (ulong)t * ARCH_DIM;
+      k = 0;
+      for (uint d = tid; d < ARCH_DIM; d += T, k++) {
+        float v = (k < 16 ? xp_reg[k] : xo[d]) * rx * norm_w[d];
+        if (p.has_pre) xo[d] = v;
+        if (p.has_pre16) xo16[d] = half(v);
+      }
+    }
+  } else {
+    (void)x_out16;
+    (void)xp_reg;
+    (void)k;
+    if (p.has_pre)
+      for (uint d = tid; d < ARCH_DIM; d += T) xo[d] = xo[d] * rx * norm_w[d];
+  }
+}
+
 // Prefill step part 1: one threadgroup per token. hc_post (optional) + hc_pre + RMSNorm; writes rstd_h[t] =
 // rsqrt(mean(h_new^2) + eps) for the mixes kernel. h_out may alias h_in.
 kernel void arch_hc_post_pre_n(device const float* h_in [[buffer(0)]],
@@ -257,43 +335,12 @@ kernel void arch_hc_post_pre_n(device const float* h_in [[buffer(0)]],
                                ushort sg [[simdgroup_index_in_threadgroup]],
                                ushort lane [[thread_index_in_simdgroup]]) {
   threadgroup float scratch[32];
-  const ushort nsg = T / 32;
-  device const float* hi = h_in + (ulong)t * ARCH_HCD;
-  device float* ho = h_out + (ulong)t * ARCH_HCD;
-  device const float* mp = mix_prev + (ulong)t * ARCH_MIX;
-  device float* xo = x_out + (ulong)t * ARCH_DIM;
-  float pre[4], post[4], comb[16];
-  for (uint i = 0; i < 4; i++) { pre[i] = mp[i]; post[i] = mp[4 + i]; }
-  for (uint i = 0; i < 16; i++) comb[i] = mp[8 + i];
-  float ssh = 0.0f, ssx = 0.0f;
-  for (uint d = tid; d < ARCH_DIM; d += T) {
-    float hn[4];
-    for (uint j = 0; j < 4; j++) hn[j] = hi[j * ARCH_DIM + d];
-    if (p.has_post) {
-      float xs = x_sub[(ulong)t * ARCH_DIM + d];
-      float r[4];
-      for (uint i = 0; i < 4; i++) {
-        float acc = post[i] * xs;
-        for (uint j = 0; j < 4; j++) acc += comb[4 * j + i] * hn[j];
-        r[i] = acc;
-      }
-      for (uint i = 0; i < 4; i++) { hn[i] = r[i]; ho[i * ARCH_DIM + d] = r[i]; }
-    }
-    float xp = pre[0] * hn[0] + pre[1] * hn[1] + pre[2] * hn[2] + pre[3] * hn[3];
-    if (p.has_pre) xo[d] = xp;
-    ssh += hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2] + hn[3] * hn[3];
-    ssx += xp * xp;
-  }
-  ssh = arch_tg_sum(ssh, scratch, sg, lane, nsg);
-  ssx = arch_tg_sum(ssx, scratch, sg, lane, nsg);
-  float rx = rsqrt(ssx / float(ARCH_DIM) + p.norm_eps);
-  if (tid == 0) rstd_h[t] = rsqrt(ssh / float(ARCH_HCD) + p.norm_eps);
-  if (p.has_pre)
-    for (uint d = tid; d < ARCH_DIM; d += T) xo[d] = xo[d] * rx * norm_w[d];
+  arch_hc_post_pre_n_body<false>(h_in, h_out, x_sub, mix_prev, norm_w, x_out, rstd_h, p, nullptr, t, tid, T, sg, lane,
+                                 scratch);
 }
 
 // Opt-in fused FP16 variant of arch_hc_post_pre_n (dispatched only when x_out16 is requested under MACSEEK_PF_FUSE).
-// Isolated from arch_hc_post_pre_n so the default path incurs zero xp_reg[16] register-pressure overhead.
+// Isolated from arch_hc_post_pre_n via F16Out = true so the default path incurs zero xp_reg[16] register-pressure overhead.
 kernel void arch_hc_post_pre_n_f16(device const float* h_in [[buffer(0)]],
                                    device float* h_out [[buffer(1)]],
                                    device const float* x_sub [[buffer(2)]],
@@ -309,49 +356,8 @@ kernel void arch_hc_post_pre_n_f16(device const float* h_in [[buffer(0)]],
                                    ushort sg [[simdgroup_index_in_threadgroup]],
                                    ushort lane [[thread_index_in_simdgroup]]) {
   threadgroup float scratch[32];
-  const ushort nsg = T / 32;
-  device const float* hi = h_in + (ulong)t * ARCH_HCD;
-  device float* ho = h_out + (ulong)t * ARCH_HCD;
-  device const float* mp = mix_prev + (ulong)t * ARCH_MIX;
-  device float* xo = x_out + (ulong)t * ARCH_DIM;
-  device half* xo16 = x_out16 + (ulong)t * ARCH_DIM;
-  float pre[4], post[4], comb[16];
-  for (uint i = 0; i < 4; i++) { pre[i] = mp[i]; post[i] = mp[4 + i]; }
-  for (uint i = 0; i < 16; i++) comb[i] = mp[8 + i];
-  float xp_reg[16];  // ARCH_DIM (5120) / T (512) == 10 <= 16
-  float ssh = 0.0f, ssx = 0.0f;
-  uint k = 0;
-  for (uint d = tid; d < ARCH_DIM; d += T, k++) {
-    float hn[4];
-    for (uint j = 0; j < 4; j++) hn[j] = hi[j * ARCH_DIM + d];
-    if (p.has_post) {
-      float xs = x_sub[(ulong)t * ARCH_DIM + d];
-      float r[4];
-      for (uint i = 0; i < 4; i++) {
-        float acc = post[i] * xs;
-        for (uint j = 0; j < 4; j++) acc += comb[4 * j + i] * hn[j];
-        r[i] = acc;
-      }
-      for (uint i = 0; i < 4; i++) { hn[i] = r[i]; ho[i * ARCH_DIM + d] = r[i]; }
-    }
-    float xp = pre[0] * hn[0] + pre[1] * hn[1] + pre[2] * hn[2] + pre[3] * hn[3];
-    if (k < 16) xp_reg[k] = xp;
-    else if (p.has_pre) xo[d] = xp;
-    ssh += hn[0] * hn[0] + hn[1] * hn[1] + hn[2] * hn[2] + hn[3] * hn[3];
-    ssx += xp * xp;
-  }
-  ssh = arch_tg_sum(ssh, scratch, sg, lane, nsg);
-  ssx = arch_tg_sum(ssx, scratch, sg, lane, nsg);
-  float rx = rsqrt(ssx / float(ARCH_DIM) + p.norm_eps);
-  if (tid == 0) rstd_h[t] = rsqrt(ssh / float(ARCH_HCD) + p.norm_eps);
-  if (p.has_pre || p.has_pre16) {
-    k = 0;
-    for (uint d = tid; d < ARCH_DIM; d += T, k++) {
-      float v = (k < 16 ? xp_reg[k] : xo[d]) * rx * norm_w[d];
-      if (p.has_pre) xo[d] = v;
-      if (p.has_pre16) xo16[d] = half(v);
-    }
-  }
+  arch_hc_post_pre_n_body<true>(h_in, h_out, x_sub, mix_prev, norm_w, x_out, rstd_h, p, x_out16, t, tid, T, sg, lane,
+                                scratch);
 }
 
 // Prefill mixes, simdgroup-matrix GEMM [n x 20480] . fn^T [20480 x 24] with the Sinkhorn epilogue.

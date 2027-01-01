@@ -180,7 +180,7 @@ struct Bench {
     DecCtx ctx; ctx.cfg = &cfg; ctx.L = &L; ctx.pred_w = &pred; ctx.B = B; ctx.ast = &S; ctx.asc = &asc; ctx.o = c.o;
     for (int t = 0; t < T; t++) {
       const int pos = pos0 + t;
-      arch::encode_embed_q6k(e, embrows, 4200, B.h, 1, 4);
+      arch::encode_embed(e, 14, embrows, 4200, B.h, 1, 4);
       encode_dec_prologue(e, ctx, erow);
       DecSync s;
       if (c.sync >= 0) { s.rdy = (__bridge void*)rdy; s.go = (__bridge void*)go; s.mode = c.sync; }
