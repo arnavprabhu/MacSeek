@@ -160,6 +160,7 @@ struct HttpRequest {
   std::string method, path, query, version;
   std::map<std::string, std::string> headers;  // lower-case keys
   std::string body;
+  bool chunked = false;
   std::string header(const std::string& k) const {
     auto it = headers.find(k);
     return it == headers.end() ? "" : it->second;
@@ -249,7 +250,6 @@ class Server {
   std::mutex pool_mu_;
   std::condition_variable pool_cv_;
   std::atomic<bool> stopping_{false};
-  std::atomic<int> active_{0};
   std::string id_nonce_;
   std::atomic<uint64_t> req_counter_{0};
   std::mutex gen_mu_;
@@ -258,6 +258,8 @@ class Server {
 
 // Low-level helpers (exposed for tests and CLI).
 inline constexpr size_t kMaxRetainedBuf = 64u << 10;
+inline constexpr size_t kMaxChunkOverheadBytes = 1u << 20;
+inline constexpr size_t kMaxChunkCount = 65536;
 
 bool read_headers(int fd, std::string& buf, HttpRequest& rq, size_t& content_length, std::string* err,
                   int* http_status = nullptr,

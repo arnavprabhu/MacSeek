@@ -417,12 +417,18 @@ void test_read_request_and_keepalive(const tok::Tokenizer& tk) {
     CHECK_EQ(err, std::string("bad request line"));
   }
 
-  // 7. Transfer-Encoding: chunked rejection (case-insensitive) -> 501
+  // 7. Transfer-Encoding: chunked decoding (case-insensitive) + unsupported coding -> 501
   {
     server::HttpRequest rq;
     std::string err;
     int status = 0;
-    CHECK(!run_read_request("POST /v1/completions HTTP/1.1\r\nTransfer-Encoding: Chunked\r\n\r\n0\r\n\r\n",
+    CHECK(run_read_request("POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: Chunked\r\n\r\n"
+                           "5\r\n{\"a\":\r\n2\r\n1}\r\n0\r\n\r\n",
+                           1024, rq, err, nullptr, &status));
+    CHECK(rq.chunked);
+    CHECK_EQ(rq.body, std::string("{\"a\":1}"));
+
+    CHECK(!run_read_request("POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip\r\n\r\n",
                             1024, rq, err, nullptr, &status));
     CHECK_EQ(status, 501);
     CHECK_EQ(err, std::string("Transfer-Encoding not supported"));
@@ -459,11 +465,80 @@ void test_read_request_and_keepalive(const tok::Tokenizer& tk) {
     CHECK(r.body.find("body too large") != std::string::npos);
   }
 
-  // 501 when Transfer-Encoding: chunked sent to live server
+  // Chunked POST /v1/completions accepted on live server + keep-alive reuse + 413 oversized + 501 gzip
   {
+    // 9a. Valid multi-chunk POST /v1/completions followed by GET /health on same keep-alive socket
     int fd = connect_to(port);
     CHECK(fd >= 0);
-    std::string raw = "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const std::string p1 = "{\"prompt\":\"hi\",";
+    const std::string p2 = "\"max_tokens\":4}";
+    auto hex_len = [](size_t n) {
+      char b[32];
+      snprintf(b, sizeof b, "%zx", n);
+      return std::string(b);
+    };
+    std::string raw = "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                      "Transfer-Encoding: chunked\r\n\r\n" +
+                      hex_len(p1.size()) + "\r\n" + p1 + "\r\n" +
+                      hex_len(p2.size()) + "\r\n" + p2 + "\r\n0\r\n\r\n";
+    CHECK(server::send_all(fd, raw.data(), raw.size()));
+    std::string buf;
+    Resp r;
+    CHECK(read_resp(fd, buf, r));
+    CHECK_EQ(r.status, 200);
+    {
+      json::Value j;
+      CHECK(json::parse(r.body, j));
+      CHECK_EQ(j["object"].str(), std::string("text_completion"));
+    }
+
+    std::string raw2 = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    CHECK(server::send_all(fd, raw2.data(), raw2.size()));
+    Resp r2;
+    CHECK(read_resp(fd, buf, r2));
+    CHECK_EQ(r2.status, 200);
+    ::close(fd);
+  }
+  {
+    // 9b. Chunked POST /v1/tokenize accepted on live server
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    std::string raw = "POST /v1/tokenize HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                      "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                      "13\r\n{\"content\":\"hello\"}\r\n0\r\n\r\n";
+    CHECK(server::send_all(fd, raw.data(), raw.size()));
+    std::string buf;
+    Resp r;
+    CHECK(read_resp(fd, buf, r));
+    CHECK_EQ(r.status, 200);
+    {
+      json::Value j;
+      CHECK(json::parse(r.body, j));
+      CHECK(j["count"].as_int() > 0);
+    }
+    ::close(fd);
+  }
+  {
+    // 9c. Oversized chunked POST (> max_body_bytes=64) -> 413 Payload Too Large
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    std::string chunk40(40, 'x');
+    std::string raw = "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                      "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                      "28\r\n" + chunk40 + "\r\n28\r\n" + chunk40 + "\r\n0\r\n\r\n";
+    CHECK(server::send_all(fd, raw.data(), raw.size()));
+    std::string buf;
+    Resp r;
+    CHECK(read_resp(fd, buf, r));
+    CHECK_EQ(r.status, 413);
+    CHECK(r.body.find("body too large") != std::string::npos);
+    ::close(fd);
+  }
+  {
+    // 9d. 501 when unsupported Transfer-Encoding: gzip sent to live server
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    std::string raw = "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip\r\n\r\n";
     server::send_all(fd, raw.data(), raw.size());
     std::string buf;
     Resp r;
@@ -778,8 +853,11 @@ void test_routes_and_verbs(const tok::Tokenizer& tk) {
             std::to_string(cfg.max_body_bytes + 1) + "\r\nConnection: close\r\n\r\n",
         413);
     check_raw_head_zero_body(
-        "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip\r\nConnection: close\r\n\r\n",
         501);
+    check_raw_head_zero_body(
+        "HEAD /health HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        413);
 
     // 404 Not Found on unknown route
     CHECK_EQ(http_req(port, "GET", "/nonexistent").status, 404);
@@ -1297,6 +1375,147 @@ void test_chat_streaming_and_protocol(const tok::Tokenizer& tk) {
     for (const auto& e : ev2)
       if (!e["usage"].is_null()) any_usage = true;
     CHECK(!any_usage);
+
+    // /v1/completions stream_options.include_usage (enabled vs omitted)
+    {
+      json::Value crq = json::Value::object();
+      crq.set("prompt", json::Value("hi"));
+      crq.set("stream", json::Value(true));
+      json::Value cso = json::Value::object();
+      cso.set("include_usage", json::Value(true));
+      crq.set("stream_options", std::move(cso));
+      Resp cr = http_req(port, "POST", "/v1/completions", crq.dump());
+      CHECK_EQ(cr.status, 200);
+      CHECK(lower_copy(cr.headers).find("text/event-stream") != std::string::npos);
+      bool cdone = false;
+      auto cev = parse_sse(cr.body, &cdone);
+      CHECK(cdone);
+      CHECK(cev.size() >= 3);
+      const json::Value& cusage = cev.back();
+      CHECK_EQ(cusage["object"].str(), std::string("text_completion"));
+      CHECK_EQ(cusage["id"].str(), cev.front()["id"].str());
+      CHECK(cusage["choices"].is_array() && cusage["choices"].size() == 0);
+      CHECK(cusage["usage"].is_object());
+      int64_t cpt = cusage["usage"]["prompt_tokens"].as_int();
+      int64_t cct = cusage["usage"]["completion_tokens"].as_int();
+      int64_t ctt = cusage["usage"]["total_tokens"].as_int();
+      CHECK(cpt > 0);
+      CHECK_EQ(cct, 5);
+      CHECK_EQ(ctt, cpt + cct);
+
+      Resp cr2 = http_req(port, "POST", "/v1/completions", R"({"prompt":"hi","stream":true})");
+      CHECK_EQ(cr2.status, 200);
+      auto cev2 = parse_sse(cr2.body, &cdone);
+      CHECK(cdone);
+      bool any_cusage = false;
+      for (const auto& e : cev2)
+        if (!e["usage"].is_null()) any_cusage = true;
+      CHECK(!any_cusage);
+    }
+
+    // stream and stream_options validation + explicit null handling on both endpoints
+    auto make_endpoint_req = [&](bool is_chat) {
+      if (is_chat) return make_chat_req("hi", "chat", false);
+      json::Value rq_c = json::Value::object();
+      rq_c.set("prompt", json::Value("hi"));
+      return rq_c;
+    };
+    for (bool is_chat : {true, false}) {
+      const std::string path = is_chat ? "/v1/chat/completions" : "/v1/completions";
+
+      auto expect_400 = [&](const json::Value& req) {
+        const int before = be.call_count;
+        Resp resp = http_req(port, "POST", path, req.dump());
+        CHECK_EQ(resp.status, 400);
+        CHECK_EQ(be.call_count, before);
+      };
+
+      // Non-boolean stream -> 400
+      for (const char* bad_stream_json : {R"("true")", "1", "[]", "{}"}) {
+        json::Value req = make_endpoint_req(is_chat);
+        req.set("stream", json::parse_or_null(bad_stream_json));
+        expect_400(req);
+      }
+
+      // stream_options without stream: true (omitted, false, null) -> 400
+      for (const char* so_json : {"{}", R"({"include_usage":true})"}) {
+        {
+          json::Value req = make_endpoint_req(is_chat);
+          req.set("stream_options", json::parse_or_null(so_json));
+          expect_400(req);
+        }
+        {
+          json::Value req = make_endpoint_req(is_chat);
+          req.set("stream", json::Value(false));
+          req.set("stream_options", json::parse_or_null(so_json));
+          expect_400(req);
+        }
+        {
+          json::Value req = make_endpoint_req(is_chat);
+          req.set("stream", json::Value());
+          req.set("stream_options", json::parse_or_null(so_json));
+          expect_400(req);
+        }
+      }
+
+      // Non-object stream_options with stream: true -> 400
+      for (const char* bad_so_json : {R"("bad")", "1", "true", "[]"}) {
+        json::Value req = make_endpoint_req(is_chat);
+        req.set("stream", json::Value(true));
+        req.set("stream_options", json::parse_or_null(bad_so_json));
+        expect_400(req);
+      }
+
+      // Non-boolean stream_options.include_usage with stream: true -> 400
+      for (const char* bad_iu_json : {R"("true")", "1", "[]", "{}"}) {
+        json::Value req = make_endpoint_req(is_chat);
+        req.set("stream", json::Value(true));
+        json::Value bad_so = json::Value::object();
+        bad_so.set("include_usage", json::parse_or_null(bad_iu_json));
+        req.set("stream_options", std::move(bad_so));
+        expect_400(req);
+      }
+
+      // Explicit null non-streaming cases -> 200 JSON (not SSE)
+      {
+        json::Value req1 = make_endpoint_req(is_chat);
+        req1.set("stream", json::Value());
+        Resp resp1 = http_req(port, "POST", path, req1.dump());
+        CHECK_EQ(resp1.status, 200);
+        CHECK(lower_copy(resp1.headers).find("application/json") != std::string::npos);
+
+        json::Value req2 = make_endpoint_req(is_chat);
+        req2.set("stream", json::Value());
+        req2.set("stream_options", json::Value());
+        Resp resp2 = http_req(port, "POST", path, req2.dump());
+        CHECK_EQ(resp2.status, 200);
+        CHECK(lower_copy(resp2.headers).find("application/json") != std::string::npos);
+
+        json::Value req3 = make_endpoint_req(is_chat);
+        req3.set("stream", json::Value(false));
+        req3.set("stream_options", json::Value());
+        Resp resp3 = http_req(port, "POST", path, req3.dump());
+        CHECK_EQ(resp3.status, 200);
+        CHECK(lower_copy(resp3.headers).find("application/json") != std::string::npos);
+      }
+
+      // Explicit null / empty / false stream_options with stream: true -> 200 SSE without usage chunk
+      for (const char* ok_so_json : {"null", "{}", R"({"include_usage":null})", R"({"include_usage":false})"}) {
+        json::Value req = make_endpoint_req(is_chat);
+        req.set("stream", json::Value(true));
+        req.set("stream_options", json::parse_or_null(ok_so_json));
+        Resp resp = http_req(port, "POST", path, req.dump());
+        CHECK_EQ(resp.status, 200);
+        CHECK(lower_copy(resp.headers).find("text/event-stream") != std::string::npos);
+        bool ok_done = false;
+        auto ok_ev = parse_sse(resp.body, &ok_done);
+        CHECK(ok_done);
+        bool saw_usage = false;
+        for (const auto& e : ok_ev)
+          if (!e["usage"].is_null()) saw_usage = true;
+        CHECK(!saw_usage);
+      }
+    }
   }
 
   // 3. Non-empty streaming reasoning_content deltas before </think> + content deltas after </think>
@@ -2659,6 +2878,60 @@ void test_json_parse_caps(const tok::Tokenizer& tk) {
   srv.stop();
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Area 9: Empty messages rejection on /v1/chat/completions and /v1/tokenize
+// ---------------------------------------------------------------------------------------------------------------
+void test_empty_messages_rejection(const tok::Tokenizer& tk) {
+  MockBackend be(tk);
+  be.ctx = 131072;
+  be.set_reply_text("should never run");
+
+  server::ServerConfig cfg;
+  cfg.port = 0;
+  server::Server srv(tk, be, cfg);
+  CHECK(srv.start());
+
+  auto check_400_invalid = [&](const Resp& r) {
+    CHECK_EQ(r.status, 400);
+    json::Value j;
+    CHECK(json::parse(r.body, j));
+    CHECK_EQ(j["error"]["type"].str(), std::string("invalid_request_error"));
+    CHECK(!j["error"]["message"].str().empty());
+  };
+
+  // POST /v1/chat/completions with empty messages: non-streaming, streaming, tools, response_format
+  check_400_invalid(http_req(srv.port(), "POST", "/v1/chat/completions", R"({"messages":[]})"));
+  CHECK_EQ(be.call_count, 0);
+
+  check_400_invalid(http_req(srv.port(), "POST", "/v1/chat/completions", R"({"messages":[],"stream":true})"));
+  CHECK_EQ(be.call_count, 0);
+
+  check_400_invalid(http_req(
+      srv.port(), "POST", "/v1/chat/completions",
+      R"({"messages":[],"tools":[{"type":"function","function":{"name":"f","parameters":{}}}]})"));
+  CHECK_EQ(be.call_count, 0);
+
+  check_400_invalid(http_req(
+      srv.port(), "POST", "/v1/chat/completions",
+      R"({"messages":[],"response_format":{"type":"json_object"}})"));
+  CHECK_EQ(be.call_count, 0);
+
+  // POST /v1/tokenize rejects {"messages": []} with 400, while {"content": ""} still returns 200 with count: 0
+  check_400_invalid(http_req(srv.port(), "POST", "/v1/tokenize", R"({"messages":[]})"));
+  CHECK_EQ(be.call_count, 0);
+
+  {
+    Resp r = http_req(srv.port(), "POST", "/v1/tokenize", R"({"content":""})");
+    CHECK_EQ(r.status, 200);
+    json::Value j;
+    CHECK(json::parse(r.body, j));
+    CHECK_EQ(j["count"].as_int(-1), 0LL);
+    CHECK_EQ(be.call_count, 0);
+  }
+
+  srv.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -2673,6 +2946,7 @@ int main() {
   test_multimodal_guards(*tk);
   test_http10_and_http11_sse_framing(*tk);
   test_json_parse_caps(*tk);
+  test_empty_messages_rejection(*tk);
   fprintf(stderr, "test_http_e2e: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

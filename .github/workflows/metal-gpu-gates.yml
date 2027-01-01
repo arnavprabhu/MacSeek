@@ -1,0 +1,61 @@
+name: Metal GPU Gates (Self-Hosted macOS)
+
+# Runs Apple Silicon Metal 4 build + CTest suites (cpu + metal_gpu) and optional
+# Gate C model-level checks on a self-hosted 64GB+ Mac runner.
+#
+# Runner setup: register a macOS 26+ 64GB+ Apple Silicon self-hosted runner with
+# labels: self-hosted, macOS, ARM64, metal4.
+#
+# Triggers:
+#   - Manual via workflow_dispatch (optional model_gate toggle)
+#   - Opt-in on pull requests by adding the `run-metal-gpu` label
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_model_gate:
+        description: "Run Gate C model-level checks under tools/modellock.sh (requires local GGUF)"
+        required: false
+        type: boolean
+        default: false
+      gpu_filter:
+        description: "Optional CTest -R regex filter for metal_gpu tests"
+        required: false
+        type: string
+        default: ""
+  pull_request:
+    types: [labeled]
+
+concurrency:
+  # Serialize GPU and model runs so only one process loads Metal workloads at a time.
+  group: metal-gpu-gate
+  cancel-in-progress: false
+
+jobs:
+  metal-gpu-gate:
+    name: Build Metal 4 engine and run GPU gates
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'run-metal-gpu'
+    runs-on: [self-hosted, macOS, ARM64, metal4]
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run Metal GPU gate script
+        run: |
+          args=(--build-dir build-metal-ci)
+          if [ "${{ inputs.run_model_gate }}" = "true" ]; then
+            args+=(--model-gate)
+          fi
+          if [ -n "${{ inputs.gpu_filter }}" ]; then
+            args+=(--filter "${{ inputs.gpu_filter }}")
+          fi
+          ./tools/metal_gate.sh "${args[@]}"
+
+      - name: Upload CTest log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: metal-gpu-ctest-log
+          path: build-metal-ci/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore

@@ -230,7 +230,8 @@ set; when host RAM is clamped at startup (e.g. right after a prior process exits
   macOS) with abs/rel tolerances on random data and the real shapes above; quant dequant is checked bit-exact
   against libggml's dequantize (`test_quant_ref`, test-only link) and self-contained on CPU (`test_quant_ref_cpu`).
   Portable `cpu`-labeled tests run in Linux CI (`.github/workflows/cpu-tests.yml`, `ctest -L cpu`); `metal_gpu` tests
-  require local verification on a 64GB+ Mac.
+  are automated via `tools/metal_gate.sh` and the opt-in self-hosted macOS Metal 4 workflow
+  (`.github/workflows/metal-gpu-gates.yml`, triggered manually or via the `run-metal-gpu` PR label on 64GB+ Macs).
 - (B) algorithm: chunked prefill == one-shot prefill (within fp tolerance); prefill-then-decode == prefill of n+1;
   save/load state round-trip bit-exact; compressor partial groups across chunk boundaries.
 - (C) model: `tools/quality.py` — fixed prompt set (tools/prompts/*.txt), compare full logits at every position

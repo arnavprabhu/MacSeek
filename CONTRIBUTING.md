@@ -27,7 +27,7 @@ cmake --build build-cpu --parallel
 ctest --test-dir build-cpu -L cpu --output-on-failure
 ```
 
-- **Test labels & CI:** CTest splits tests into `cpu` (34 portable C++ `macseek_core` tests plus 2 Node web UI tests when `node` is installed, 36 targets total) and `metal_gpu` (Metal kernel/engine tests linking `macseek_lib`). GitHub Actions runs the `MACSEEK_BUILD_METAL=OFF -DMACSEEK_REQUIRE_NODE_TESTS=ON` / `ctest -L cpu` guardrail suite on `ubuntu-latest` in [`.github/workflows/cpu-tests.yml`](.github/workflows/cpu-tests.yml). `metal_gpu` tests and macOS benchmarks require local verification on a 64GB+ Mac.
+- **Test labels & CI:** CTest splits tests into `cpu` (34 portable C++ `macseek_core` tests plus 2 Node web UI tests when `node` is installed, 36 targets total) and `metal_gpu` (Metal kernel/engine tests linking `macseek_lib`). GitHub Actions runs the `MACSEEK_BUILD_METAL=OFF -DMACSEEK_REQUIRE_NODE_TESTS=ON` / `ctest -L cpu` guardrail suite on `ubuntu-latest` in [`.github/workflows/cpu-tests.yml`](.github/workflows/cpu-tests.yml). `metal_gpu` tests can be run locally with `tools/metal_gate.sh` (add `--model-gate` for Gate C model checks) or on a self-hosted 64GB+ Mac runner via [`.github/workflows/metal-gpu-gates.yml`](.github/workflows/metal-gpu-gates.yml) (manual `workflow_dispatch` or the `run-metal-gpu` PR label).
 
 - Only one process may load the model at a time. Wrap model runs with `tools/modellock.sh`.
 - Model-level checks and quality gates are described in [docs/modules/oracle.md](docs/modules/oracle.md) and [README.md](README.md#correctness).

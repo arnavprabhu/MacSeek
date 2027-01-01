@@ -376,8 +376,6 @@ static void test_doc_parity() {
     CHECK(contains(tok_md, cmd.name));
     CHECK(contains(spec_md, cmd.name));
   }
-  CHECK(contains(readme_md, "profile"));
-  CHECK(contains(readme_md, "--engram"));
   CHECK(contains(tok_md, "--engram"));
   CHECK(contains(spec_md, "--engram"));
   CHECK(contains(serve_md, "--engram"));

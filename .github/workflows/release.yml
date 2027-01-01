@@ -1,0 +1,122 @@
+name: Release
+
+# Publishes GitHub Releases with verified source archives and optional
+# prebuilt Apple Silicon Metal 4 macOS tarballs (via self-hosted runner).
+#
+# Triggers:
+#   - Push a tag matching `v*` (publishes source archive + checksums after CPU tests pass)
+#   - Manual `workflow_dispatch` (can also build & attach macOS arm64 binary via self-hosted runner)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0; defaults to ref name)"
+        required: false
+        type: string
+        default: ""
+      include_macos_binary:
+        description: "Build and attach relocatable macOS arm64 Metal 4 tarball on self-hosted runner"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  source-release:
+    name: Verify CPU suite and package source archive
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and run CPU guardrail tests
+        run: |
+          cmake -S . -B build-cpu -DMACSEEK_BUILD_METAL=OFF -DMACSEEK_REQUIRE_NODE_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-cpu --parallel
+          ctest --test-dir build-cpu -L cpu --no-tests=error --output-on-failure
+
+      - name: Package source tarball and checksum
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          mkdir -p dist
+          git archive --format=tar.gz --prefix="macseek-${TAG}/" -o "dist/macseek-${TAG}-src.tar.gz" HEAD
+          (cd dist && sha256sum "macseek-${TAG}-src.tar.gz" > "macseek-${TAG}-src.tar.gz.sha256")
+
+      - name: Upload source artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-source
+          path: dist/
+
+      - name: Create or update GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "MacSeek ${TAG}" --generate-notes
+          fi
+
+  macos-arm64-binary:
+    name: Build and attach macOS arm64 Metal 4 binary (self-hosted)
+    needs: source-release
+    if: github.event_name == 'workflow_dispatch' && inputs.include_macos_binary == true
+    runs-on: [self-hosted, macOS, ARM64, metal4]
+    concurrency:
+      group: metal-gpu-gate
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Build all targets and run Metal GPU test suite
+        run: |
+          cmake -S . -B build-release -DMACSEEK_BUILD_METAL=ON -DCMAKE_BUILD_TYPE=Release -DMACSEEK_APPLE_MCPU=apple-m1
+          cmake --build build-release --parallel
+          ctest --test-dir build-release -L metal_gpu --no-tests=error --output-on-failure
+
+      - name: Package macOS arm64 release tarball
+        run: |
+          TAG="${{ needs.source-release.outputs.tag }}"
+          ./tools/package_release.sh --version "$TAG" --build-dir build-release --out-dir dist --skip-build
+
+      - name: Upload macOS arm64 release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: dist/
+
+      - name: Attach binary to GitHub Release if tag exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ needs.source-release.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          fi

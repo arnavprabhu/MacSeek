@@ -36,12 +36,15 @@ From-scratch C++20 / Objective-C++ / Metal 4 inference engine streaming 223–23
 ## Quick start
 
 ```sh
+# 0. Check macOS 26+, 64GB+ RAM, build tools, and free disk space (~245 GB)
+git clone https://github.com/arnavprabhu/MacSeek.git && cd MacSeek
+tools/preflight.sh
+
 # 1. Download DeepSeek-V4.1-Flash-1214 (233 GB, 5 splits; auto-discovered from HF cache or ~/.omlx/models)
 pip install -U huggingface_hub
 hf download unsloth/DeepSeek-V4.1-Flash-1214-GGUF --include "UD-IQ1_S/*.gguf"
 
-# 2. Build & test
-git clone https://github.com/arnavprabhu/MacSeek.git && cd MacSeek
+# 2. Build & test (or download a prebuilt tarball from GitHub Releases)
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build
 (cd build && ctest)
 
