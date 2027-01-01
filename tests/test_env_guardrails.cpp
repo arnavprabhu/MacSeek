@@ -650,33 +650,41 @@ void test_moe_prefill_deqq_opt_flags() {
   ScopedEnv g_rd("MACSEEK_MOEP_RD", nullptr);
   ScopedEnv g_rd16("MACSEEK_MOEP_RD16", nullptr);
 
-  // Default: MACSEEK_MOEP_DEQQ_OPT=1 enables optimized QDeqq, MXFP4 TK=64 gu/down, and 2048 B IQ2_S staging
+  // Default: MACSEEK_MOEP_DEQQ_OPT=0 keeps baseline QDeqq, TK=32 MXFP4 gu/down, and 16 B IQ2_S staging
   const bool opt_default = ms::q::moe_prefill_deqq_opt_from_env();
-  CHECK(opt_default, "MACSEEK_MOEP_DEQQ_OPT must default to 1 (enabled)");
+  CHECK(!opt_default, "MACSEEK_MOEP_DEQQ_OPT must default to 0 (opt-in)");
   const auto mxfp4_gu_def = ms::q::moe_prefill_rk(ms::q::QType::MXFP4, false, 0, opt_default);
   const auto mxfp4_dn_def = ms::q::moe_prefill_rk(ms::q::QType::MXFP4, true, 0, opt_default);
-  CHECK(mxfp4_gu_def.tk == 64 && mxfp4_dn_def.tk == 64, "MXFP4 default dispatch must use TK=64 gu/down");
+  const auto q1_dn_def = ms::q::moe_prefill_rk(ms::q::QType::Q1_0, true, 0, opt_default);
+  CHECK(mxfp4_gu_def.tk == 32 && mxfp4_dn_def.tk == 32, "MXFP4 default dispatch must use TK=32 gu/down");
+  CHECK(q1_dn_def.tk == 32, "Q1_0 default down dispatch must stay at TK=32");
   CHECK(ms::q::moe_prefill_rname("q_moe_rgu_", "mxfp4", ms::q::QType::MXFP4, mxfp4_gu_def, opt_default) ==
-            "q_moe_rgu_mxfp4_64x16k64s4",
-        "MXFP4 default gu pipeline name must omit _base");
-  CHECK(ms::q::moe_prefill_tg_bytes(ms::q::QType::IQ2_S, opt_default) == 2048,
-        "IQ2_S default dispatch must use 2048 B threadgroup staging");
+            "q_moe_rgu_mxfp4_64x16k32s4_base",
+        "MXFP4 default gu pipeline name must select _base");
+  CHECK(ms::q::moe_prefill_tg_bytes(ms::q::QType::IQ2_S, opt_default) == 16,
+        "IQ2_S default dispatch must use 16 B threadgroup staging");
 
-  // Rollback: MACSEEK_MOEP_DEQQ_OPT=0 restores _base kernels, TK=32 MXFP4 + down shapes, and 16 B IQ2_S staging
+  // Opt-in: MACSEEK_MOEP_DEQQ_OPT=1 enables optimized QDeqq, MXFP4 TK=64 gu/down, and 2048 B IQ2_S staging
+  {
+    ScopedEnv o_opt("MACSEEK_MOEP_DEQQ_OPT", "1");
+    const bool opt_on = ms::q::moe_prefill_deqq_opt_from_env();
+    CHECK(opt_on, "MACSEEK_MOEP_DEQQ_OPT=1 opt-in must enable deqq_opt");
+    const auto mxfp4_gu_on = ms::q::moe_prefill_rk(ms::q::QType::MXFP4, false, 0, opt_on);
+    const auto mxfp4_dn_on = ms::q::moe_prefill_rk(ms::q::QType::MXFP4, true, 0, opt_on);
+    const auto q1_dn_on = ms::q::moe_prefill_rk(ms::q::QType::Q1_0, true, 0, opt_on);
+    CHECK(mxfp4_gu_on.tk == 64 && mxfp4_dn_on.tk == 64, "MXFP4 opt-in dispatch must use TK=64 gu/down");
+    CHECK(q1_dn_on.tk == 64, "MACSEEK_MOEP_DEQQ_OPT=1 must enable Q1_0 down TK=64");
+    CHECK(ms::q::moe_prefill_rname("q_moe_rgu_", "mxfp4", ms::q::QType::MXFP4, mxfp4_gu_on, opt_on) ==
+              "q_moe_rgu_mxfp4_64x16k64s4",
+          "MXFP4 opt-in gu pipeline name must omit _base");
+    CHECK(ms::q::moe_prefill_tg_bytes(ms::q::QType::IQ2_S, opt_on) == 2048,
+          "IQ2_S opt-in dispatch must use 2048 B threadgroup staging");
+  }
+
+  // Explicit MACSEEK_MOEP_DEQQ_OPT=0 rollback matches the default
   {
     ScopedEnv o_opt("MACSEEK_MOEP_DEQQ_OPT", "0");
-    const bool opt_off = ms::q::moe_prefill_deqq_opt_from_env();
-    CHECK(!opt_off, "MACSEEK_MOEP_DEQQ_OPT=0 rollback must disable deqq_opt");
-    const auto mxfp4_gu_off = ms::q::moe_prefill_rk(ms::q::QType::MXFP4, false, 0, opt_off);
-    const auto mxfp4_dn_off = ms::q::moe_prefill_rk(ms::q::QType::MXFP4, true, 0, opt_off);
-    const auto q1_dn_off = ms::q::moe_prefill_rk(ms::q::QType::Q1_0, true, 0, opt_off);
-    CHECK(mxfp4_gu_off.tk == 32 && mxfp4_dn_off.tk == 32, "MACSEEK_MOEP_DEQQ_OPT=0 must restore MXFP4 TK=32 gu/down");
-    CHECK(q1_dn_off.tk == 32, "MACSEEK_MOEP_DEQQ_OPT=0 must keep Q1_0 down at TK=32");
-    CHECK(ms::q::moe_prefill_rname("q_moe_rgu_", "mxfp4", ms::q::QType::MXFP4, mxfp4_gu_off, opt_off) ==
-              "q_moe_rgu_mxfp4_64x16k32s4_base",
-          "MACSEEK_MOEP_DEQQ_OPT=0 must select _base kernel for MXFP4");
-    CHECK(ms::q::moe_prefill_tg_bytes(ms::q::QType::IQ2_S, opt_off) == 16,
-          "MACSEEK_MOEP_DEQQ_OPT=0 must restore 16 B IQ2_S threadgroup staging");
+    CHECK(!ms::q::moe_prefill_deqq_opt_from_env(), "MACSEEK_MOEP_DEQQ_OPT=0 rollback must disable deqq_opt");
   }
 
   // Explicit MACSEEK_MOEP_RGU* / MACSEEK_MOEP_RD* shape overrides still override default TK and allow class disable

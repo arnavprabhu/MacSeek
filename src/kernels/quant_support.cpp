@@ -82,7 +82,7 @@ bool moe_routed_supported(QType t) { return detail::moe_routed_name(t) != nullpt
 bool moe_shared_supported(QType t) { return detail::moe_shared_name(t) != nullptr && detail::mm_moe_name(t) != nullptr; }
 
 bool moe_prefill_deqq_opt_from_env() {
-  return env_int("MACSEEK_MOEP_DEQQ_OPT", 1) != 0;
+  return env_int("MACSEEK_MOEP_DEQQ_OPT", 0) != 0;
 }
 
 MoeRKern moe_prefill_rk(QType t, bool down, int cls, bool deqq_opt) {
