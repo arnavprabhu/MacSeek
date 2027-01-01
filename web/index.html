@@ -147,9 +147,9 @@ main.nosettings .chat { border-right: none; }
 #log { overflow-y: auto; min-height: 0; min-width: 0; }
 .empty { padding: 48px 32px; color: var(--mute); text-transform: uppercase; letter-spacing: .1em; font-size: var(--fs-sm); }
 .empty .hero { font-size: var(--fs-display); font-weight: 700; line-height: 1; letter-spacing: -.02em; margin: 0 0 16px; color: var(--ink); text-transform: none; overflow-wrap: anywhere; }
-.msg { display: grid; grid-template-columns: 112px minmax(0, 1fr); border-bottom: var(--hair); }
+.msg { display: grid; grid-template-columns: clamp(112px, 7rem, 192px) minmax(0, 1fr); border-bottom: var(--hair); }
 .msg .who { padding: 14px 12px; border-right: var(--hair); text-transform: uppercase; letter-spacing: .1em; font-size: var(--fs-xs);
-  display: flex; flex-direction: column; gap: 8px; }
+  display: flex; flex-direction: column; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
 .msg .who .n { font-size: var(--fs-lg); font-weight: 700; letter-spacing: 0; line-height: 1; }
 .msg.user .who { background: var(--ink); color: var(--paper); }
 .msg .body { padding: 14px 20px; min-width: 0; overflow-wrap: anywhere; }
@@ -204,7 +204,7 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
 .cursor::after { content: "█"; content: "█" / ""; animation: blink 0.8s steps(2, jump-none) infinite; margin-left: 1px; }
 @media (prefers-reduced-motion: reduce) {
   .dot.busy, .cursor::after, .progress.indet i { animation: none; }
-  .progress.indet i { left: 0; width: 100%; opacity: .35; }
+  .progress.indet i { left: 0; width: 100%; background: var(--mute); }
 }
 .err { border: var(--rule); padding: 14px 16px; background: var(--paper); color: var(--ink); }
 .err .err-msg { text-transform: uppercase; font-size: var(--fs-sm); font-weight: 700; letter-spacing: .06em; line-height: 1.5; }
@@ -422,11 +422,13 @@ form#composer.dragover { outline: 2px solid var(--ink); outline-offset: -4px; ba
 #zoom-modal[open] { display: flex; align-items: center; justify-content: center; }
 #zoom-modal::backdrop { background: rgba(0, 0, 0, 0.84); }
 .zoom-frame {
-  background: var(--paper); border: var(--rule); max-width: 92vw; max-height: 92vh;
+  background: var(--paper); border: var(--rule);
+  max-width: min(92vw, 100%); max-height: min(92vh, 100%); max-height: min(92dvh, 100%);
+  min-width: 0; min-height: 0; overflow: hidden;
   display: flex; flex-direction: column;
 }
 .zoom-bar {
-  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-shrink: 0;
   padding: 6px 12px; border-bottom: var(--hair); font-size: var(--fs-xs); text-transform: uppercase;
   letter-spacing: .08em; font-variant-numeric: tabular-nums;
 }
@@ -439,8 +441,14 @@ form#composer.dragover { outline: 2px solid var(--ink); outline-offset: -4px; ba
 .zoom-bar button:hover { background: var(--paper); color: var(--ink); }
 .zoom-bar button:focus-visible { outline: 2px solid var(--paper); outline-offset: -3px; }
 .zoom-bar button:hover:focus-visible { outline: 2px solid var(--ink); outline-offset: -3px; }
-.zoom-body { padding: 12px; background: var(--code-bg); display: flex; align-items: center; justify-content: center; overflow: auto; }
-.zoom-body img { max-width: 86vw; max-height: 80vh; object-fit: contain; display: block; border: var(--hair); background: var(--paper); }
+.zoom-body {
+  padding: 12px; background: var(--code-bg); flex: 1 1 auto; min-height: 0; min-width: 0;
+  display: flex; flex-direction: column; align-items: safe center; justify-content: safe center; overflow: auto;
+}
+.zoom-body img {
+  max-width: 100%; max-height: 100%; min-width: 0; min-height: 0; width: auto; height: auto; flex: 0 1 auto;
+  object-fit: contain; display: block; border: var(--hair); background: var(--paper);
+}
 
 /* ---------- settings & telemetry sidebar ---------- */
 aside { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
@@ -637,7 +645,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   #budget-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #budget-rem { flex-shrink: 0; white-space: nowrap; }
   .msg { grid-template-columns: minmax(0, 1fr); }
-  .msg .who { flex-direction: row; align-items: baseline; border-right: none; border-bottom: var(--hair); padding: 6px 12px; }
+  .msg .who { flex-direction: row; flex-wrap: wrap; align-items: baseline; border-right: none; border-bottom: var(--hair); padding: 6px 12px; }
   #attach-text { padding: 0 12px; }
   #attach { min-width: var(--target-min); padding: 0 12px; }
   #send { min-width: var(--target-min); padding: 0 14px; }
@@ -714,6 +722,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   .dot { forced-color-adjust: none; background: CanvasText; }
   .dot.off { background: Canvas; outline: 1px solid CanvasText; }
   .progress i,
+  .progress.indet i,
   .hbar i,
   .budget-fill { forced-color-adjust: none; background: Highlight; }
   header .acts button[aria-expanded="true"],
@@ -1052,12 +1061,12 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
           <button type="button" id="sidebar-import-json">IMPORT JSON</button>
         </div>
         <input id="import-json-input" type="file" accept=".json,application/json" hidden>
-        <div class="storage-notice" id="storage-import-notice" role="alert" hidden>
-          <span id="storage-import-notice-text"></span>
+        <div class="storage-notice" id="storage-import-notice" hidden>
+          <span id="storage-import-notice-text" role="alert"></span>
           <button type="button" id="storage-import-notice-close" aria-label="Dismiss import notice">×</button>
         </div>
-        <div class="storage-confirm" id="storage-import-confirm" role="alert" hidden>
-          <span id="storage-import-confirm-text">REPLACE ACTIVE TRANSCRIPT?</span>
+        <div class="storage-confirm" id="storage-import-confirm" role="region" aria-labelledby="storage-import-confirm-text" hidden>
+          <span id="storage-import-confirm-text" role="status" aria-live="polite">REPLACE ACTIVE TRANSCRIPT?</span>
           <div class="storage-confirm-acts">
             <button type="button" class="primary" id="storage-import-confirm-ok">REPLACE</button>
             <button type="button" id="storage-import-confirm-cancel">CANCEL</button>
@@ -1691,7 +1700,7 @@ function formatTranscriptMarkdown(path = getActivePath()) {
     if (m.role === "user") {
       const parts = [`## ${num} · User`];
       if (Array.isArray(m.images) && m.images.length) {
-        const validImgs = m.images.filter((img) => img && safeImageUrl(img.dataUrl));
+        const validImgs = m.images.filter((img) => safeImageFor(img));
         if (validImgs.length) {
           parts.push(validImgs.map((img) => {
             const dims = Number(img.width) && Number(img.height) ? ` (${Number(img.width)}x${Number(img.height)})` : "";
@@ -1784,6 +1793,7 @@ function showImportConfirm(importedTree, nodeCount) {
   const txt = $("#storage-import-confirm-text");
   if (txt) txt.textContent = `REPLACE ACTIVE CHAT WITH ${nodeCount} MSG${nodeCount === 1 ? "" : "S"}?`;
   if (el) el.hidden = false;
+  restoreFocus(["#storage-import-confirm-cancel", "#storage-import-confirm-ok"]);
 }
 function clearImportConfirm() {
   pendingImportTree = null;
@@ -1898,14 +1908,21 @@ if (sidebarImportBtn && importJsonInput) {
   });
 }
 const importNoticeCloseBtn = $("#storage-import-notice-close");
-if (importNoticeCloseBtn) importNoticeCloseBtn.addEventListener("click", clearImportNotice);
+if (importNoticeCloseBtn) importNoticeCloseBtn.addEventListener("click", () => {
+  clearImportNotice();
+  restoreFocus(["#sidebar-import-json", "#togglesettings", "#input"]);
+});
 const importConfirmOkBtn = $("#storage-import-confirm-ok");
 if (importConfirmOkBtn) importConfirmOkBtn.addEventListener("click", () => {
   if (busy || !pendingImportTree) return;
   applyImportedTree(pendingImportTree);
+  restoreFocus(["#sidebar-import-json", "#togglesettings", "#input"]);
 });
 const importConfirmCancelBtn = $("#storage-import-confirm-cancel");
-if (importConfirmCancelBtn) importConfirmCancelBtn.addEventListener("click", clearImportConfirm);
+if (importConfirmCancelBtn) importConfirmCancelBtn.addEventListener("click", () => {
+  clearImportConfirm();
+  restoreFocus(["#sidebar-import-json", "#togglesettings", "#input"]);
+});
 const warnDismissBtn = $("#warn-dismiss");
 if (warnDismissBtn) warnDismissBtn.addEventListener("click", () => {
   storageState.warningDismissed = true;
@@ -1916,7 +1933,20 @@ const warnTrimBtn = $("#warn-trim");
 if (warnTrimBtn) warnTrimBtn.addEventListener("click", () => {
   if (busy || !getActivePath().length) return;
   trimOldestTurn(false);
-  save(); render(); renderTray(); updateCurl(); scheduleBudget(true);
+  const savePromise = save();
+  render(); renderTray(); updateCurl(); scheduleBudget(true);
+  if (!isFocusableControl(warnTrimBtn)) {
+    restoreFocus(["#warn-export", "#warn-dismiss", "#export-json", "#input"]);
+  }
+  if (savePromise && typeof savePromise.then === "function") {
+    savePromise.then(() => {
+      const active = document.activeElement;
+      const warnEl = $("#storage-warn");
+      if (warnEl && warnEl.hidden && (!active || active === document.body || warnEl.contains(active))) {
+        restoreFocus(["#warn-export", "#warn-dismiss", "#export-json", "#input"]);
+      }
+    });
+  }
 });
 
 // ---------- vision & attachments ----------
@@ -1937,8 +1967,18 @@ let attachErrFromValidation = false;
 let lastRenderedStagedKey = null;
 let nextImgId = 1;
 
+const safeImageUrlCache = new WeakMap();
 function safeImageUrl(url) {
   return typeof url === "string" && SAFE_IMAGE_DATA_URL_RE.test(url) ? url : "";
+}
+function safeImageFor(img) {
+  if (!img || typeof img !== "object") return "";
+  const url = img.dataUrl;
+  const cached = safeImageUrlCache.get(img);
+  if (cached && cached.dataUrl === url) return cached.safeUrl;
+  const safeUrl = safeImageUrl(url);
+  safeImageUrlCache.set(img, { dataUrl: url, safeUrl });
+  return safeUrl;
 }
 function fmtBytes(b) {
   if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + " MB";
@@ -1946,12 +1986,12 @@ function fmtBytes(b) {
   return b + " B";
 }
 function fmtMp(px) { return (px / 1e6).toFixed(1); }
-function historyImageStats() {
+function historyImageStats(path = null) {
   let count = 0, pixels = 0, bytes = 0;
-  for (const m of getActivePath()) {
+  for (const m of (Array.isArray(path) ? path : getActivePath())) {
     if (m.role === "user" && Array.isArray(m.images)) {
       for (const img of m.images) {
-        if (!img || !safeImageUrl(img.dataUrl)) continue;
+        if (!safeImageFor(img)) continue;
         count++;
         pixels += (Number(img.width) || 0) * (Number(img.height) || 0);
         bytes += img.dataUrl.length;
@@ -1960,8 +2000,8 @@ function historyImageStats() {
   }
   return { count, pixels, bytes };
 }
-function estimateRequestBodyBytes(extraImages) {
-  const out = buildMessagesPayload(extraImages);
+function estimateRequestBodyBytes(extraImages, { path = null, continueNode = null } = {}) {
+  const out = buildMessagesPayload(extraImages, { path, continueNode });
   let len = 512;
   for (const m of out) {
     if (typeof m.content === "string") len += m.content.length + 48;
@@ -1985,9 +2025,9 @@ function setAttachError(msg, { dismissed = false, fromValidation = false } = {})
   if (msgEl) msgEl.textContent = attachErr;
   if (el) el.classList.toggle("show", !!attachErr);
 }
-function validateStagedForSend({ includeStaged = true } = {}) {
+function validateStagedForSend({ includeStaged = true, path = null, continueNode = null } = {}) {
   const extra = includeStaged ? staged : [];
-  const hist = historyImageStats();
+  const hist = historyImageStats(path);
   const totalCount = hist.count + extra.length;
   if (!totalCount) return "";
   if (visionEnabled === false) {
@@ -2001,7 +2041,7 @@ function validateStagedForSend({ includeStaged = true } = {}) {
     return `IMAGE LIMIT EXCEEDED (${totalCount} / ${lim.max_images_per_request} MAX PER REQUEST)`;
   if (hist.pixels + stagedPx > lim.max_request_pixels)
     return `REQUEST PIXEL BUDGET EXCEEDED (${fmtMp(hist.pixels + stagedPx)} / ${fmtMp(lim.max_request_pixels)} MP MAX)`;
-  const estBytes = estimateRequestBodyBytes(extra.length ? extra : null);
+  const estBytes = estimateRequestBodyBytes(extra.length ? extra : null, { path, continueNode });
   if (estBytes > lim.max_body_bytes)
     return `REQUEST BODY LIMIT EXCEEDED (${fmtBytes(estBytes)} > ${fmtBytes(lim.max_body_bytes)} MAX)`;
   return "";
@@ -2018,9 +2058,10 @@ function syncComposerState() {
       : (serverDown ? "Server unavailable" : "Attach images");
   }
   const sendBtn = $("#send");
-  if (!sendBtn) return;
+  if (!sendBtn) return "";
   if (busy) {
     sendBtn.disabled = false;
+    return "";
   } else {
     const blocked = validateStagedForSend();
     sendBtn.disabled = Boolean(blocked) || isOverflow();
@@ -2029,6 +2070,7 @@ function syncComposerState() {
     } else if (!blocked && attachErrFromValidation) {
       setAttachError("");
     }
+    return blocked;
   }
 }
 function renderTray() {
@@ -2049,7 +2091,7 @@ function renderTray() {
   if (tilesEl && stagedKey !== lastRenderedStagedKey) {
     lastRenderedStagedKey = stagedKey;
     tilesEl.innerHTML = staged.map((img, idx) => {
-      const safeUrl = safeImageUrl(img.dataUrl);
+      const safeUrl = safeImageFor(img);
       const w = Number(img.width) || 0, h = Number(img.height) || 0;
       return `<div class="tile" data-staged="${idx}">` +
         `<div class="tile-box">` +
@@ -2066,7 +2108,7 @@ function renderTray() {
 }
 let zoomReturnEl = null;
 function openZoom(img, triggerEl) {
-  const safeUrl = img ? safeImageUrl(img.dataUrl) : "";
+  const safeUrl = safeImageFor(img);
   if (!safeUrl) return;
   const zImg = $("#zoom-img");
   const zCap = $("#zoom-caption");
@@ -2129,6 +2171,15 @@ async function addImageFiles(fileList) {
   }
   const lim = visionLimits;
   const errs = [];
+  const hist = historyImageStats();
+  let stagedPx = staged.reduce((s, img) => s + (Number(img.width) || 0) * (Number(img.height) || 0), 0);
+  let baseBytes = estimateRequestBodyBytes(null);
+  const draftText = serializeUserText(($("#input") && $("#input").value) || "", attachments);
+  if (draftText) baseBytes += draftText.length + 48;
+  for (const img of staged) {
+    const safeUrl = safeImageFor(img);
+    if (safeUrl) baseBytes += safeUrl.length + 64;
+  }
   for (const file of files) {
     const name = file.name || `paste-${nextImgId}.png`;
     const mime = resolveAllowedImageMime(file);
@@ -2140,7 +2191,6 @@ async function addImageFiles(fileList) {
       errs.push(`${name}: SIZE ${fmtBytes(file.size)} EXCEEDS MAX ${fmtBytes(lim.max_image_bytes)}`);
       continue;
     }
-    const hist = historyImageStats();
     if (hist.count + staged.length + 1 > lim.max_images_per_request) {
       errs.push(`${name}: MAX ${lim.max_images_per_request} IMAGES PER REQUEST EXCEEDED`);
       continue;
@@ -2167,18 +2217,20 @@ async function addImageFiles(fileList) {
       errs.push(`${name}: ${fmtMp(px)} MP EXCEEDS MAX ${fmtMp(lim.max_image_pixels)} MP PER IMAGE`);
       continue;
     }
-    const stagedPx = staged.reduce((s, img) => s + (Number(img.width) || 0) * (Number(img.height) || 0), 0);
     if (hist.pixels + stagedPx + px > lim.max_request_pixels) {
       errs.push(`${name}: CUMULATIVE ${fmtMp(hist.pixels + stagedPx + px)} MP EXCEEDS MAX ${fmtMp(lim.max_request_pixels)} MP`);
       continue;
     }
     const candidate = { id: nextImgId++, name, type: mime, bytes: file.size, width: dims.width, height: dims.height, dataUrl };
-    const estBytes = estimateRequestBodyBytes(staged.concat([candidate]));
+    safeImageUrlCache.set(candidate, { dataUrl, safeUrl: dataUrl });
+    const estBytes = baseBytes + dataUrl.length + 64;
     if (estBytes > lim.max_body_bytes) {
       errs.push(`${name}: REQUEST BODY ${fmtBytes(estBytes)} EXCEEDS MAX ${fmtBytes(lim.max_body_bytes)}`);
       continue;
     }
     staged.push(candidate);
+    stagedPx += px;
+    baseBytes += dataUrl.length + 64;
   }
   setAttachError(errs.length ? errs[0] + (errs.length > 1 ? ` (+${errs.length - 1} MORE)` : "") : "");
   renderTray();
@@ -2296,16 +2348,21 @@ function sanitizeNodeData(raw) {
   };
   if (raw.role === "user" && Array.isArray(raw.images) && raw.images.length) {
     const cleanImgs = raw.images
-      .filter((img) => img && typeof img === "object" && safeImageUrl(img.dataUrl))
-      .map((img) => ({
-        id: img.id || nextImgId++,
-        name: typeof img.name === "string" ? img.name : "image",
-        type: typeof img.type === "string" ? img.type : "image/png",
-        bytes: Number(img.bytes) || 0,
-        width: Number(img.width) || 0,
-        height: Number(img.height) || 0,
-        dataUrl: safeImageUrl(img.dataUrl),
-      }));
+      .filter((img) => safeImageFor(img))
+      .map((img) => {
+        const dataUrl = safeImageFor(img);
+        const clean = {
+          id: img.id || nextImgId++,
+          name: typeof img.name === "string" ? img.name : "image",
+          type: typeof img.type === "string" ? img.type : "image/png",
+          bytes: Number(img.bytes) || 0,
+          width: Number(img.width) || 0,
+          height: Number(img.height) || 0,
+          dataUrl,
+        };
+        safeImageUrlCache.set(clean, { dataUrl, safeUrl: dataUrl });
+        return clean;
+      });
     if (cleanImgs.length) n.images = cleanImgs;
   }
   if (raw.role === "user" && Array.isArray(raw.attachments) && raw.attachments.length) {
@@ -3104,6 +3161,18 @@ function isContextOverflowError(msg, code) {
   if (code === "context_length_exceeded") return true;
   return /context\s*(limit|length|window)?|max_ctx|exceeds.*context|too many tokens/i.test(String(msg || ""));
 }
+function hasAssistantOutput(m) {
+  if (!m) return false;
+  const hasTools = Array.isArray(m.tool_calls) && m.tool_calls.length > 0;
+  return Boolean(m.content || m.reasoning || hasTools);
+}
+function canContinueAssistant(m, isLatest) {
+  if (!m || m.role !== "assistant" || !isLatest) return false;
+  const hasTools = Array.isArray(m.tool_calls) && m.tool_calls.length > 0;
+  if (hasTools || !(m.content || m.reasoning)) return false;
+  const finish = m.meta && m.meta.finish;
+  return Boolean(m.error || finish === "length" || finish === "stopped" || finish === "error");
+}
 function errHtml(m, idx, path = getActivePath()) {
   if (!m || !m.error) return "";
   const overflow = Boolean(m.errorOverflow || isContextOverflowError(m.error));
@@ -3111,12 +3180,33 @@ function errHtml(m, idx, path = getActivePath()) {
   const dis = busy ? " disabled" : "";
   const trimDis = (busy || !canTrim) ? " disabled" : "";
   const trimTitle = canTrim ? "" : ' title="No earlier turns to trim"';
-  const acts = overflow
-    ? `<button type="button" class="primary" data-act="trim-retry" data-i="${idx}" data-can-trim="${canTrim ? "true" : "false"}"${trimDis}${trimTitle}>TRIM OLDEST</button>` +
-      `<button type="button" data-act="retry" data-i="${idx}"${dis}>RETRY</button>` +
-      `<button type="button" data-act="dismiss" data-i="${idx}"${dis}>DISMISS</button>`
-    : `<button type="button" class="primary" data-act="retry" data-i="${idx}"${dis}>RETRY</button>` +
-      `<button type="button" data-act="dismiss" data-i="${idx}"${dis}>DISMISS</button>`;
+  const hasOutput = hasAssistantOutput(m);
+  const isLatest = idx === path.length - 1;
+  const canContinue = canContinueAssistant(m, isLatest);
+  let acts;
+  if (!hasOutput) {
+    acts = overflow
+      ? `<button type="button" class="primary" data-act="trim-retry" data-i="${idx}" data-can-trim="${canTrim ? "true" : "false"}"${trimDis}${trimTitle}>TRIM OLDEST</button>` +
+        `<button type="button" data-act="retry" data-i="${idx}"${dis}>RETRY</button>` +
+        `<button type="button" data-act="dismiss" data-i="${idx}"${dis}>DISMISS</button>`
+      : `<button type="button" class="primary" data-act="retry" data-i="${idx}"${dis}>RETRY</button>` +
+        `<button type="button" data-act="dismiss" data-i="${idx}"${dis}>DISMISS</button>`;
+  } else if (canContinue) {
+    acts = overflow
+      ? `<button type="button" class="primary" data-act="trim-continue" data-i="${idx}" data-can-trim="${canTrim ? "true" : "false"}"${trimDis}${trimTitle}>TRIM &amp; CONTINUE</button>` +
+        `<button type="button" data-act="trim-retry" data-i="${idx}" data-can-trim="${canTrim ? "true" : "false"}"${trimDis}${trimTitle}>TRIM &amp; RETRY</button>` +
+        `<button type="button" data-act="dismiss" data-i="${idx}"${dis}>DISMISS</button>`
+      : `<button type="button" class="primary" data-act="continue" data-i="${idx}"${dis}>CONTINUE</button>` +
+        `<button type="button" data-act="retry" data-i="${idx}"${dis}>RETRY AS BRANCH</button>` +
+        `<button type="button" data-act="dismiss" data-i="${idx}"${dis}>DISMISS</button>`;
+  } else {
+    acts = overflow
+      ? `<button type="button" class="primary" data-act="trim-retry" data-i="${idx}" data-can-trim="${canTrim ? "true" : "false"}"${trimDis}${trimTitle}>TRIM &amp; RETRY</button>` +
+        `<button type="button" data-act="retry" data-i="${idx}"${dis}>RETRY AS BRANCH</button>` +
+        `<button type="button" data-act="dismiss" data-i="${idx}"${dis}>DISMISS</button>`
+      : `<button type="button" class="primary" data-act="retry" data-i="${idx}"${dis}>RETRY AS BRANCH</button>` +
+        `<button type="button" data-act="dismiss" data-i="${idx}"${dis}>DISMISS</button>`;
+  }
   return `<div class="err" role="alert"><div class="err-msg">ERROR · ${esc(m.error)}</div><div class="err-acts">${acts}</div></div>`;
 }
 function formatJsonBlock(raw) {
@@ -3248,7 +3338,7 @@ function toolsHtml(m, idx, isLatest = false, path = getActivePath()) {
   const dis = busy ? " disabled" : "";
   const eid = esc(m.id || "");
   const br = branchHtml(m, busy);
-  const canContinue = role === "assistant" && isLatest && m.meta && (m.meta.finish === "length" || m.meta.finish === "stopped");
+  const canContinue = canContinueAssistant(m, isLatest);
   const canToolContinue = role === "tool" && canContinueAfterTool(idx, path);
   const btns = role === "assistant"
     ? (canContinue ? `<button type="button" class="primary" data-act="continue" data-i="${idx}" data-id="${eid}" aria-label="Continue model message ${num}"${dis}>CONTINUE</button>` : "") +
@@ -3357,7 +3447,94 @@ function patchProgressSlot(slots, state, m) {
     state.progressKind = null;
   }
 }
-function createMsgNode(m, idx, live, isLatest = false, path = getActivePath()) {
+const nodeRenderMeta = new WeakMap();
+function buildNodeRenderMeta(m, idx, live, isLatest, path) {
+  const isEditing = Boolean(!live && m.id && editingId === m.id && (m.role === "user" || m.role === "assistant"));
+  const sibs = getSiblings(m);
+  const sibCount = sibs.length;
+  const sibPos = sibCount > 1 ? sibs.indexOf(m.id) : -1;
+  const hasTools = m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0;
+  let resolvedCallIds = "";
+  if (hasTools && !live && !isEditing) {
+    const resolved = getResolvedCallIds(idx, path);
+    if (resolved.size) resolvedCallIds = [...resolved].join("\0");
+  }
+  const hasError = Boolean(m.error);
+  const canTrim = hasError && m.role === "assistant" && !live && !isEditing
+    ? findNextUserTurnIndex(path, idx) >= 1
+    : false;
+  const canContinue = canContinueAssistant(m, isLatest);
+  const canToolContinue = m.role === "tool" && !live && canContinueAfterTool(idx, path);
+  const toolFnName = m.role === "tool" ? findToolNameForCallId(idx, m.tool_call_id || "", path) : "";
+  return {
+    msg: m,
+    id: m.id || "",
+    role: m.role,
+    idx,
+    live: Boolean(live),
+    isLatest: Boolean(isLatest),
+    isEditing,
+    content: m.content ?? "",
+    reasoning: m.reasoning ?? "",
+    progress: m.progress ?? null,
+    progressPct: m.progressPct ?? null,
+    progressKind: m.progressKind ?? null,
+    error: m.error ?? "",
+    errorOverflow: Boolean(m.errorOverflow),
+    canTrim,
+    meta: m.meta || null,
+    metaFinish: m.meta ? (m.meta.finish ?? null) : null,
+    images: m.images || null,
+    imagesLen: Array.isArray(m.images) ? m.images.length : 0,
+    attachments: m.attachments || null,
+    attachmentsLen: Array.isArray(m.attachments) ? m.attachments.length : 0,
+    sibPos,
+    sibCount,
+    canContinue,
+    canToolContinue,
+    toolCallId: m.tool_call_id || "",
+    toolFnName,
+    toolCalls: m.tool_calls || null,
+    toolCallsLen: Array.isArray(m.tool_calls) ? m.tool_calls.length : 0,
+    resolvedCallIds,
+  };
+}
+function sameNodeRenderMeta(a, b) {
+  if (!a || !b) return false;
+  return (
+    a.msg === b.msg &&
+    a.id === b.id &&
+    a.role === b.role &&
+    a.idx === b.idx &&
+    a.live === b.live &&
+    a.isLatest === b.isLatest &&
+    a.isEditing === b.isEditing &&
+    a.content === b.content &&
+    a.reasoning === b.reasoning &&
+    a.progress === b.progress &&
+    a.progressPct === b.progressPct &&
+    a.progressKind === b.progressKind &&
+    a.error === b.error &&
+    a.errorOverflow === b.errorOverflow &&
+    a.canTrim === b.canTrim &&
+    a.meta === b.meta &&
+    a.metaFinish === b.metaFinish &&
+    a.images === b.images &&
+    a.imagesLen === b.imagesLen &&
+    a.attachments === b.attachments &&
+    a.attachmentsLen === b.attachmentsLen &&
+    a.sibPos === b.sibPos &&
+    a.sibCount === b.sibCount &&
+    a.canContinue === b.canContinue &&
+    a.canToolContinue === b.canToolContinue &&
+    a.toolCallId === b.toolCallId &&
+    a.toolFnName === b.toolFnName &&
+    a.toolCalls === b.toolCalls &&
+    a.toolCallsLen === b.toolCallsLen &&
+    a.resolvedCallIds === b.resolvedCallIds
+  );
+}
+function createMsgNode(m, idx, live, isLatest = false, path = getActivePath(), renderMeta = null) {
   const num = idx + 1;
   const roleLabel = m.role === "user" ? "User" : m.role === "tool" ? "Tool" : "Model";
   const whoText = m.role === "user" ? "USER" : m.role === "tool" ? "TOOL" : "MODEL";
@@ -3366,6 +3543,7 @@ function createMsgNode(m, idx, live, isLatest = false, path = getActivePath()) {
   el.dataset.i = String(idx);
   if (m.id) el.dataset.id = m.id;
   el.setAttribute("aria-label", `${roleLabel} message ${num}`);
+  nodeRenderMeta.set(el, renderMeta || buildNodeRenderMeta(m, idx, live, isLatest, path));
   const who = document.createElement("div");
   who.className = "who";
   who.innerHTML = `<span class="n">${pad(num)}</span><span>${whoText}</span>`;
@@ -3401,7 +3579,7 @@ function createMsgNode(m, idx, live, isLatest = false, path = getActivePath()) {
   if (m.role === "user") {
     let html = "";
     if (Array.isArray(m.images) && m.images.length) {
-      const validImgs = m.images.map((img, j) => ({ img, j, url: safeImageUrl(img && img.dataUrl) })).filter((x) => x.url);
+      const validImgs = m.images.map((img, j) => ({ img, j, url: safeImageFor(img) })).filter((x) => x.url);
       if (validImgs.length) {
         html += `<div class="msg-imgs">` + validImgs.map(({ img, j, url }) =>
           `<button class="msg-thumb" type="button" data-zoom-msg="${idx}" data-zoom-img="${j}" title="${esc(img.name || "image")} (${Number(img.width) || 0}x${Number(img.height) || 0})">` +
@@ -3447,7 +3625,7 @@ function createMsgNode(m, idx, live, isLatest = false, path = getActivePath()) {
     progressPrefix: null, progressLabel: null, progressEl: null, progressBar: null,
   };
   const state = {
-    msg: m, idx, slots,
+    el, msg: m, idx, slots,
     reasoningLen: 0, renderedContent: "", renderedToolCallsJson: "",
     committedLen: 0, committedPrefix: "", contentTail: null,
     progress: null, progressPct: null, progressKind: null,
@@ -3594,10 +3772,17 @@ function appendMessage(m, idx, live, isLatest = true) {
   const empty = log.querySelector(".empty");
   if (empty) empty.remove();
   for (const btn of log.querySelectorAll("button")) {
-    if (btn.dataset && btn.dataset.act === "continue") btn.remove();
+    if (btn.dataset && btn.dataset.act === "continue") {
+      let msgEl = btn.parentNode;
+      while (msgEl && msgEl.parentNode !== log) msgEl = msgEl.parentNode;
+      const cached = msgEl ? nodeRenderMeta.get(msgEl) : null;
+      if (cached) cached.canContinue = false;
+      btn.remove();
+    }
   }
   const atBottom = isAtBottom(log);
-  const { el, state } = createMsgNode(m, idx, live, isLatest);
+  const path = getActivePath();
+  const { el, state } = createMsgNode(m, idx, live, isLatest, path);
   log.appendChild(el);
   if (live) activeState = state;
   if (shortViewport.matches) {
@@ -3645,6 +3830,9 @@ function finalizeActiveMessage() {
   const hasBody = Boolean(m.content || m.reasoning || hasTools);
   slots.meta.innerHTML = (!m.error || hasBody) ? metaHtml(m.meta) : "";
   slots.tools.innerHTML = (!m.error || hasBody) ? toolsHtml(m, state.idx, isLatest, path) : "";
+  if (state.el) {
+    nodeRenderMeta.set(state.el, buildNodeRenderMeta(m, state.idx, false, isLatest, path));
+  }
   activeState = null;
   if (shortViewport.matches) {
     if (atBottom) followBottom = true;
@@ -3663,15 +3851,54 @@ function render() {
     return;
   }
   const atBottom = isAtBottom(log);
-  const frag = document.createDocumentFragment();
+  const existingById = new Map();
+  for (const child of [...log.children]) {
+    if (child.tagName === "ARTICLE" && child.classList.contains("msg") && child.dataset && child.dataset.id) {
+      if (!existingById.has(child.dataset.id)) {
+        existingById.set(child.dataset.id, child);
+      } else {
+        child.remove();
+      }
+    } else {
+      child.remove();
+    }
+  }
+  const desired = new Array(path.length);
+  const kept = new Set();
   for (let i = 0; i < path.length; i++) {
     const m = path[i];
     const live = busy && m.id === activeGenId;
-    const { el, state } = createMsgNode(m, i, live, i === path.length - 1, path);
-    frag.appendChild(el);
-    if (live) activeState = state;
+    const isLatest = i === path.length - 1;
+    const freshMeta = buildNodeRenderMeta(m, i, live, isLatest, path);
+    const prev = (!live && m.id) ? existingById.get(m.id) : null;
+    if (prev && !kept.has(prev) && sameNodeRenderMeta(nodeRenderMeta.get(prev), freshMeta)) {
+      desired[i] = prev;
+      kept.add(prev);
+    } else {
+      const { el, state } = createMsgNode(m, i, live, isLatest, path, freshMeta);
+      desired[i] = el;
+      if (live) activeState = state;
+    }
   }
-  log.replaceChildren(frag);
+  for (const el of existingById.values()) {
+    if (!kept.has(el)) el.remove();
+  }
+  const curOrder = [...log.children];
+  let curIdx = 0;
+  const placed = new Set();
+  for (let i = 0; i < desired.length; i++) {
+    const el = desired[i];
+    while (curIdx < curOrder.length && placed.has(curOrder[curIdx])) curIdx++;
+    const ref = curIdx < curOrder.length ? curOrder[curIdx] : null;
+    if (ref === el) {
+      placed.add(el);
+      curIdx++;
+    } else {
+      if (ref) log.insertBefore(el, ref);
+      else log.appendChild(el);
+      placed.add(el);
+    }
+  }
   if (shortViewport.matches) {
     if (!busy) followBottom = atBottom;
     else if (atBottom) followBottom = true;
@@ -3811,12 +4038,10 @@ async function commitInlineEdit(nodeId, sendAfter) {
   renderTray();
   updateCurl();
   if (sendAfter && node.role === "user") {
-    await withPreSendGuards(
-      { includeDraft: false, includeStaged: false },
-      () => generate(),
-      () => scheduleBudget(true)
-    );
-    restoreFocus(["#send", "#input"]);
+    await launchTranscriptGeneration({
+      guardOpts: { includeDraft: false, includeStaged: false },
+      onBlocked: () => scheduleBudget(true),
+    });
   } else {
     scheduleBudget(true);
     restoreFocus([() => findMsgControl(created.id, 'button[data-act="edit"]'), "#input"]);
@@ -3990,47 +4215,96 @@ $("#log").addEventListener("click", async (e) => {
     ($(`.msg[data-i="${targetIdx}"] button[data-act="del"]`) || $("#input")).focus();
     return;
   }
+  const restoreBudgetIfNeeded = () => {
+    if (!busy && !submitChecking && lastBudgetDraftKey !== computeDraftKey()) {
+      scheduleBudget(true);
+    }
+  };
   if (act === "regen") {
-    if (!ensureValidTools() || !validateBeforeSend()) return;
-    editingId = null;
-    const sibling = addNode(node.parentId, { role: "assistant", content: "", reasoning: "" });
-    save(); renderTray(); updateCurl(); scheduleBudget(true);
-    generate({ targetNode: sibling });
-    $("#send").focus();
+    const parentIdx = node.parentId ? path.findIndex((n) => n.id === node.parentId) : -1;
+    const candidatePath = parentIdx >= 0 ? path.slice(0, parentIdx + 1) : [];
+    await withPreSendGuards(
+      { includeDraft: false, includeStaged: false, path: candidatePath },
+      () => {
+        if (!tree.nodes[id]) return;
+        editingId = null;
+        const sibling = addNode(node.parentId, { role: "assistant", content: "", reasoning: "" });
+        save(); renderTray(); updateCurl(); scheduleBudget(true);
+        launchTranscriptGeneration({ genOpts: { targetNode: sibling } });
+      },
+      () => { restoreBudgetIfNeeded(); restoreFocus(["#send", "#input"]); }
+    );
     return;
   }
   if (act === "continue") {
-    if (!ensureValidTools() || !validateBeforeSend()) return;
-    editingId = null;
-    generate({ continueNode: node });
+    const nodeIdx = path.findIndex((n) => n.id === id);
+    const candidatePath = nodeIdx >= 0 ? path.slice(0, nodeIdx + 1) : path.slice();
+    await withPreSendGuards(
+      { includeDraft: false, includeStaged: false, path: candidatePath, continueNode: node },
+      () => {
+        if (!tree.nodes[id]) return;
+        editingId = null;
+        launchTranscriptGeneration({ genOpts: { continueNode: node } });
+      },
+      () => { restoreBudgetIfNeeded(); restoreFocus(["#send", "#input"]); }
+    );
     return;
   }
   if (act === "retry") {
-    if (!ensureValidTools() || !validateBeforeSend()) return;
-    editingId = null;
-    const parentId = node.parentId;
-    deleteSubtree(id);
-    const targetNode = addNode(parentId, { role: "assistant", content: "", reasoning: "" });
-    save(); renderTray(); updateCurl(); scheduleBudget(true);
-    generate({ targetNode });
+    const parentIdx = node.parentId ? path.findIndex((n) => n.id === node.parentId) : -1;
+    const candidatePath = parentIdx >= 0 ? path.slice(0, parentIdx + 1) : [];
+    await withPreSendGuards(
+      { includeDraft: false, includeStaged: false, path: candidatePath },
+      () => {
+        if (!tree.nodes[id]) return;
+        editingId = null;
+        const parentId = node.parentId;
+        if (!hasAssistantOutput(node)) deleteSubtree(id);
+        const targetNode = addNode(parentId, { role: "assistant", content: "", reasoning: "" });
+        save(); renderTray(); updateCurl(); scheduleBudget(true);
+        launchTranscriptGeneration({ genOpts: { targetNode } });
+      },
+      () => { restoreBudgetIfNeeded(); restoreFocus(["#send", "#input"]); }
+    );
     return;
   }
   if (act === "trim-retry") {
+    const cut = findNextUserTurnIndex(path, i);
+    if (cut < 1) return;
+    const parentIdx = node.parentId ? path.findIndex((n) => n.id === node.parentId) : -1;
+    const upToParentEnd = parentIdx >= 0 ? parentIdx + 1 : 0;
+    const candidatePath = path.slice(cut, upToParentEnd);
+    await withPreSendGuards(
+      { includeDraft: false, includeStaged: false, path: candidatePath },
+      () => {
+        if (!tree.nodes[id]) return;
+        const livePath = getActivePath();
+        const liveIdx = livePath.findIndex((n) => n.id === id);
+        if (liveIdx < 0 || findNextUserTurnIndex(livePath, liveIdx) < 1) return;
+        editingId = null;
+        const parentId = node.parentId;
+        if (!hasAssistantOutput(node)) deleteSubtree(id);
+        const targetNode = addNode(parentId, { role: "assistant", content: "", reasoning: "" });
+        trimOldestTurn(true);
+        save(); renderTray(); updateCurl(); scheduleBudget(true);
+        launchTranscriptGeneration({ genOpts: { targetNode } });
+      },
+      () => { restoreBudgetIfNeeded(); restoreFocus(["#send", "#input"]); }
+    );
+    return;
+  }
+  if (act === "trim-continue") {
     if (findNextUserTurnIndex(path, i) < 1) return;
     if (!ensureValidTools() || !validateBeforeSend()) return;
     editingId = null;
-    const parentId = node.parentId;
-    deleteSubtree(id);
-    const targetNode = addNode(parentId, { role: "assistant", content: "", reasoning: "" });
     trimOldestTurn(true);
     save(); renderTray(); updateCurl(); scheduleBudget(true);
-    generate({ targetNode });
+    generate({ continueNode: node });
     return;
   }
   if (act === "dismiss") {
     const idx = path.findIndex((n) => n.id === id);
-    const hasTools = Array.isArray(node.tool_calls) && node.tool_calls.length > 0;
-    if (!node.content && !node.reasoning && !hasTools) deleteSubtree(id);
+    if (!hasAssistantOutput(node)) deleteSubtree(id);
     else { delete node.error; delete node.errorOverflow; invalidateNodeBytes(node); }
     save(); render(); renderTray(); updateCurl(); scheduleBudget(true);
     const nextPath = getActivePath();
@@ -4055,12 +4329,10 @@ $("#log").addEventListener("click", async (e) => {
     delete toolDrafts[key];
     save(); render(); updateCurl();
     if (act === "tool-submit") {
-      await withPreSendGuards(
-        { includeDraft: false, includeStaged: false },
-        () => generate(),
-        () => scheduleBudget(true)
-      );
-      restoreFocus(["#send", "#input"]);
+      await launchTranscriptGeneration({
+        guardOpts: { includeDraft: false, includeStaged: false },
+        onBlocked: () => scheduleBudget(true),
+      });
     } else {
       scheduleBudget(true);
       restoreFocus([
@@ -4088,15 +4360,17 @@ $("#log").addEventListener("click", async (e) => {
       delete toolDrafts[key];
     }
     save(); render(); updateCurl();
-    await withPreSendGuards(
-      { includeDraft: false, includeStaged: false },
-      () => generate(),
-      () => scheduleBudget(true)
-    );
+    await launchTranscriptGeneration({
+      guardOpts: { includeDraft: false, includeStaged: false },
+      onBlocked: () => scheduleBudget(true),
+    });
     return;
   }
   if (act === "tool-continue") {
-    await withPreSendGuards({ includeDraft: false, includeStaged: false }, () => generate());
+    await launchTranscriptGeneration({
+      guardOpts: { includeDraft: false, includeStaged: false },
+      onBlocked: () => scheduleBudget(true),
+    });
   }
 });
 
@@ -4403,9 +4677,13 @@ function hashString(s) {
   return `${str.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
 }
 
-function computeDraftKey(includeDraft = true) {
-  const path = getActivePath();
-  const base = `${path.length}:${tree.activeLeafId || ""}|${prefs.mode}|${prefs.effort}|${prefs.drop_thinking}|${hashString(prefs.system)}|${hashString(prefs.tools)}|${prefs.output_format || "text"}:${hashString(prefs.schema_name)}:${hashString(prefs.schema_body)}`;
+function computeDraftKey(includeDraft = true, { path = null, continueNode = null } = {}) {
+  const msgPath = Array.isArray(path) ? path : getActivePath();
+  const pathSig = Array.isArray(path)
+    ? `custom:${msgPath.map((m) => (m && m.id) || "").join(",")}`
+    : `${msgPath.length}:${tree.activeLeafId || ""}`;
+  const contSig = continueNode ? `|cont:${continueNode.id || ""}` : "";
+  const base = `${pathSig}${contSig}|${prefs.mode}|${prefs.effort}|${prefs.drop_thinking}|${hashString(prefs.system)}|${hashString(prefs.tools)}|${prefs.output_format || "text"}:${hashString(prefs.schema_name)}:${hashString(prefs.schema_body)}`;
   if (!includeDraft) {
     return `${base}|no-draft`;
   }
@@ -4426,7 +4704,7 @@ function fmtTokShort(n) {
   return n.toLocaleString();
 }
 
-function renderBudget() {
+function renderBudget({ stagedBlocked } = {}) {
   const prompt = budgetState.count;
   const replyMax = Math.max(0, Number(prefs.max_tokens) || 0);
   const hasMax = contextMax > 0;
@@ -4494,7 +4772,7 @@ function renderBudget() {
 
   const sendBtn = $("#send");
   if (!busy) {
-    if (sendBtn) sendBtn.disabled = Boolean(validateStagedForSend()) || overflow;
+    if (sendBtn) sendBtn.disabled = Boolean(stagedBlocked !== undefined ? stagedBlocked : validateStagedForSend()) || overflow;
     const nc = $("#newchat");
     const confirmArmed = nc && nc.dataset.confirm === "true";
     const toolsOk = parseTools().valid;
@@ -4518,9 +4796,9 @@ function isBudgetFresh(draftKey) {
   );
 }
 
-function runBudget({ includeDraft = true } = {}) {
-  const draftKey = computeDraftKey(includeDraft);
-  const messages = buildMessagesPayload(null, { includeDraft, imageMode: "dimensions" });
+function runBudget({ includeDraft = true, path = null, continueNode = null } = {}) {
+  const draftKey = computeDraftKey(includeDraft, { path, continueNode });
+  const messages = buildMessagesPayload(null, { includeDraft, path, continueNode, imageMode: "dimensions" });
   const responseFormat = buildResponseFormat();
   if (!messages.length && !responseFormat) {
     if (budgetCtrl) { budgetCtrl.abort(); budgetCtrl = null; }
@@ -4647,12 +4925,13 @@ function setBusy(b) {
     btn.disabled = b || (btn.dataset && btn.dataset.bound === "true");
   });
   document.querySelectorAll("#log .msg .err .err-acts button").forEach((btn) => {
-    btn.disabled = b || (btn.dataset.act === "trim-retry" && btn.dataset.canTrim !== "true");
+    const isTrimAct = btn.dataset.act === "trim-retry" || btn.dataset.act === "trim-continue";
+    btn.disabled = b || (isTrimAct && btn.dataset.canTrim !== "true");
   });
   const warnTrim = $("#warn-trim");
   if (warnTrim) warnTrim.disabled = b || !getActivePath().length;
-  syncComposerState();
-  if (!b) renderBudget();
+  const stagedBlocked = syncComposerState();
+  if (!b) renderBudget({ stagedBlocked });
 }
 function validateBeforeSend() {
   if (prefs.output_format === "json_schema") {
@@ -4699,7 +4978,7 @@ function serializeUserMessage(mOrText, atts, { imageMode = "full", redactState =
     const m = mOrText;
     const text = serializeUserText(m.content || "", m.attachments);
     const validImgs = Array.isArray(m.images)
-      ? m.images.filter((img) => img && (safeImageUrl(img.dataUrl) || (imageMode === "dimensions" && Number(img.width) > 0 && Number(img.height) > 0)))
+      ? m.images.filter((img) => img && (safeImageFor(img) || (imageMode === "dimensions" && Number(img.width) > 0 && Number(img.height) > 0)))
       : [];
     if (validImgs.length) {
       const blocks = validImgs.map((img) => {
@@ -4721,15 +5000,15 @@ function serializeUserMessage(mOrText, atts, { imageMode = "full", redactState =
   }
   return serializeUserText(mOrText, atts);
 }
-function buildMessagesPayload(extraImages, { includeDraft = false, continueNode = null, excludeId = null, imageMode = "full", redactState = null } = {}) {
+function buildMessagesPayload(extraImages, { includeDraft = false, continueNode = null, excludeId = null, imageMode = "full", redactState = null, path = null } = {}) {
   const imgOpts = { imageMode, redactState };
   const out = [];
   if (prefs.system.trim()) out.push({ role: "system", content: prefs.system });
   const parsedTools = parseTools();
   const hasActiveTools = Boolean(parsedTools.valid && parsedTools.tools && parsedTools.tools.length);
   const keepReasoning = !prefs.drop_thinking || hasActiveTools;
-  const path = getActivePath();
-  for (const m of path) {
+  const msgPath = Array.isArray(path) ? path : getActivePath();
+  for (const m of msgPath) {
     if (excludeId && m.id === excludeId) continue;
     if (continueNode && m.id === continueNode.id) {
       const msg = { role: "assistant", content: m.content || "", wo_eos: true };
@@ -4971,6 +5250,9 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
       if (continueNode && prevFinish && !(a.meta && a.meta.finish)) {
         const nextMeta = sanitizeMeta(Object.assign({}, a.meta, { finish: prevFinish }));
         if (nextMeta) a.meta = nextMeta;
+      } else if ((a.content || a.reasoning) && !(a.meta && a.meta.finish)) {
+        const nextMeta = sanitizeMeta(Object.assign({}, a.meta, { finish: "error" }));
+        if (nextMeta) a.meta = nextMeta;
       }
     } else {
       a.meta = sanitizeMeta(Object.assign({}, a.meta, { finish: "stopped" })) || { finish: "stopped" };
@@ -4998,17 +5280,17 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
     setBusy(false); ctrl = null; save(); finalizeActiveMessage(); updateCurl(); refreshStats(); scheduleBudget(true);
   }
 }
-function runPreSendGuards({ includeDraft = true, includeStaged = true } = {}) {
+function runPreSendGuards({ includeDraft = true, includeStaged = true, path = null, continueNode = null } = {}) {
   if (busy || submitChecking) return false;
   if (!ensureValidTools() || !validateBeforeSend()) return false;
-  const blocked = validateStagedForSend({ includeStaged });
+  const blocked = validateStagedForSend({ includeStaged, path, continueNode });
   if (blocked) {
     setAttachError(blocked, { fromValidation: true });
     syncComposerState();
     return false;
   }
   if (contextMax > 0) {
-    const key = computeDraftKey(includeDraft);
+    const key = computeDraftKey(includeDraft, { path, continueNode });
     if (!isBudgetFresh(key)) {
       submitChecking = true;
       return (async () => {
@@ -5017,7 +5299,7 @@ function runPreSendGuards({ includeDraft = true, includeStaged = true } = {}) {
           if (activeBudgetPromise && activeBudgetKey === key && activeBudgetTokenize === tokenizeSupported) {
             await activeBudgetPromise;
           } else {
-            await runBudget({ includeDraft });
+            await runBudget({ includeDraft, path, continueNode });
           }
         } finally {
           submitChecking = false;
@@ -5047,6 +5329,33 @@ function withPreSendGuards(opts, fn, onBlocked) {
     });
   }
   if (onBlocked) onBlocked();
+}
+function settleTranscriptFocus() {
+  if (busy) return;
+  const active = document.activeElement;
+  const sendBtn = $("#send");
+  const inputEl = $("#input");
+  const composerEmpty = (!inputEl || !inputEl.value.trim()) && !staged.length && !attachments.length;
+  const lost = !active || active === document.body || active === document.documentElement || !isFocusableControl(active);
+  if (lost) {
+    restoreFocus(composerEmpty ? ["#input", "#send"] : ["#send", "#input"]);
+  } else if (active === sendBtn && composerEmpty) {
+    restoreFocus(["#input", "#send"]);
+  }
+}
+function launchTranscriptGeneration({ genOpts, guardOpts = null, onBlocked = null } = {}) {
+  const start = () => {
+    const p = generate(genOpts);
+    restoreFocus(["#send", "#input"]);
+    return Promise.resolve(p).finally(settleTranscriptFocus);
+  };
+  if (guardOpts) {
+    return withPreSendGuards(guardOpts, start, () => {
+      if (typeof onBlocked === "function") onBlocked();
+      restoreFocus(["#send", "#input"]);
+    });
+  }
+  return start();
 }
 $("#composer").addEventListener("submit", (e) => {
   e.preventDefault();
@@ -5100,6 +5409,20 @@ document.addEventListener("keydown", (e) => {
     if (zModal && (zModal.open || zModal.classList.contains("show"))) {
       if (zModal.open) closeZoom();
       else zModal.classList.remove("show");
+      return;
+    }
+    const importConfirm = $("#storage-import-confirm");
+    if (importConfirm && !importConfirm.hidden) {
+      e.preventDefault();
+      clearImportConfirm();
+      restoreFocus(["#sidebar-import-json", "#togglesettings", "#input"]);
+      return;
+    }
+    const importNotice = $("#storage-import-notice");
+    if (importNotice && !importNotice.hidden && document.activeElement && importNotice.contains(document.activeElement)) {
+      e.preventDefault();
+      clearImportNotice();
+      restoreFocus(["#sidebar-import-json", "#togglesettings", "#input"]);
       return;
     }
     if (mobileMQ.matches && settingsOpen) {
@@ -5324,6 +5647,8 @@ function refreshStats({ fromTimer = false } = {}) {
           const s = await r.json();
           if (!s || typeof s !== "object") throw new Error("bad stats");
           const wasUnreachable = serverReachability === "offline" || serverReachability === "authRequired";
+          const prevAuthRequired = authRequired;
+          const prevContextMax = contextMax;
           serverReachability = "online";
           if (authRequired) {
             authRequired = false;
@@ -5511,7 +5836,9 @@ function refreshStats({ fromTimer = false } = {}) {
       setText("#d-comp", "—");
       if (alertEl) alertEl.hidden = true;
     }
-    renderBudget();
+    if (contextMax !== prevContextMax || authRequired !== prevAuthRequired) {
+      renderBudget();
+    }
         } catch {
           serverReachability = "offline";
           $("#dot").className = "dot off";
