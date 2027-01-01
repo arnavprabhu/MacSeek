@@ -3,6 +3,7 @@
 // OpenAI / llama.cpp parameters, live status for GET /v1/stats.
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -42,6 +43,25 @@ class ModelBackend : public server::Backend {
 
  private:
   void reset_kv_state();
+  // ---- Disk-backed conversation prefix snapshots (MACSEEK_PREFIX_CACHE*) ----
+  struct PrefixEntry {
+    std::string state_path;
+    std::string ids_path;
+    std::vector<int32_t> tokens;
+    uint64_t bytes = 0;
+    int64_t stamp = 0;  // last use, file-clock seconds
+  };
+  bool prefix_enabled_ = false;
+  std::string prefix_dir_;
+  uint64_t prefix_max_bytes_ = 0;
+  size_t prefix_max_entries_ = 0;
+  std::vector<PrefixEntry> prefix_entries_;
+  void prefix_init();
+  int prefix_best(const std::vector<int32_t>& prompt, size_t& best_len) const;
+  bool prefix_restore(int idx);
+  void prefix_save(const std::vector<int32_t>& tokens, bool has_images);
+  void prefix_prune();
+  void prefix_touch(int idx);
 
   const tok::Tokenizer& tok_;
   std::string id_;

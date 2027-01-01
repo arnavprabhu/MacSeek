@@ -245,6 +245,8 @@ bool Model::rollback(RollbackCheckpoint& ckpt) {
 
 const MemStatus& Model::mem_base() const { return p_->mem_base; }
 bool Model::mem_pressure() const { return false; }
+bool Model::save_state(const std::string&) const { return false; }
+bool Model::load_state(const std::string&) { return false; }
 
 }  // namespace ds41
 }  // namespace ms
@@ -459,6 +461,7 @@ void test_slice_vl_error_resets_state(const ms::tok::Tokenizer& tk) {
 }  // namespace
 
 int main() {
+  setenv("MACSEEK_PREFIX_CACHE", "0", 1);  // keep this test hermetic (no disk prefix snapshots)
   auto tk = make_test_tokenizer();
   if (!tk) return 1;
 

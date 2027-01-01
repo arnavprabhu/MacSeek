@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 
 #include "core/env.hpp"
 #include "core/timer.hpp"
@@ -18,6 +20,37 @@ namespace ms {
 
 using server::Finish;
 using server::GenParams;
+
+namespace {
+
+bool prefix_write_ids(const std::string& path, const std::vector<int32_t>& toks) {
+  std::ofstream f(path, std::ios::binary | std::ios::trunc);
+  if (!f) return false;
+  if (!toks.empty()) f.write((const char*)toks.data(), (std::streamsize)(toks.size() * sizeof(int32_t)));
+  return (bool)f;
+}
+
+bool prefix_read_ids(const std::string& path, std::vector<int32_t>& toks) {
+  std::ifstream f(path, std::ios::binary | std::ios::ate);
+  if (!f) return false;
+  const std::streampos sz = f.tellg();
+  if (sz < 0 || (sz % (std::streampos)sizeof(int32_t)) != 0) return false;
+  const size_t n = (size_t)sz / sizeof(int32_t);
+  toks.resize(n);
+  f.seekg(0, std::ios::beg);
+  if (n && !f.read((char*)toks.data(), (std::streamsize)sz)) return false;
+  return true;
+}
+
+int64_t prefix_file_stamp(std::filesystem::file_time_type t) {
+  return (int64_t)std::chrono::duration_cast<std::chrono::seconds>(t.time_since_epoch()).count();
+}
+
+int64_t prefix_now_stamp() {
+  return prefix_file_stamp(std::filesystem::file_time_type::clock::now());
+}
+
+}  // namespace
 
 ModelBackend::ModelBackend(const tok::Tokenizer& t, std::string id) : tok_(t), id_(std::move(id)) {
   m_ = std::make_unique<ds41::Model>();
@@ -37,6 +70,170 @@ ModelBackend::ModelBackend(const tok::Tokenizer& t, std::string id) : tok_(t), i
     std::lock_guard<std::mutex> g(smu_);
     pf_done_ = std::clamp(pf_base_offset_ + done, 0, pf_total_);
   });
+  prefix_init();
+}
+
+void ModelBackend::prefix_init() {
+  prefix_enabled_ = env_int("MACSEEK_PREFIX_CACHE", 1) != 0;
+  if (!prefix_enabled_) return;
+  prefix_dir_ = env_str("MACSEEK_PREFIX_CACHE_DIR", "");
+  if (prefix_dir_.empty()) {
+    const char* home = getenv("HOME");
+    prefix_dir_ = (home && *home) ? std::string(home) + "/Library/Caches/MacSeek/prefix" : "/tmp/macseek-prefix";
+  }
+  prefix_max_bytes_ =
+      (uint64_t)std::max<long>(1, env_int("MACSEEK_PREFIX_CACHE_MAX_MB", 1024)) * 1024ull * 1024ull;
+  prefix_max_entries_ = (size_t)std::max<long>(1, env_int("MACSEEK_PREFIX_CACHE_MAX_ENTRIES", 6));
+  std::error_code ec;
+  std::filesystem::create_directories(prefix_dir_, ec);
+  if (ec) {
+    fprintf(stderr, "serve: prefix cache disabled (%s: %s)\n", prefix_dir_.c_str(), ec.message().c_str());
+    prefix_enabled_ = false;
+    return;
+  }
+  prefix_entries_.clear();
+  for (const auto& de : std::filesystem::directory_iterator(prefix_dir_, ec)) {
+    if (ec) break;
+    if (!de.is_regular_file(ec)) continue;
+    const auto p = de.path();
+    if (p.extension() != ".state") continue;
+    const auto ids = p.parent_path() / (p.stem().string() + ".ids");
+    std::vector<int32_t> toks;
+    if (!prefix_read_ids(ids.string(), toks) || toks.empty()) continue;
+    std::error_code e2;
+    const auto sz = std::filesystem::file_size(p, e2);
+    if (e2) continue;
+    e2.clear();
+    const auto mt = std::filesystem::last_write_time(p, e2);
+    PrefixEntry e;
+    e.state_path = p.string();
+    e.ids_path = ids.string();
+    e.tokens = std::move(toks);
+    e.bytes = (uint64_t)sz;
+    e.stamp = e2 ? 0 : prefix_file_stamp(mt);
+    prefix_entries_.push_back(std::move(e));
+  }
+  std::sort(prefix_entries_.begin(), prefix_entries_.end(),
+            [](const PrefixEntry& a, const PrefixEntry& b) { return a.stamp > b.stamp; });
+  prefix_prune();
+  if (!prefix_entries_.empty())
+    fprintf(stderr, "serve: prefix cache: %zu snapshot(s) loaded from %s\n", prefix_entries_.size(),
+            prefix_dir_.c_str());
+}
+
+int ModelBackend::prefix_best(const std::vector<int32_t>& prompt, size_t& best_len) const {
+  int best = -1;
+  best_len = 0;
+  for (size_t i = 0; i < prefix_entries_.size(); i++) {
+    const auto& t = prefix_entries_[i].tokens;
+    if (t.size() <= best_len || t.size() >= prompt.size()) continue;
+    if (std::equal(t.begin(), t.end(), prompt.begin())) {
+      best = (int)i;
+      best_len = t.size();
+    }
+  }
+  return best;
+}
+
+bool ModelBackend::prefix_restore(int idx) {
+  if (idx < 0 || (size_t)idx >= prefix_entries_.size()) return false;
+  const PrefixEntry& e = prefix_entries_[(size_t)idx];
+  if (!m_->load_state(e.state_path)) return false;
+  if (m_->pos() != (int)e.tokens.size()) {
+    reset_kv_state();
+    return false;
+  }
+  hist_ = e.tokens;
+  context_used_.store(hist_.size(), std::memory_order_relaxed);
+  hist_imgs_.clear();
+  ckpt_.reset();
+  ckpt_toks_.clear();
+  ckpt_imgs_.clear();
+  prefix_touch(idx);
+  fprintf(stderr, "serve: prefix cache: restored %zu tokens from %s\n", hist_.size(),
+          std::filesystem::path(e.state_path).filename().string().c_str());
+  return true;
+}
+
+void ModelBackend::prefix_touch(int idx) {
+  if (idx < 0 || (size_t)idx >= prefix_entries_.size()) return;
+  prefix_entries_[(size_t)idx].stamp = prefix_now_stamp();
+  std::error_code ec;
+  std::filesystem::last_write_time(prefix_entries_[(size_t)idx].state_path,
+                                   std::filesystem::file_time_type::clock::now(), ec);
+}
+
+void ModelBackend::prefix_save(const std::vector<int32_t>& tokens, bool has_images) {
+  if (!prefix_enabled_ || has_images || tokens.empty()) return;
+  if (m_->pos() != (int)tokens.size()) return;
+  for (const auto& e : prefix_entries_)
+    if (e.tokens == tokens) return;
+  std::error_code ec;
+  std::filesystem::create_directories(prefix_dir_, ec);
+  if (ec) return;
+  uint64_t h = 1469598103934665603ull;
+  for (int32_t t : tokens) h = (h ^ (uint64_t)(uint32_t)t) * 1099511628211ull;
+  h ^= (uint64_t)tokens.size() * 0x9E3779B97F4A7C15ull;
+  const int64_t ms =
+      (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+          .count();
+  char suffix[112];
+  snprintf(suffix, sizeof(suffix), "snap_%lld_%zu_%016llx", (long long)ms, tokens.size(), (unsigned long long)h);
+  const std::string base = prefix_dir_ + "/" + suffix;
+  const std::string state_path = base + ".state";
+  const std::string ids_path = base + ".ids";
+  const std::string state_tmp = state_path + ".part";
+  const std::string ids_tmp = ids_path + ".part";
+  if (!m_->save_state(state_tmp) || !prefix_write_ids(ids_tmp, tokens)) {
+    std::error_code e2;
+    std::filesystem::remove(state_tmp, e2);
+    std::filesystem::remove(ids_tmp, e2);
+    fprintf(stderr, "serve: prefix cache: save failed (%s)\n", base.c_str());
+    return;
+  }
+  std::filesystem::rename(state_tmp, state_path, ec);
+  if (ec) {
+    std::error_code e2;
+    std::filesystem::remove(state_tmp, e2);
+    std::filesystem::remove(ids_tmp, e2);
+    fprintf(stderr, "serve: prefix cache: rename failed (%s)\n", state_path.c_str());
+    return;
+  }
+  std::filesystem::rename(ids_tmp, ids_path, ec);
+  if (ec) {
+    std::error_code e2;
+    std::filesystem::remove(state_path, e2);
+    std::filesystem::remove(ids_tmp, e2);
+    return;
+  }
+  std::error_code e2;
+  const auto sz = std::filesystem::file_size(state_path, e2);
+  PrefixEntry e;
+  e.state_path = state_path;
+  e.ids_path = ids_path;
+  e.tokens = tokens;
+  e.bytes = e2 ? 0 : (uint64_t)sz;
+  e.stamp = prefix_now_stamp();
+  prefix_entries_.insert(prefix_entries_.begin(), std::move(e));
+  prefix_prune();
+  fprintf(stderr, "serve: prefix cache: saved %zu tokens (%.1f MB)\n", tokens.size(),
+          e2 ? 0.0 : (double)sz / 1048576.0);
+}
+
+void ModelBackend::prefix_prune() {
+  for (;;) {
+    uint64_t total = 0;
+    for (const auto& e : prefix_entries_) total += e.bytes;
+    if (prefix_entries_.size() <= 1) break;
+    if (total <= prefix_max_bytes_ && prefix_entries_.size() <= prefix_max_entries_) break;
+    size_t oldest = 0;
+    for (size_t i = 1; i < prefix_entries_.size(); i++)
+      if (prefix_entries_[i].stamp < prefix_entries_[oldest].stamp) oldest = i;
+    std::error_code ec;
+    std::filesystem::remove(prefix_entries_[oldest].state_path, ec);
+    std::filesystem::remove(prefix_entries_[oldest].ids_path, ec);
+    prefix_entries_.erase(prefix_entries_.begin() + (long)oldest);
+  }
 }
 
 server::GenStats ModelBackend::last_stats() const {
@@ -393,9 +590,20 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
                prefix_imgs_match(ckpt_toks_.size(), ckpt_imgs_))
                   ? ckpt_toks_.size()
                   : 0;
+  // A disk snapshot (text-only) can survive restarts and conversation switches. Use it only when its token prefix
+  // is strictly longer than the in-memory live state / rollback checkpoint.
+  size_t disk = 0;
+  int disk_idx = -1;
+  if (prefix_enabled_ && p.images.empty()) disk_idx = prefix_best(prompt, disk);
   size_t cached = 0;
-  if (live > 0 && live >= ck) {
+  if (live > 0 && live >= ck && live >= disk) {
     cached = live;
+  } else if (disk > 0 && disk > ck && disk_idx >= 0) {
+    if (prefix_restore(disk_idx)) {
+      cached = disk;
+    } else {
+      reset_kv_state();
+    }
   } else if (ck > 0 && m_->rollback(*ckpt_)) {
     hist_ = ckpt_toks_;
     context_used_.store(hist_.size(), std::memory_order_relaxed);
@@ -474,6 +682,8 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
     ckpt_ = m_->checkpoint();
     ckpt_toks_.assign(prompt.begin(), prompt.begin() + cut);
     ckpt_imgs_ = to_img_meta(cut);
+    // Persist the shared chat-template cut point so a restart or conversation switch can skip most of the prefill.
+    prefix_save(ckpt_toks_, !p.images.empty());
     {
       std::lock_guard<std::mutex> g(smu_);
       pf_base_offset_ += (int)(cut - cached);
@@ -496,6 +706,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   hist_ = prompt;
   context_used_.store(hist_.size(), std::memory_order_relaxed);
   hist_imgs_ = to_img_meta(prompt.size());
+  if (cut == 0) prefix_save(prompt, !hist_imgs_.empty());
   if (need_cpu_logits) sampler_.begin_request(hist_, p);
   {
     std::lock_guard<std::mutex> g(smu_);
