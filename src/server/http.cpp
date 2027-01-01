@@ -2226,6 +2226,36 @@ bool parse_stop(const Value& body, std::vector<std::string>& stop, std::string* 
   return fail("stop must be a string or an array of strings");
 }
 
+bool parse_stream_options(const Value& body, bool& stream, bool& include_usage, std::string& err) {
+  stream = false;
+  include_usage = false;
+  if (const Value* sv = body.find("stream"); sv && !sv->is_null()) {
+    if (!sv->is_bool()) {
+      err = "stream must be a boolean";
+      return false;
+    }
+    stream = sv->as_bool();
+  }
+  if (const Value* so = body.find("stream_options"); so && !so->is_null()) {
+    if (!stream) {
+      err = "stream_options can only be set when stream is true";
+      return false;
+    }
+    if (!so->is_object()) {
+      err = "stream_options must be an object";
+      return false;
+    }
+    if (const Value* iu = so->find("include_usage"); iu && !iu->is_null()) {
+      if (!iu->is_bool()) {
+        err = "stream_options.include_usage must be a boolean";
+        return false;
+      }
+      include_usage = iu->as_bool();
+    }
+  }
+  return true;
+}
+
 Value timings_json(const GenStats& g) {
   Value t = Value::object();
   t.set("prompt_n", Value((long long)g.prompt_n));
@@ -2728,11 +2758,13 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
   std::string err;
   if (!json::parse(rq.body, body, &err, http_json_parse_options()) || !body.is_object())
     return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive, cors_hdrs, wto);
-  const bool stream = body["stream"].as_bool(false);
-  const bool include_usage = body["stream_options"]["include_usage"].as_bool(false);
+  bool stream = false;
+  bool include_usage = false;
+  std::string stream_err;
+  const bool stream_ok = parse_stream_options(body, stream, include_usage, stream_err);
   GenParams gp;
   std::string params_err;
-  const bool params_ok = parse_params(body, cfg_.default_max_tokens, tok_.n_vocab(), gp, &params_err);
+  const bool params_ok = stream_ok && parse_params(body, cfg_.default_max_tokens, tok_.n_vocab(), gp, &params_err);
   std::vector<std::string> stops;
   std::string stop_err;
   const bool stop_ok = params_ok && parse_stop(body, stops, &stop_err);
@@ -2756,6 +2788,8 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
       last_assistant != std::string::npos &&
       prompt.find(chat::kThinkEnd, last_assistant + kAssistantMarker.size()) != std::string::npos;
   const bool expect_think_end = thinking && !prompt_closed_think;
+  if (!stream_ok)
+    return send_response(fd, 400, error_json(stream_err), keep_alive, cors_hdrs, wto);
   if (!params_ok)
     return send_response(fd, 400, error_json(params_err), keep_alive, cors_hdrs, wto);
   if (!stop_ok)
@@ -3076,6 +3110,10 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
   std::vector<std::string> stops;
   if (!parse_stop(body, stops, &err))
     return send_response(fd, 400, error_json(err), keep_alive, cors_hdrs, wto);
+  bool stream = false;
+  bool include_usage = false;
+  if (!parse_stream_options(body, stream, include_usage, err))
+    return send_response(fd, 400, error_json(err), keep_alive, cors_hdrs, wto);
   if (ids.empty())
     return send_response(fd, 400, error_json("prompt must not be empty"), keep_alive, cors_hdrs, wto);
   const int max_ctx = be_.max_context();
@@ -3085,7 +3123,6 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
                                     std::to_string(max_ctx) + ")",
                                     "invalid_request_error", "context_length_exceeded"),
                          keep_alive, cors_hdrs, wto);
-  const bool stream = body["stream"].as_bool(false);
   const std::string id = "cmpl-" + next_request_suffix();
   const long long created = (long long)time(nullptr);
   TextStream ts(tok_, std::move(stops));
@@ -3161,6 +3198,20 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
     if (!sse.ok()) return sse.end();
     pump(true);
     sse.event(chunk_json("", Value(finish_str(fin, false))).dump());
+    if (include_usage) {
+      Value u = Value::object();
+      u.set("prompt_tokens", Value((long long)ids.size()));
+      u.set("completion_tokens", Value(n_gen));
+      u.set("total_tokens", Value((long long)ids.size() + n_gen));
+      Value ch = Value::object();
+      ch.set("id", Value(id));
+      ch.set("object", Value("text_completion"));
+      ch.set("created", Value(created));
+      ch.set("model", Value(cfg_.model_name));
+      ch.set("choices", Value::array());
+      ch.set("usage", std::move(u));
+      sse.event(ch.dump());
+    }
     return sse.end();
   }
   Value r = chunk_json(ts.text, Value(finish_str(fin, false)));
