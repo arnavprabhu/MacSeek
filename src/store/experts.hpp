@@ -232,7 +232,6 @@ struct ExpertCacheOptions {
   double lfu_decay = 0.5;           // LFU: multiply all counts by this every lfu_period demand accesses (aging)
   uint64_t lfu_period = 1 << 14;
   int lfu_sample = 64;              // LFU: victim = least frequent of N random candidates (0 = exact full scan)
-  int ring_slots = 0;               // bulk-stream staging slots (0 = stream() unavailable); 12-24 recommended
   size_t max_buffer_bytes = 0;      // 0 = min(device maxBufferLength, 8 GiB)
   bool dry_io = false;              // policy simulation: no reads, slots become ready immediately
   bool prefault = true;             // touch every arena page at startup (parallel): no zero-fill faults on the miss
@@ -246,7 +245,7 @@ struct ExpertCacheOptions {
   std::shared_ptr<EvictionPolicy> custom_policy;   // overrides `policy` (Static pinning still uses stats_path)
   static ExpertCacheOptions from_env();   // MACSEEK_ARENA_GB, MACSEEK_IO_THREADS, MACSEEK_READ_CHUNK_KB,
                                           // MACSEEK_IO_ALIGN, MACSEEK_POLICY=lfu|lru|static, MACSEEK_ROUTING_STATS,
-                                          // MACSEEK_RING_SLOTS, MACSEEK_CLASS_SLACK_PCT, MACSEEK_PF_COLD
+                                          // MACSEEK_CLASS_SLACK_PCT, MACSEEK_PF_COLD
 };
 
 struct ExpertView {
@@ -260,8 +259,8 @@ struct ExpertView {
 struct LayerStats {
   uint64_t hits = 0, misses = 0, inflight_hits = 0;   // inflight_hits: present but still loading (counted in hits)
   uint64_t prefetch_issued = 0, prefetch_used = 0, prefetch_wasted = 0, evictions = 0;
-  uint64_t bytes_read = 0, streamed = 0, stream_bytes = 0;
-  double stall_ms = 0;        // time CPU waits (ExpertLease::wait / stream wait_ready) blocked on I/O
+  uint64_t bytes_read = 0;
+  double stall_ms = 0;        // time CPU waits (ExpertLease::wait) blocked on I/O
   LayerStats& operator+=(const LayerStats& o);
   double hit_rate() const { return hits + misses ? (double)hits / (hits + misses) : 0; }
 };
@@ -292,34 +291,6 @@ class ExpertLease {
   friend class ExpertCache;
   ExpertCache* cache_ = nullptr;
   std::vector<int> slots_;
-};
-
-// Bulk stream (prefill): every expert of one layer needed by a chunk. Cached experts are served from the cache
-// (one lease), the misses are streamed in file order through a ring of `ring_slots` staging slots while the GPU
-// consumes them. Protocol per ring item i (in order):  wait ready(i) -> use -> consumed(i).
-//   CPU:  wait_ready(i) ... consumed(i)
-//   GPU:  encode_wait_ready(cb, i) ... kernels ... encode_consumed(cb, i)   (between compute encoders)
-// Values are contiguous, so waiting/signalling only the last item of a group of g items also works.
-// Do not mix CPU consumed() and GPU encode_consumed() within one cache.
-class ExpertStream {
- public:
-  struct Item { int expert; ExpertView view; bool cached; uint64_t seq; };   // seq: ring sequence (cached: 0)
-  ~ExpertStream();
-  int layer() const { return layer_; }
-  const std::vector<Item>& items() const { return items_; }   // cached items first, then ring items (file order)
-  size_t n_cached() const { return n_cached_; }
-  ExpertLease& cached() { return lease_; }                     // lease for the cached items
-  void wait_ready(size_t i);                                   // CPU wait for item i (cached: lease.wait())
-  void consumed(size_t i);                                     // CPU: ring slot of item i may be reused
-  void encode_wait_ready(void* cmdbuf, size_t i) const;
-  void encode_consumed(void* cmdbuf, size_t i) const;
- private:
-  friend class ExpertCache;
-  ExpertCache* cache_ = nullptr;
-  int layer_ = -1;
-  size_t n_cached_ = 0;
-  std::vector<Item> items_;
-  ExpertLease lease_;
 };
 
 class ExpertCache {
@@ -358,8 +329,6 @@ class ExpertCache {
   bool contains(int layer, int expert) const;       // present (ready or loading)
   void drain();                                     // wait until no load is in flight
 
-  std::unique_ptr<ExpertStream> stream(int layer, const int* ids, int n);
-
   // stats
   LayerStats layer_stats(int layer) const;
   LayerStats total_stats() const;
@@ -376,7 +345,7 @@ class ExpertCache {
   int n_slots() const { return (int)slots_.size(); }
   int n_pinned() const;
   uint64_t arena_bytes() const { return arena_bytes_; }
-  std::vector<Buffer> buffers() const;              // all arena + ring MTLBuffers (residency set)
+  std::vector<Buffer> buffers() const;              // all arena MTLBuffers (residency set)
   bool arena_resident() const { return resident_; } // true if queue-level MTLResidencySet holds arena buffers
   void* io_event() const;                           // id<MTLSharedEvent>
   const ExpertLayout& layout() const { return L_; }
@@ -385,7 +354,6 @@ class ExpertCache {
 
  private:
   friend class ExpertLease;
-  friend class ExpertStream;
   struct Impl;
   enum State : uint8_t { Empty, Loading, Ready };
   struct Slot {
@@ -406,7 +374,6 @@ class ExpertCache {
   ExpertView view_locked(int s) const;
   void release_slots(const std::vector<int>& slots);
   void complete_tickets_locked();
-  void stream_feeder();
   uint32_t key(int layer, int e) const { return (uint32_t)((uint64_t)layer * (uint64_t)L_.n_experts + (uint64_t)e); }
 
   ExpertLayout L_;

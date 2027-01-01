@@ -139,32 +139,6 @@ size_t IoPool::inflight_prefetch_requests() const {
   return inflight_pf_;
 }
 
-void IoPool::promote(IoRequest* r, uint64_t batch_id) {
-  if (!r) return;
-  std::lock_guard<std::mutex> g(mu_);
-  if (r->priority == 0 || r->cancelled.load(std::memory_order_acquire)) return;
-  if (r->queued) {
-    for (auto it = q_[1].begin(); it != q_[1].end(); ++it) {
-      if (it->get() == r) {
-        IoRequestPtr p = *it;
-        q_[1].erase(it);
-        p->priority = 0;
-        p->batch_id = batch_id ? batch_id : next_batch_id();
-        if (p->pf_tracked) {
-          p->pf_tracked = false;
-          inflight_pf_--;
-        }
-        q_[0].push_back(std::move(p));
-        return;
-      }
-    }
-  } else if (r->pf_tracked) {
-    r->priority = 0;
-    r->pf_tracked = false;
-    inflight_pf_--;
-  }
-}
-
 void IoPool::cancel(IoRequest* r) {
   if (!r) return;
   r->cancelled.store(true, std::memory_order_release);
