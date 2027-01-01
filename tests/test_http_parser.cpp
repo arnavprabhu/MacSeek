@@ -842,6 +842,66 @@ static void test_chunked_request_bodies() {
   }
 }
 
+static void test_duplicate_headers_and_connection_preservation() {
+  // Duplicate Origin headers (same case, mixed case, identical values) -> 400.
+  {
+    auto r1 = parse_raw("POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        "Origin: http://a.example\r\nOrigin: http://b.example\r\n\r\n");
+    CHECK(!r1.ok);
+    CHECK_EQ(r1.status, 400);
+
+    auto r2 = parse_raw("POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        "Origin: http://127.0.0.1\r\norigin: http://127.0.0.1\r\n\r\n");
+    CHECK(!r2.ok);
+    CHECK_EQ(r2.status, 400);
+  }
+
+  // Duplicate Authorization headers (same case, mixed case) -> 400.
+  {
+    auto r1 = parse_raw("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        "Authorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n");
+    CHECK(!r1.ok);
+    CHECK_EQ(r1.status, 400);
+
+    auto r2 = parse_raw("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        "Authorization: Bearer a\r\nauthorization: Bearer a\r\n\r\n");
+    CHECK(!r2.ok);
+    CHECK_EQ(r2.status, 400);
+  }
+
+  // Single Origin and Authorization headers remain valid.
+  {
+    auto r = parse_raw("POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                       "Origin: http://127.0.0.1\r\nAuthorization: Bearer tok\r\n\r\n");
+    CHECK(r.ok);
+    CHECK_EQ(r.rq.header("origin"), std::string("http://127.0.0.1"));
+    CHECK_EQ(r.rq.header("authorization"), std::string("Bearer tok"));
+  }
+
+  // Multi-line Connection headers are preserved as comma-separated values instead of overwritten.
+  {
+    auto r1 = parse_raw("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        "Connection: keep-alive\r\nConnection: close\r\n\r\n");
+    CHECK(r1.ok);
+    CHECK_EQ(r1.rq.header("connection"), std::string("keep-alive, close"));
+
+    auto r2 = parse_raw("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        "Connection: upgrade\r\nconnection: Keep-Alive\r\nConnection: close\r\n\r\n");
+    CHECK(r2.ok);
+    CHECK_EQ(r2.rq.header("connection"), std::string("upgrade, Keep-Alive, close"));
+
+    auto r3 = parse_raw("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        "Connection:\r\nConnection: close\r\n\r\n");
+    CHECK(r3.ok);
+    CHECK_EQ(r3.rq.header("connection"), std::string("close"));
+
+    auto r4 = parse_raw("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        "Connection: keep-alive\r\nConnection: \r\n\r\n");
+    CHECK(r4.ok);
+    CHECK_EQ(r4.rq.header("connection"), std::string("keep-alive"));
+  }
+}
+
 int main() {
   test_valid_requests();
   test_keepalive_pipelining_and_eof();
@@ -853,6 +913,7 @@ int main() {
   test_server_status_mapping();
   test_read_headers_and_body_buffer_reclaim();
   test_chunked_request_bodies();
+  test_duplicate_headers_and_connection_preservation();
   fprintf(stderr, "test_http_parser: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
