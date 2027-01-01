@@ -38,7 +38,6 @@ MemStatus mem_status() {
     m.inactive = (uint64_t)vs.inactive_count * page;
     m.speculative = (uint64_t)vs.speculative_count * page;
     m.purgeable = (uint64_t)vs.purgeable_count * page;
-    m.file_backed = (uint64_t)vs.external_page_count * page;
     m.active = (uint64_t)vs.active_count * page;
     m.wired = (uint64_t)vs.wire_count * page;
     m.compressed = (uint64_t)vs.compressor_page_count * page;
@@ -61,7 +60,6 @@ MemStatus mem_status() {
     else if (sscanf(line.c_str(), "MemAvailable: %llu kB", &kb) == 1) { m.available = (uint64_t)kb * 1024ull; has_avail = true; }
     else if (sscanf(line.c_str(), "Inactive: %llu kB", &kb) == 1) m.inactive = (uint64_t)kb * 1024ull;
     else if (sscanf(line.c_str(), "Active: %llu kB", &kb) == 1) m.active = (uint64_t)kb * 1024ull;
-    else if (sscanf(line.c_str(), "Cached: %llu kB", &kb) == 1) m.file_backed = (uint64_t)kb * 1024ull;
     else if (sscanf(line.c_str(), "SwapTotal: %llu kB", &kb) == 1) m.swap_total = (uint64_t)kb * 1024ull;
     else if (sscanf(line.c_str(), "SwapFree: %llu kB", &kb) == 1) swap_free = (uint64_t)kb * 1024ull;
   }

@@ -69,7 +69,6 @@ cache.cancel_unused_prefetches(layer);                    // drop stale queued p
 cache.record_weights(layer, counts, 384);                 // token-weighted prefill LFU counts
 cache.pin_layer_resident(layer, keep_per_layer, min_cls); // balanced per-layer scan-resistant prefill pinning
 cache.pin(layer, ids, n);                                 // never evicted
-auto st = cache.stream(layer, ids, n);                    // prefill bulk mode, see below
 cache.layer_stats(l) / total_stats() / stats_report() / write_routing_stats(path)
 ```
 
@@ -119,22 +118,13 @@ Pinned slots leave the policy's candidate lists, so victim search stays O(1). St
 (40), 384 whitespace-separated counts, `#` comments; `write_routing_stats()` dumps the observed demand counts in
 the same format.
 
-**Bulk stream (prefill).** `cache.stream(layer, ids, n)` -> `ExpertStream`. Cached experts are served from the cache
-(one lease, `items()[0..n_cached)`). Misses go in file order through a ring of `ring_slots` staging slots (separate
-memory, sized for the largest class), loaded by a feeder thread on the same pool while the GPU consumes them. Protocol
-per ring item i, in order: GPU `encode_wait_ready(cb,i)` -> kernels -> `encode_consumed(cb,i)` (between compute
-encoders), or CPU `wait_ready(i)` / `consumed(i)`. The feeder overwrites a ring slot only after its previous occupant was
-consumed. Values are contiguous, so a group of g items can wait on the last one and signal the last one. Tested with a
-real Metal kernel reading 32 streamed experts through a 3-slot ring in a single command buffer. Rules: consume every
-ring item, and don't mix CPU `consumed()` with GPU `encode_consumed()`.
-
 **Stats per layer:** hits, misses, inflight_hits (present but still loading), prefetch issued/used/wasted, evictions,
-bytes_read, streamed/stream_bytes, stall_ms (CPU time blocked in wait / wait_ready).
+bytes_read, stall_ms (CPU time blocked in wait).
 
 ## 4. Engram fetcher (`ms::EngramFetcher`)
 
 ```cpp
-ms::EngramFetcher ef(g);   // EngramOptions::from_env(): MACSEEK_ENGRAM_THREADS (QD), _MODE=exact|4k|16k, _CACHE_MB
+ms::EngramFetcher ef(g);   // EngramOptions::from_env(): MACSEEK_ENGRAM_THREADS (QD), _MODE=exact|4k|16k, _CACHE_MB, _CACHE_OPT
 auto tk = ef.fetch(rows, n, dst);   // async: row i -> dst + i*ef.row_bytes() (dst = contents of a shared MTLBuffer)
 tk.wait();                          // or ef.fetch_sync(...)
 ```
@@ -144,7 +134,10 @@ e.g. 144 B for `IQ4_NL`) are sorted and deduped. When `per_layer_token_embd.weig
 `ds41.mm` loads a standalone external Engram GGUF via `--engram`, `MACSEEK_ENGRAM`, `MACSEEK_ENGRAM_GGUF`, or
 `find_engram_path()` (`src/core/model_path.hpp`, probing `$MACSEEK_MODEL_DIR`, the model directory, its parent, and
 adjacent `engram/` folders for `*engram*.gguf`). Repeats come from a set-associative
-8-way LRU row cache (default 512 MiB, 256 lock stripes, no allocations). Misses become preads on the pool. In 4k/16k
+8-way LRU row cache (default 512 MiB, 256 128-byte aligned `Stripe` locks and per-stripe LRU clocks, no allocations).
+With `MACSEEK_ENGRAM_CACHE_OPT` (default `true`; `0` rolls back to power-of-two set counts and bitmask indexing),
+`cache_sets()` uses exact non-power-of-two set counts sized to `cache_bytes / (8 * row_bytes)` with fast range reduction
+(`((__uint128_t)h * n_sets) >> 64`). Misses become preads on the pool. In 4k/16k
 modes, misses sharing or abutting a block are merged into one read (<= 64 KiB) and read into worker scratch, then
 scattered. A prompt's rows can be fetched asynchronously while layer 0 runs (the hashes depend only on token ids).
 
@@ -177,10 +170,10 @@ tuning higher caps.
 ## 6. Tests (ctest; `cpu` tests verified on Linux/macOS, `metal_gpu` tests require a 64GB+ Mac with Metal 4)
 
 Portable CPU tests (`ctest -L cpu`):
-- `test_gguf` (`tests/test_gguf.cpp`): 1043/1043 tensors match `docs/tensors.txt`; typed metadata (bool, f32, string, int/float/string
+- `test_gguf` (`tests/test_gguf.cpp`): malformed-file and bounds-validation coverage (`type_bytes` divisibility/overflow, `TensorInfo::nelements()` validation/overflow, missing/empty/truncated files, oversized strings/arrays); when the model is present, 1043/1043 tensors match `docs/tensors.txt` plus typed metadata (bool, f32, string, int/float/string
   arrays, u64 multipliers, 43-item compress_ratios, chat template).
 - `test_store_engram` (`tests/test_store_engram.cpp`): synthetic table, all 3 modes. Covers: dedupe, cache hits (no reads on repeat), batch of
-  20000 rows, last row at EOF, no-cache mode. Plus 48 real rows per mode vs plain preads when the model is present.
+  20000 rows, last row at EOF, no-cache mode, exact non-power-of-two `cache_sets()` for 144 B (`IQ4_NL`) / 272 B (`Q8_0`) rows, `MACSEEK_ENGRAM_CACHE_OPT` rollback, 128-byte `Stripe` alignment, `uint32_t` clock-wraparound LRU eviction, and 16-thread concurrent cache stress. Plus 48 real rows per mode vs plain preads when the model is present.
 - `test_store_engram_tickets` (`tests/test_store_engram_tickets.cpp`): concurrent `EngramFetcher::Ticket` (`tk0` / `tk1`) completion ordering on disjoint buffer slices across all read modes, with/without row cache, and repeated buffer reuse.
 - `test_store_io_pool` (`tests/test_store_io_pool.cpp`): `IoPool` priority scheduling, mixed promote+submit shared `batch_id` two-phase `wait_gu()` ordering, `on_chunk` scratch path, error accounting, multi-threaded integrity, and parallel worker wake-up.
 - `test_store_memguard` (`tests/test_store_memguard.cpp`): device-aware startup arena budgeting (`compute_arena_budget()` + `ExpertLayout::coalesced_working_set_bytes()`).
@@ -193,8 +186,7 @@ Metal GPU tests (`ctest -L metal_gpu`, macOS Metal 4 only):
 - `test_store_experts` (`tests/test_store_experts.mm`): synthetic 2-class expert file with byte-exact checks. Covers: miss/hit/data/stats, io_event
   GPU wait, LRU order, in-use protection (held lease + a GPU command buffer blocked on an event), prefetch
   used/wasted, demand on a still-loading prefetch (promotion), LFU keeps a hot expert where LRU does not, static pinning from a stats file (+ stats write/read),
-  alignment {1, 4K, 16K} x chunk {whole, 16K, 1M}, mlock-wired arena, stream with a CPU consumer (cached + ring, file order, ring reuse
-  across layers), stream with a GPU consumer (Metal kernel, 3-slot ring, one command buffer). Plus 5 real experts from
+  alignment {1, 4K, 16K} x chunk {whole, 16K, 1M}, mlock-wired arena. Plus 5 real experts from
   all 3 classes vs plain preads.
 - `test_store_weights` (`tests/test_store_weights.mm`): subset load (layers 0-1 + globals, 0.96 GB, 2 MTLBuffers) byte-exact vs pread; repack hook;
   TokenEmbd rows; memguard.
@@ -289,8 +281,6 @@ Prompt batch, 256 tokens = 12288 rows in one async request:
 
 - Expert data is served in GGUF block layout. A repacked expert layout would need a repack-on-load hook in
   `load_locked` (CPU cost per miss) or a pre-repacked expert file on SSD.
-- `stream()` uses one global ring: streams are consumed in creation order (fine for layer-sequential prefill). Every ring
-  item must be consumed, or later streams stall.
 - `ensure()` blocks if a class has no evictable slot. Size the arena so concurrent leases (<= 6 per layer x layers in
   flight) are a small fraction of each class.
 - dry_io mode (policy simulation) allocates nothing. Its numbers in §7 use a synthetic Zipf routing trace; real
@@ -311,8 +301,6 @@ Prompt batch, 256 tokens = 12288 rows in one async request:
 
 1. Feed real routing traces (from the oracle or engine) into `bench_experts_io sim` style replay to pick the policy
    and `pin_fraction`; Static + LFU-tail is likely best.
-2. Prefill stream -> cache admission: insert streamed experts into evictable slots when the policy rates them above the
-   current victim (no extra reads).
-3. Expert-major file layout (a one-time rewrite of the 107 GiB of experts so each slot is one contiguous read)
+2. Expert-major file layout (a one-time rewrite of the 107 GiB of experts so each slot is one contiguous read)
    would turn 3 reads/miss into 1 and allow > 1 MiB sequential runs. Measure first: the chunked reads already reach
    12 GB/s.

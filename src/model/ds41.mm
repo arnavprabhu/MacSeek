@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -210,7 +211,7 @@ static void fill(Enc& e, const Buffer& y, size_t nfloats, float v = 0.f) {
 
 void normalize_idx_k_bf16(QType src_type, const void* src_bytes, uint16_t* dst) {
   auto f32_to_bf16 = [](float f) -> uint16_t {
-    uint32_t u = 0; memcpy(&u, &f, 4);
+    uint32_t u = std::bit_cast<uint32_t>(f);
     if ((u & 0x7FFFFFFFu) <= 0x7F800000u) u += 0x7FFFu + ((u >> 16) & 1u);
     return (uint16_t)(u >> 16);
   };
@@ -2690,8 +2691,7 @@ struct Fnv1a64 {
   }
   void update_f32(float v) {
     const float norm = (v == 0.f) ? 0.f : v;
-    uint32_t bits = 0;
-    memcpy(&bits, &norm, sizeof(bits));
+    const uint32_t bits = std::bit_cast<uint32_t>(norm);
     update_val(bits);
   }
   void update_vec(const std::vector<int>& v) {
