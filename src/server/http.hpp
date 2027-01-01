@@ -221,6 +221,7 @@ class Server {
   int port() const { return port_; }
   const std::string& host() const { return bound_host_; }
   bool is_loopback() const { return loopback_; }
+  bool is_stopping() const { return stopping_.load(std::memory_order_acquire); }
 
  private:
   void accept_loop();
@@ -258,6 +259,8 @@ class Server {
 
 // Low-level helpers (exposed for tests and CLI).
 inline constexpr size_t kMaxRetainedBuf = 64u << 10;
+inline constexpr size_t kMaxChunkOverheadBytes = 1u << 20;
+inline constexpr size_t kMaxChunkCount = 65536;
 
 bool read_headers(int fd, std::string& buf, HttpRequest& rq, size_t& content_length, std::string* err,
                   int* http_status = nullptr,

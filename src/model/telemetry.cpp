@@ -103,7 +103,11 @@ json::Value build_engram_stats_json(const EngramStats& st) {
 json::Value build_memory_stats_json(const MemStatus& cur, const MemStatus& base, bool model_pressure) {
   const bool swap_pressure = cur.swap_used > base.swap_used + (128ull << 20);
   const bool comp_pressure = cur.compressed > base.compressed + (1024ull << 20);
-  const bool pressure = model_pressure || swap_pressure || comp_pressure;
+  std::vector<std::string> pressure_reasons;
+  if (swap_pressure) pressure_reasons.push_back("swap");
+  if (comp_pressure) pressure_reasons.push_back("compressed");
+  if (model_pressure) pressure_reasons.push_back("model");
+  const bool pressure = !pressure_reasons.empty();
   const long long swap_delta = (long long)cur.swap_used - (long long)base.swap_used;
   const long long compressed_delta = (long long)cur.compressed - (long long)base.compressed;
 
@@ -117,6 +121,7 @@ json::Value build_memory_stats_json(const MemStatus& cur, const MemStatus& base,
   mv.set("self_rss", json::Value((long long)cur.self_rss));
   mv.set("self_footprint", json::Value((long long)cur.self_footprint));
   mv.set("pressure", json::Value(pressure));
+  mv.set("pressure_reasons", str_array(pressure_reasons));
   mv.set("swap_delta", json::Value(swap_delta));
   mv.set("compressed_delta", json::Value(compressed_delta));
   return mv;
