@@ -1,7 +1,7 @@
 # Module `arch` — model-specific small kernels
 
 Hyper-connections (hc_post / hc_mixes + Sinkhorn / hc_pre + RMSNorm), MoE router, engram (CPU hashing, GPU gate,
-9-format row dequant), token embedding (5-format row dequant), argmax / Gumbel / top-k sampling, log_softmax and RMSNorm.
+9-format row dequant), token embedding (5-format row dequant), argmax / Gumbel / top-k sampling, and RMSNorm.
 Decode (1 token) and prefill (n tokens) variants. All kernels have CPU references and ctests.
 
 Files: `src/kernels/arch.hpp|.mm` (host API, namespace `ms::arch`), `src/kernels/arch_common.h`, `src/kernels/arch_{hc,router,engram,sample}.metal`
@@ -67,9 +67,6 @@ x_out   = rmsnorm(sum_j mix_prev.pre[j] * h_new[j]) * norm_w            (eps 1e-
 - `encode_router_topk_vl(logits [n][384], bias, bias_vl, vl_mask, ids, w, n)`: multimodal variant for prefill chunks
   containing image spans; uses `bias_vl` (`exp_probs_b_vl.bias`) when `vl_mask[t] != 0` and `bias` (`exp_probs_b.bias`)
   otherwise.
-- `encode_route_lists(ids, w, n, RouteLists)`: prefill grouped-GEMM tables. It is deterministic (ballot + prefix
-  popcount, no atomics, so no zeroing is needed). It produces `counts[384]`, `offsets[385]`, and per sorted slot
-  `entry` (= t*6+k), `tok`, `w`, plus `slot_of[t*6+k]` for the scatter back. The order is by expert, then by entry index.
 - CPU readability: all buffers are shared storage, so `ids.cpu()` is valid once the GPU work that wrote it has
   completed. The expert cache needs ids in the middle of a token, so the integrator has to split the command buffer
   (or signal an MTLSharedEvent) after each layer's router. That is the only sync point this module implies.
@@ -87,15 +84,13 @@ x_out   = rmsnorm(sum_j mix_prev.pre[j] * h_new[j]) * norm_w            (eps 1e-
   threads per token. Optional `vl_mask [n]` (uchar): non-zero entries shut the gate on image-span tokens.
 - `encode_engram_rows(gtype, src, row_stride, dst, n_rows)` (predicate `engram_row_supported(gtype)`): dequantizes 256-value
   Engram rows into F32 `[n_rows][256]` across all 9 supported formats: `IQ4_NL` (144 B), `Q2_K` (84 B), `Q3_K` (110 B),
-  `Q4_K` (144 B), `Q5_K` (176 B), `Q6_K` (210 B), `Q8_0` (272 B), `BF16` (512 B), and `F8_E4M3` (256 B). `encode_iq4nl_rows`
-  is a convenience wrapper for `IQ4_NL` (8 blocks of `{f16 d, u8 qs[16]}`). For one token, pass its 24 rows in hash-column
-  order and the output is the 6144-vector `embed(hash_ids).flatten(-2)`.
+  `Q4_K` (144 B), `Q5_K` (176 B), `Q6_K` (210 B), `Q8_0` (272 B), `BF16` (512 B), and `F8_E4M3` (256 B). For one token,
+  pass its 24 rows in hash-column order and the output is the 6144-vector `embed(hash_ids).flatten(-2)`.
 
 ### Embedding
 - `encode_embed(gtype, rows, row_stride, h, n, copies=4)` (predicate `embed_supported(gtype)`): raw `token_embd` rows
   (from pread/mmap into any shared buffer) → `h [n][copies][5120]` (`copies = 4` does the hc expand) across all 5 supported
-  formats: `Q6_K` (4200 B), `Q5_K` (3520 B), `Q8_0` (5440 B), `BF16` (10240 B), and `F16` (10240 B). `encode_embed_q6k` is
-  a convenience wrapper for `Q6_K`.
+  formats: `Q6_K` (4200 B), `Q5_K` (3520 B), `Q8_0` (5440 B), `BF16` (10240 B), and `F16` (10240 B).
 - `encode_vl_embed(h, vl_emb, vl_pos, n_vl, copies=4)`: overwrites image-span token positions `vl_pos[0..n_vl)` in
   `h [n][copies][5120]` with projector embeddings `vl_emb [n_vl][5120]` (broadcast across `copies`).
 
@@ -107,10 +102,6 @@ x_out   = rmsnorm(sum_j mix_prev.pre[j] * h_new[j]) * norm_w            (eps 1e-
 - `encode_topk(logits, rows, V, k<=64, temperature, out_v [rows][64], out_i, out_lse, scratch)`: one dispatch. It
   returns the top-k raw logits (descending) and lse = logsumexp(l/T) over the full row, so the CPU knows the exact
   probabilities p_i = exp(v_i/T − lse) and the mass outside the k.
-- `sample_top_p(vals, ids, k, lse, T, top_p, u)` (CPU): the nucleus is renormalized. If the cumulative mass inside
-  the top-64 never reaches top_p, the sampler takes all 64 and truncates the rest (rare; the lse shows how much mass
-  is outside).
-- `encode_log_softmax(in, out, rows, V)` (in-place OK): full log-probs for the quality tool (top-1 + KL).
 
 ### RMSNorm
 `encode_rmsnorm(x, w (optional), y, rows, dim, eps, in_stride, out_stride)`. One threadgroup per row by default; one
@@ -140,9 +131,9 @@ simdgroup per row when dim ≤ 128, or when dim ≤ 1024 and rows ≥ 16. Stride
 | test | covers |
 |---|---|
 | test_arch_hc | decode fused (T = 128/256/512/1024) / split / rows, with/without post and mixes; 12-step chained decode vs the CPU chain; 300-dispatch race/determinism stress (bit-identical); prefill rows / mma8 / mma32 for n = 2, 7, 8, 31, 32, 37, 256, plus forced variants; real blk.0 hc_attn weights with real token embeddings |
-| test_arch_router | top-6 for n = 1, 5, 2048 incl. the softplus threshold/tiny branches (near-ties accepted only if the key gap < 1e-5); route lists bit-exact vs CPU for n=2048; fused decode router for G = 24/48/96/384, synthetic and real blk.0 ffn_gate_inp + exp_probs_b; 300-dispatch stress |
+| test_arch_router | top-6 for n = 1, 5, 2048 incl. the softplus threshold/tiny branches (near-ties accepted only if the key gap < 1e-5); fused decode router for G = 24/48/96/384, synthetic and real blk.0 ffn_gate_inp + exp_probs_b; 300-dispatch stress |
 | test_arch_engram | engram gate n = 1/3/33 with real engram_gate weights; all 9 `engram_row_supported` formats bit-exact (synthetic + real IQ4_NL table rows incl. first/last row, strided Q3_K, exhaustive all-256-value F8_E4M3); all 5 `embed_supported` formats (`Q6_K`, `Q5_K`, `Q8_0`, `BF16`, `F16`) bit-exact for 4 copies and 1 copy (incl. real Q6_K token_embd rows) |
-| test_arch_sample | argmax incl. ties, edges, chunk-boundary ties, multi-row, 300-dispatch stress; Gumbel sampling chi² vs softmax(l/T); top-64 + lse exact vs CPU (incl. ties); CPU top-p frequencies; log_softmax (incl. in place); rmsnorm dims 128…20480 strided |
+| test_arch_sample | argmax incl. ties, edges, chunk-boundary ties, multi-row, 300-dispatch stress; Gumbel sampling chi² vs softmax(l/T); top-64 + lse exact vs CPU (incl. ties); rmsnorm dims 128…20480 strided |
 | test_arch_engram_hash | streaming/chunked/masked hashing vs an independent whole-sequence implementation; state/hash_from/set_history round trips; real metadata (consecutive primes, global offsets, multipliers); golden hashes from the Python port. `--dump tokens split` mode is used by the Python cross-check |
 
 Tolerances: the observed worst errors are < 3% of (atol 1e-5..2e-5, rtol 1e-5..2e-4). Mixes go through Sinkhorn in
@@ -169,14 +160,13 @@ DRAM as they would in a real token. Reference 64GB+ Mac, numbers are noisy ±20%
 | embed_q6k n=1 → 4 copies | 1.7 µs | ×1 |
 | argmax greedy (V=129280) / + Gumbel | 5.2 / 5.2 µs | ×1 |
 | top-64 + lse | 95 µs | ×1 (top-p only) |
-| log_softmax 1 row / 16 rows | 29 / 60 µs | quality tool |
 | rmsnorm 5120 / 1280 / 512 (1 row) | 2.7 / 2.2 / 2.2 µs | |
 
 The hc step and the router are at the stream-read reference for their sizes, so they are DRAM/latency bound, not
 compute bound. The total arch cost per decode token is ≈ 2.5 ms (80 hc steps + 40 routers + small kernels).
 
 Prefill (per token, chunk 256 / 2048): hc_step (post_pre + mma32) 1.16 / 1.34 µs, mma8 1.28 / 1.31, rows 1.80 /
-2.39. The ×80 total is ≈ 0.1 ms/token. route_lists n=2048: 90 µs; router_topk n=2048: 16 µs; engram_gate n=64: 46 µs.
+2.39. The ×80 total is ≈ 0.1 ms/token. router_topk n=2048: 16 µs; engram_gate n=64: 46 µs.
 
 ## Limits / follow-ups
 
