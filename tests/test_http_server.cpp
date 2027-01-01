@@ -101,6 +101,50 @@ struct ScopedSend503Fault {
   }
 };
 
+std::atomic<int> g_accept_fault_errno{0};
+std::atomic<int> g_accept_fault_remaining{0};
+std::atomic<int> g_accept_fault_hits{0};
+
+using RealAcceptFn = int (*)(int, struct sockaddr*, socklen_t*);
+RealAcceptFn get_real_accept() {
+  static RealAcceptFn fn = reinterpret_cast<RealAcceptFn>(::dlsym(RTLD_NEXT, "accept"));
+  return fn;
+}
+
+struct ScopedAcceptFault {
+  ScopedAcceptFault(int err, int count) {
+    g_accept_fault_hits.store(0, std::memory_order_relaxed);
+    g_accept_fault_errno.store(err, std::memory_order_relaxed);
+    g_accept_fault_remaining.store(count, std::memory_order_release);
+  }
+  ~ScopedAcceptFault() {
+    g_accept_fault_remaining.store(0, std::memory_order_release);
+    g_accept_fault_errno.store(0, std::memory_order_relaxed);
+  }
+};
+
+std::atomic<int> g_poll_fault_errno{0};
+std::atomic<int> g_poll_fault_remaining{0};
+std::atomic<int> g_poll_fault_hits{0};
+
+using RealPollFn = int (*)(struct pollfd*, nfds_t, int);
+RealPollFn get_real_poll() {
+  static RealPollFn fn = reinterpret_cast<RealPollFn>(::dlsym(RTLD_NEXT, "poll"));
+  return fn;
+}
+
+struct ScopedPollFault {
+  ScopedPollFault(int err, int count) {
+    g_poll_fault_hits.store(0, std::memory_order_relaxed);
+    g_poll_fault_errno.store(err, std::memory_order_relaxed);
+    g_poll_fault_remaining.store(count, std::memory_order_release);
+  }
+  ~ScopedPollFault() {
+    g_poll_fault_remaining.store(0, std::memory_order_release);
+    g_poll_fault_errno.store(0, std::memory_order_relaxed);
+  }
+};
+
 int count_open_fds() {
 #if defined(__APPLE__)
   const char* dir_path = "/dev/fd";
@@ -2682,7 +2726,226 @@ void test_prebody_post_validation_and_rfc_connection(const tok::Tokenizer& tk) {
 
   srv.stop();
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 15: accept_loop recovers from transient ::accept errors (EMFILE, ENFILE, ENOBUFS, ENOMEM)
+// ---------------------------------------------------------------------------------------------------------------
+void test_accept_transient_errors_recovery(const tok::Tokenizer& tk) {
+  const int fds_before = count_open_fds();
+  {
+    server::EchoBackend be(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_connections = 4;
+    cfg.worker_threads = 2;
+
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    const int port = srv.port();
+
+    const int transient_errnos[] = {EMFILE, ENFILE, ENOBUFS, ENOMEM};
+    for (int injected : transient_errnos) {
+      ScopedAcceptFault fault(injected, 2);
+      Resp r = http_req(port, "GET", "/health", "", 2000);
+      CHECK_EQ(r.status, 200);
+      CHECK_EQ(g_accept_fault_hits.load(std::memory_order_relaxed), 2);
+    }
+
+    srv.stop();
+  }
+  if (fds_before >= 0) {
+    const int fds_after = count_open_fds();
+    CHECK_EQ(fds_after, fds_before);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 16: EMFILE on ::accept immediately closes pending_rejects sockets and recovers without FD leaks
+// ---------------------------------------------------------------------------------------------------------------
+void test_accept_emfile_reclaims_pending_rejects(const tok::Tokenizer& tk) {
+  const int fds_before = count_open_fds();
+  {
+    server::EchoBackend be(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_connections = 2;
+    cfg.worker_threads = 2;
+    cfg.write_timeout_ms = 250;
+
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    const int port = srv.port();
+
+    std::vector<int> held;
+    for (int i = 0; i < cfg.max_connections; i++) {
+      int fd = connect_to(port);
+      CHECK(fd >= 0);
+      held.push_back(fd);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    std::vector<int> excess;
+    {
+      ScopedSend503Fault send_fault(Send503Fault::EagainAll);
+      for (int i = 0; i < cfg.max_connections; i++) {
+        int fd = connect_to(port);
+        CHECK(fd >= 0);
+        excess.push_back(fd);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      for (int fd : excess) {
+        CHECK(!peer_closed_within(fd, 0));
+      }
+
+      int trigger_fd = -1;
+      {
+        ScopedAcceptFault accept_fault(EMFILE, 1);
+        trigger_fd = connect_to(port);
+        CHECK(trigger_fd >= 0);
+
+        auto wait_deadline = SteadyClock::now() + std::chrono::milliseconds(200);
+        while (g_accept_fault_hits.load(std::memory_order_relaxed) < 1 && SteadyClock::now() < wait_deadline) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        CHECK_EQ(g_accept_fault_hits.load(std::memory_order_relaxed), 1);
+
+        // Both pending_rejects sockets must close immediately on EMFILE, well before the 250 ms reject_to.
+        for (int fd : excess) {
+          CHECK(peer_closed_within(fd, 80));
+        }
+      }
+      if (trigger_fd >= 0) ::close(trigger_fd);
+    }
+
+    for (int fd : excess) ::close(fd);
+    for (int fd : held) ::close(fd);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    // Server must resume accepting and serving healthy requests after EMFILE recovery.
+    Resp ok = http_req(port, "GET", "/health", "", 2000);
+    CHECK_EQ(ok.status, 200);
+
+    srv.stop();
+  }
+  if (fds_before >= 0) {
+    const int fds_after = count_open_fds();
+    CHECK_EQ(fds_after, fds_before);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 17: accept_loop recovers from transient ::poll errors (EAGAIN, ENOMEM)
+// ---------------------------------------------------------------------------------------------------------------
+void test_poll_transient_errors_recovery(const tok::Tokenizer& tk) {
+  const int fds_before = count_open_fds();
+  {
+    const int transient_errnos[] = {EAGAIN, ENOMEM};
+    for (int injected : transient_errnos) {
+      server::EchoBackend be(tk);
+      server::ServerConfig cfg;
+      cfg.port = 0;
+      cfg.max_connections = 4;
+      cfg.worker_threads = 2;
+
+      ScopedPollFault poll_fault(injected, 3);
+      server::Server srv(tk, be, cfg);
+      std::string err;
+      CHECK(srv.start(&err));
+      const int port = srv.port();
+
+      Resp r = http_req(port, "GET", "/health", "", 2000);
+      CHECK_EQ(r.status, 200);
+      CHECK_EQ(g_poll_fault_hits.load(std::memory_order_relaxed), 3);
+
+      srv.stop();
+    }
+  }
+  if (fds_before >= 0) {
+    const int fds_after = count_open_fds();
+    CHECK_EQ(fds_after, fds_before);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 18: Server::stop() wakes immediately (< 50 ms) during active ::accept backoff without busy-spinning
+// ---------------------------------------------------------------------------------------------------------------
+void test_stop_fast_during_accept_backoff(const tok::Tokenizer& tk) {
+  const int fds_before = count_open_fds();
+  {
+    server::EchoBackend be(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    cfg.max_connections = 4;
+    cfg.worker_threads = 2;
+
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    const int port = srv.port();
+
+    int client_fd = -1;
+    {
+      ScopedAcceptFault accept_fault(EMFILE, 100);
+      client_fd = connect_to(port);
+      CHECK(client_fd >= 0);
+
+      // Wait for 5 consecutive EMFILEs (backoffs: 10, 20, 40, 80 -> 5th sets 160 ms backoff).
+      auto wait_deadline = SteadyClock::now() + std::chrono::milliseconds(1000);
+      while (g_accept_fault_hits.load(std::memory_order_relaxed) < 5 && SteadyClock::now() < wait_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      CHECK(g_accept_fault_hits.load(std::memory_order_relaxed) >= 5);
+
+      // Sleep 30 ms inside the 160 ms backoff window and confirm accept_loop is not busy-spinning.
+      const int hits_at_backoff = g_accept_fault_hits.load(std::memory_order_relaxed);
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      CHECK_EQ(g_accept_fault_hits.load(std::memory_order_relaxed), hits_at_backoff);
+
+      // Stop must wake accept_loop immediately via wake_pipe_ rather than waiting for the remaining ~130 ms.
+      auto t0 = SteadyClock::now();
+      srv.stop();
+      double stop_ms = elapsed_ms(t0);
+      CHECK(stop_ms < 50.0);
+    }
+
+    if (client_fd >= 0) ::close(client_fd);
+  }
+  if (fds_before >= 0) {
+    const int fds_after = count_open_fds();
+    CHECK_EQ(fds_after, fds_before);
+  }
+}
 }  // namespace
+
+extern "C" int accept(int sockfd, struct sockaddr* addr, socklen_t* addrlen) {
+  int rem = g_accept_fault_remaining.load(std::memory_order_acquire);
+  while (rem > 0) {
+    if (g_accept_fault_remaining.compare_exchange_weak(rem, rem - 1, std::memory_order_acq_rel,
+                                                       std::memory_order_acquire)) {
+      g_accept_fault_hits.fetch_add(1, std::memory_order_relaxed);
+      errno = g_accept_fault_errno.load(std::memory_order_relaxed);
+      return -1;
+    }
+  }
+  return get_real_accept()(sockfd, addr, addrlen);
+}
+
+extern "C" int poll(struct pollfd* fds, nfds_t nfds, int timeout) {
+  if (nfds >= 2) {
+    int rem = g_poll_fault_remaining.load(std::memory_order_acquire);
+    while (rem > 0) {
+      if (g_poll_fault_remaining.compare_exchange_weak(rem, rem - 1, std::memory_order_acq_rel,
+                                                         std::memory_order_acquire)) {
+        g_poll_fault_hits.fetch_add(1, std::memory_order_relaxed);
+        errno = g_poll_fault_errno.load(std::memory_order_relaxed);
+        return -1;
+      }
+    }
+  }
+  return get_real_poll()(fds, nfds, timeout);
+}
 
 extern "C" ssize_t send(int fd, const void* buf, size_t len, int flags) {
   const int mode = g_send_503_fault.load(std::memory_order_acquire);
@@ -2732,6 +2995,10 @@ int main() {
   test_http_security_hardening(*tk);
   test_prebody_post_validation_and_rfc_connection(*tk);
   test_invalid_port_rejection(*tk);
+  test_accept_transient_errors_recovery(*tk);
+  test_accept_emfile_reclaims_pending_rejects(*tk);
+  test_poll_transient_errors_recovery(*tk);
+  test_stop_fast_during_accept_backoff(*tk);
 
   fprintf(stderr, "test_http_server: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
