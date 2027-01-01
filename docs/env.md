@@ -3,7 +3,7 @@
 MacSeek reads `MACSEEK_*` environment variables through the helpers in `src/core/env.hpp` (`env_int`, `env_bool`, `env_f`, `env_str`) and a small number of direct `getenv()` lookups.
 
 - **Boolean flags**: parsed as integers (`0` = off, non-zero integer = on; unset or empty string uses the default). `MACSEEK_VERBOSE` uses `env_bool()` consistently across `src/model/ds41.mm` (default `true`), `src/app/main.cpp` (default `false`), and `src/store/experts.mm` (default `false`), so `MACSEEK_VERBOSE=0` disables verbose logs everywhere and `MACSEEK_VERBOSE=1` enables them everywhere.
-- **Scope**: this document covers all **227** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
+- **Scope**: this document covers all **233** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
   1. [Tier 1: User-facing runtime variables](#tier-1-user-facing-runtime-variables)
   2. [Tier 2: Advanced tuning variables](#tier-2-advanced-tuning-variables)
   3. [Tier 3: Internal debug, profiling, and test variables](#tier-3-internal-debug-profiling-and-test-variables)
@@ -33,11 +33,17 @@ Everyday configuration for model discovery, vision/Engram GGUFs, speculative dec
 | Variable | Default | Owning file(s) | Description |
 |---|---|---|---|
 | `MACSEEK_SPEC` | `8` (clamped `0..8`) | `src/app/model_backend.mm`, `src/app/model_cmds.mm`, `src/core/cli.cpp` | Speculative decoding verify batch size (`0` disables speculation; `8` = up to 7 draft tokens verified per step). |
+| `MACSEEK_SPEC_ADAPT` | `0` (opt-in) | `src/model/spec_gate.cpp`, `src/app/model_backend.mm` | Per-request adaptive speculative gating: measure a `K=1` decode baseline during warm-up, then disable speculation for the rest of the request when the rolling window of recent spec verify steps (last 8, >=6 samples) is >20% slower in ms/token (`0` = default legacy unconditional spec; `1` = enable gating). |
+| `MACSEEK_SPEC_ADAPT_WARM` | `2` | `src/model/spec_gate.cpp`, `src/app/model_backend.mm` | Number of timed `K=1` baseline samples collected after the cold first decode step when `MACSEEK_SPEC_ADAPT=1` (`0..8`; `0` disables adaptive gating entirely). |
 | `MACSEEK_VERBOSE` | `1` (`ds41.mm`) / `0` (`main.cpp`, `experts.mm`) | `src/app/main.cpp`, `src/model/ds41.mm`, `src/store/experts.mm` | Unified diagnostic logging switch (`0` disables everywhere, `1` enables everywhere; unset defaults to on for model load/stats and off for CLI tokenizer load and expert cache pinning). |
 | `MACSEEK_MAX_POS` | `262144` | `src/kernels/attn.mm` | Maximum sequence length supported for RoPE tables and compressed KV caches. |
 | `MACSEEK_CHUNK` | `4096` | `src/model/ds41.mm` | Maximum prefill chunk size in tokens. |
 | `MACSEEK_ARENA_GB` | `0` (auto via memguard) | `src/model/ds41.mm`, `src/store/experts.mm`, `src/store/memguard.cpp` | Explicit expert cache arena size in GiB (`0` = auto-size within GPU budget and cap). |
 | `MACSEEK_SNAP_PIECE` | `32768` | `src/app/model_cmds.mm` | Prefill piece size in tokens when building state snapshots via `macseek snapshot`. |
+| `MACSEEK_PREFIX_CACHE` | `1` | `src/app/model_backend.mm` | Enable the disk-backed conversation prefix snapshot cache for text-only requests (`0` = disable). Snapshots are saved at the chat-template cut point of each request and restored when a later prompt extends the saved prefix. Snapshots are bound to the model config, GGUF weight files, and tokenizer identity; corrupt, oversized, or symlinked files are rejected. |
+| `MACSEEK_PREFIX_CACHE_DIR` | `$HOME/Library/Caches/MacSeek/prefix` | `src/app/model_backend.mm`, `src/server/prefix_cache.cpp` | Private (`0700`) directory holding prefix snapshot `.state`/`.ids` file pairs. If unset and `HOME` is unset, the prefix cache is disabled with a warning. |
+| `MACSEEK_PREFIX_CACHE_MAX_MB` | `1024` | `src/app/model_backend.mm` | On-disk budget for prefix snapshots in MiB; least recently used snapshots are removed first. |
+| `MACSEEK_PREFIX_CACHE_MAX_ENTRIES` | `6` | `src/app/model_backend.mm` | Maximum number of prefix snapshots kept on disk. |
 
 ### Vision request limits
 
@@ -67,7 +73,7 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 
 | Variable | Default | Owning file(s) | Description |
 |---|---|---|---|
-| `MACSEEK_AUTO_ARENA` | `0` | `src/store/memguard.cpp`, `src/model/ds41.mm` | Opt-in portable startup expert arena sizing from host `MemStatus`, Metal `recommendedMaxWorkingSetSize`, and model working set (`0` = legacy `45.5` GiB cap / `60.0` GiB GPU budget; `1` = auto sizing). |
+| `MACSEEK_AUTO_ARENA` | `0` | `src/store/memguard.cpp`, `src/model/ds41.mm` | Opt-in portable startup expert arena sizing from host `MemStatus`, Metal `recommendedMaxWorkingSetSize`, and model working set (`0` = default legacy `45.5` GiB cap / `60.0` GiB GPU budget; `1` = auto sizing; untested end-to-end on 96/128/192 GB Macs). |
 | `MACSEEK_GPU_MARGIN_GB` | `1.0` | `src/store/memguard.cpp`, `src/model/ds41.mm` | Metal runtime buffer margin in GiB subtracted from `recommendedMaxWorkingSetSize` when `MACSEEK_AUTO_ARENA=1`. |
 | `MACSEEK_GPU_BUDGET_GB` | `60.0` (`0.0` when `MACSEEK_AUTO_ARENA=1`) | `src/store/memguard.cpp`, `src/model/ds41.mm` | Unified GPU memory budget ceiling in GiB used by arena sizing (`0.0` derives budget from `recommendedMaxWorkingSetSize` minus `MACSEEK_GPU_MARGIN_GB` when `MACSEEK_AUTO_ARENA=1`). |
 | `MACSEEK_ARENA_CAP_GB` | `45.5` (`0.0` when `MACSEEK_AUTO_ARENA=1`) | `src/store/memguard.cpp`, `src/model/ds41.mm` | Upper cap in GiB on auto-sized expert arena allocation (`0.0` = uncapped beyond model working set when `MACSEEK_AUTO_ARENA=1`). |
@@ -91,7 +97,7 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_IO_ALIGN` | `16384` | `src/store/experts.mm` | Byte alignment for SSD read ranges (power of 2 `<= 16384`, `1` = exact). |
 | `MACSEEK_IO_BOUNCE` | `0` | `src/store/io_pool.cpp` | Read into a bounce buffer before copying to the GPU slot (`1` = enabled). |
 | `MACSEEK_IO_PF_GU2` | `0` | `src/store/io_pool.cpp` | Enable two-phase gate+up I/O splitting during prefill reads (`1` = enabled). |
-| `MACSEEK_IOPOOL_BATCH_SCOPE` | `0` | `src/store/io_pool.cpp` | Restrict demand-queue gate+up-first chunk reordering in `IoPool` to requests sharing the head request's `batch_id` (`1` = batch-scoped). |
+| `MACSEEK_IOPOOL_BATCH_SCOPE` | `0` | `src/store/io_pool.cpp` | Restrict demand-queue gate+up-first chunk reordering in `IoPool` to requests sharing the head request's `batch_id` (`0` = legacy cross-batch global lookahead, `1` = opt-in batch-scoped). |
 | `MACSEEK_PF_COLD` | `1` | `src/store/experts.mm` | Insert prefetched experts as cold candidates so unused prefetches evict first. |
 | `MACSEEK_PF_QDEPTH_CAP` | `0` (uncapped; `4` when `MACSEEK_PF_SLOT_AUTO=1` on large slots) | `src/store/prefetch_policy.hpp` | Maximum in-flight speculative prefetch queue depth (`0` = no cap). |
 | `MACSEEK_PF_BULK_QDEPTH_CAP` | `0` (uncapped) | `src/store/prefetch_policy.hpp` | Maximum in-flight bulk prefill lookahead queue depth (`0` = bypass decode `qdepth_cap`). |

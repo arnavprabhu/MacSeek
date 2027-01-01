@@ -179,6 +179,7 @@ struct ServerConfig {
   std::vector<std::string> allowed_hosts;  // optional extra allowed Host values (host or host:port)
   size_t max_ui_bytes = 4u << 20;
   size_t max_prompt_bytes = 4u << 20;
+  size_t max_completion_batch = 16;       // max prompts in a single /v1/completions batch request (0 = unbounded)
   size_t max_header_bytes = 64u << 10;
   size_t max_header_count = 128;
   size_t max_request_line_bytes = 8u << 10;
@@ -221,6 +222,7 @@ class Server {
   int port() const { return port_; }
   const std::string& host() const { return bound_host_; }
   bool is_loopback() const { return loopback_; }
+  bool is_stopping() const { return stopping_.load(std::memory_order_acquire); }
 
  private:
   void accept_loop();

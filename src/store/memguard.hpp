@@ -4,8 +4,15 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 
 namespace ms {
+
+namespace detail {
+// Parse one /proc/meminfo line of the form "<key> <uint64> [kB]" into kb. Returns false (leaving kb unchanged) on
+// mismatched key, missing/non-numeric value, overflow, or trailing non-whitespace garbage.
+bool parse_meminfo_kb(std::string_view line, std::string_view key, uint64_t& kb);
+}  // namespace detail
 
 struct MemStatus {
   uint64_t total = 0;          // hw.memsize

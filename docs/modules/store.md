@@ -158,8 +158,8 @@ underflow. Opting in with `MACSEEK_AUTO_ARENA=1` queries `Device::get().recommen
 `available - MACSEEK_HEADROOM_GB - MACSEEK_PLANNED_GB` (defaults `3.0` / `2.0` GiB) and
 `gpu_budget - self_footprint - planned`, and caps at the model's 100% coalesced working set so high-memory Macs do not
 over-allocate unused slots. In auto mode, unset or `0` `MACSEEK_ARENA_CAP_GB` / `MACSEEK_GPU_BUDGET_GB` are automatic;
-positive values act as explicit ceilings, and `MACSEEK_ARENA_GB` overrides sizing in both modes. Multi-configuration
-64GB+ Mac hardware runs beyond the 64 GB baseline are untested until verified locally.
+positive values act as explicit ceilings, and `MACSEEK_ARENA_GB` overrides sizing in both modes. Auto mode stays opt-in
+(`MACSEEK_AUTO_ARENA=0` default) until hardware-verified end-to-end; 96/128/192 GB Mac tiers are untested.
 
 **Measured baseline (reference 64GB+ Mac with `iogpu.wired_limit_mb=62259`, 60 GiB unified GPU budget):**
 With `MACSEEK_GPU_BUDGET_GB=60.0`, `MACSEEK_ARENA_CAP_GB=45.5`, `MACSEEK_PLANNED_GB=2.0`, and `MACSEEK_HEADROOM_GB=3.0`,
