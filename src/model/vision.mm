@@ -38,22 +38,18 @@ inline float f16_to_f32(uint16_t h) {
 }
 
 inline uint16_t f32_to_bf16_bits(float v) {
-  uint32_t u;
-  memcpy(&u, &v, 4);
+  uint32_t u = std::bit_cast<uint32_t>(v);
   if ((u & 0x7FFFFFFFu) <= 0x7F800000u) u += 0x7FFFu + ((u >> 16) & 1u);
   return (uint16_t)(u >> 16);
 }
 
 inline float round_bf16_f32(float v) {
-  uint32_t u = (uint32_t)f32_to_bf16_bits(v) << 16;
-  memcpy(&v, &u, 4);
-  return v;
+  return std::bit_cast<float>((uint32_t)f32_to_bf16_bits(v) << 16);
 }
 
 void bf16_to_f32_array(const uint16_t* src, float* dst, size_t n) {
   for (size_t i = 0; i < n; i++) {
-    uint32_t u = (uint32_t)src[i] << 16;
-    memcpy(&dst[i], &u, 4);
+    dst[i] = std::bit_cast<float>((uint32_t)src[i] << 16);
   }
 }
 
