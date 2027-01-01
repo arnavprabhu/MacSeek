@@ -26,7 +26,10 @@ via a split hit/miss cost-model DP against calibrated verify costs `C[k]`, falli
 
 Online per-position `tier_of[8]` calibration continuously updates acceptance probabilities (accumulating raw
 pre-calibration probabilities by default via `MACSEEK_SPEC_RAW_CAL=1`) so novel prose falls back to `K=1` cleanly with
-zero regression. Under normalized curve scaling (`MACSEEK_SPEC_NORM_CURVE=1`), `MACSEEK_SPEC_WARMUP_STEPS=4` defers
+zero regression. For Tier 1 (`S4+`), `MACSEEK_SPEC_T1_SPLIT_CAL=1` (default) splits internal calibration into short
+(`L == 4`) and long (`L >= 5`) suffix buckets with independent entry (`j == 1`) and conditional tail (`j >= 2`)
+estimators, preventing noisy 4-token misses from truncating confirmed multi-token copy spans while adapting downward on
+divergent tails. Under normalized curve scaling (`MACSEEK_SPEC_NORM_CURVE=1`), `MACSEEK_SPEC_WARMUP_STEPS=4` defers
 locking per-`K` (`K=2..8`) verify cost EMA entries until 4 `K=1` steps have been observed and rescales locked `K=2..8`
 priors whenever `K=1` latency drifts by more than 25%.
 
@@ -97,6 +100,7 @@ All runs `swap_grew=false`, 100% bit-exact vs `n=1`:
 - `MACSEEK_SPEC_RAW_CAL=1` (default; accumulate raw pre-calibration probabilities in per-tier calibration; set `0` to use calibrated probabilities)
 - `MACSEEK_SPEC_WARMUP_STEPS=4` (default; minimum `K=1` steps before locking per-`K` cost EMA entries and enabling >25% `K=1` drift rescaling; set `0` for immediate lock)
 - `MACSEEK_SPEC_RESET_TIER_ON_SYNC=1` (default; reset per-tier acceptance calibration priors on `SpecDrafter::sync_prompt`; set `0` to retain prior-turn calibration)
+- `MACSEEK_SPEC_T1_SPLIT_CAL=1` (default; split Tier 1 calibration into `L == 4` and `L >= 5` buckets with independent entry and conditional tail estimators; set `0` to restore legacy single-scalar Tier 1 calibration)
 - `MACSEEK_VERIFY_2CB=1` (2-CB progressive verify encoding)
 - `MACSEEK_VERIFY_TWOPHASE=1` (Two-Phase `GU-first` verify I/O)
 - `MACSEEK_VERIFY_LATE_PF=1` (overlap `prefetch_next_n` with GPU `RoutedGu`)
