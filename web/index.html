@@ -87,10 +87,10 @@ header {
   text-transform: uppercase; letter-spacing: .08em; font-size: var(--fs-sm);
 }
 header .brand { background: var(--ink); color: var(--paper); padding: 10px 16px; margin: 0; font-size: inherit; line-height: inherit; font-weight: 700; letter-spacing: .2em; display: flex; align-items: center; }
-header .status { display: flex; gap: 0; align-items: stretch; overflow: hidden; min-width: 0; }
-header .status > span { padding: 10px 14px; border-right: var(--hair); white-space: nowrap; flex: 0 0 auto; align-content: center; }
+header .status { display: flex; flex-wrap: wrap; gap: 0; align-items: stretch; min-width: 0; }
+header .status > span { padding: 10px 14px; border-right: var(--hair); border-bottom: var(--hair); margin-bottom: -1px; white-space: nowrap; flex: 0 0 auto; align-content: center; min-width: 0; max-width: 100%; }
 header .status > span:first-child { border-left: none; }
-header .status > #model { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+header .status > #model { flex: 1 1 10rem; min-width: min(10rem, 100%); overflow: hidden; text-overflow: ellipsis; }
 header .status b { font-weight: 700; }
 header .acts { display: flex; }
 header .acts button { border: none; border-left: var(--rule); background: var(--paper); padding: 0 16px; cursor: pointer;
