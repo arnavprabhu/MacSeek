@@ -5448,13 +5448,15 @@ function refreshStats({ fromTimer = false } = {}) {
       setText("#e-memory", `${fmtGiB(mem.self_footprint, 1)} / ${fmtGiB(mem.total, 1)} GIB${tail}`);
       setText("#d-ram", `FOOTPRINT ${fmtGiB(mem.self_footprint, 1)}G · WIRED ${fmtGiB(mem.wired, 1)}G`);
       setText("#d-comp", `${fmtGiB(mem.compressed, 1)}G COMP · ${fmtGiB(mem.available, 1)}G AVAIL`);
-      const stressed = Boolean(mem.pressure) || swapDelta > 0;
+      const stressed = Boolean(mem.pressure);
       if (alertEl) {
         alertEl.hidden = !stressed;
         if (stressed) {
-          if (swapDelta > 0) alertEl.textContent = `MEMORY PRESSURE · SWAP +${fmtGiB(swapDelta, 2)} GIB`;
-          else if (compDelta > 0) alertEl.textContent = `MEMORY PRESSURE · COMP +${fmtGiB(compDelta, 1)} GIB`;
-          else alertEl.textContent = "MEMORY PRESSURE";
+          const reasons = Array.isArray(mem.pressure_reasons) ? mem.pressure_reasons : [];
+          const parts = [];
+          if (reasons.includes("swap") && swapDelta > 0) parts.push(`SWAP +${fmtBinaryBytes(swapDelta)}`);
+          if (reasons.includes("compressed") && compDelta > 0) parts.push(`COMP +${fmtBinaryBytes(compDelta)}`);
+          alertEl.textContent = parts.length ? `MEMORY PRESSURE · ${parts.join(" · ")}` : "MEMORY PRESSURE";
         }
       }
     } else {
