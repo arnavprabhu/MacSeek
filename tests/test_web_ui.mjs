@@ -6108,9 +6108,6 @@ test("@media (prefers-reduced-motion: reduce) uses var(--mute) for .progress.ind
     "Expected .progress.indet i in forced-colors Highlight rule to match (0,2,1) specificity",
   );
 });
-  await genPromise;
-  assert.equal(aborted, true, "Escape with no dialog/drawer open should abort generation");
-});
 
 test("regen, continue, retry, and trim-retry block when vision_loaded is false without mutating tree", async () => {
   const img = {
