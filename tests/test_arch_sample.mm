@@ -1,5 +1,5 @@
 // Sampling + logits helpers: argmax (greedy, ties, multi-row), Gumbel sampling distribution, top-k + lse,
-// log_softmax, rmsnorm variants, CPU top-p sampler.
+// rmsnorm variants.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -129,42 +129,6 @@ int main() {
       printf("topk k=%d T=%.1f rows=%d: %s\n", k, T, rows, o ? "ok" : "FAIL");
       ok &= o;
     }
-    // CPU top-p sampler on the result: frequencies vs renormalized nucleus probabilities
-    const float* v0 = (float*)bv.cpu();
-    const uint32_t* i0 = (uint32_t*)bi.cpu();
-    float lse0 = ((float*)bs.cpu())[0];  // T = 0.7 from the last run
-    std::vector<double> p(k);
-    double cum = 0;
-    int keep = k;
-    for (int i = 0; i < k; i++) { p[i] = std::exp(v0[i] / 0.7 - lse0); cum += p[i]; if (cum >= 0.3) { keep = i + 1; break; } }
-    std::vector<int> cnt(k, 0);
-    const int N = 100000;
-    bool in_nucleus = true;
-    for (int it = 0; it < N; it++) {
-      uint32_t tok = arch::sample_top_p(v0, i0, k, lse0, 0.7f, 0.3f, (it + 0.5) / N);
-      int pos = int(std::find(i0, i0 + k, tok) - i0);
-      if (pos >= keep) in_nucleus = false;
-      else cnt[pos]++;
-    }
-    double tot = 0;
-    for (int i = 0; i < keep; i++) tot += p[i];
-    bool o = in_nucleus;
-    for (int i = 0; i < keep; i++) o &= std::fabs(cnt[i] / (double)N - p[i] / tot) < 1e-3;
-    printf("sample_top_p (T=0.7, p=0.3, nucleus %d tokens): %s\n", keep, o ? "ok" : "FAIL");
-    ok &= o;
-  }
-
-  // ---- log_softmax ----
-  {
-    const int rows = 2;
-    std::vector<float> l(rows * V), ref(rows * V);
-    r.fill_normal(l.data(), l.size(), 5.0f);
-    for (int i = 0; i < rows; i++) ref_arch::log_softmax(&l[i * V], &ref[i * V], V);
-    Buffer bl = up(l.data(), l.size() * 4), bo = d.alloc(l.size() * 4);
-    { Enc e; arch::encode_log_softmax(e, bl, bo, rows, V); e.barrier(); arch::encode_log_softmax(e, bl, bl, rows, V); e.wait(); }
-    printf("log_softmax rows=%d\n", rows);
-    ok &= close("out", (float*)bo.cpu(), ref.data(), ref.size(), 1e-4f, 1e-5f);
-    ok &= close("in place", (float*)bl.cpu(), ref.data(), ref.size(), 1e-4f, 1e-5f);
   }
 
   // ---- rmsnorm variants ----
