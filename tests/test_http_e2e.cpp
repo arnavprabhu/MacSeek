@@ -2737,6 +2737,60 @@ void test_json_parse_caps(const tok::Tokenizer& tk) {
   srv.stop();
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Area 9: Empty messages rejection on /v1/chat/completions and /v1/tokenize
+// ---------------------------------------------------------------------------------------------------------------
+void test_empty_messages_rejection(const tok::Tokenizer& tk) {
+  MockBackend be(tk);
+  be.ctx = 131072;
+  be.set_reply_text("should never run");
+
+  server::ServerConfig cfg;
+  cfg.port = 0;
+  server::Server srv(tk, be, cfg);
+  CHECK(srv.start());
+
+  auto check_400_invalid = [&](const Resp& r) {
+    CHECK_EQ(r.status, 400);
+    json::Value j;
+    CHECK(json::parse(r.body, j));
+    CHECK_EQ(j["error"]["type"].str(), std::string("invalid_request_error"));
+    CHECK(!j["error"]["message"].str().empty());
+  };
+
+  // POST /v1/chat/completions with empty messages: non-streaming, streaming, tools, response_format
+  check_400_invalid(http_req(srv.port(), "POST", "/v1/chat/completions", R"({"messages":[]})"));
+  CHECK_EQ(be.call_count, 0);
+
+  check_400_invalid(http_req(srv.port(), "POST", "/v1/chat/completions", R"({"messages":[],"stream":true})"));
+  CHECK_EQ(be.call_count, 0);
+
+  check_400_invalid(http_req(
+      srv.port(), "POST", "/v1/chat/completions",
+      R"({"messages":[],"tools":[{"type":"function","function":{"name":"f","parameters":{}}}]})"));
+  CHECK_EQ(be.call_count, 0);
+
+  check_400_invalid(http_req(
+      srv.port(), "POST", "/v1/chat/completions",
+      R"({"messages":[],"response_format":{"type":"json_object"}})"));
+  CHECK_EQ(be.call_count, 0);
+
+  // POST /v1/tokenize rejects {"messages": []} with 400, while {"content": ""} still returns 200 with count: 0
+  check_400_invalid(http_req(srv.port(), "POST", "/v1/tokenize", R"({"messages":[]})"));
+  CHECK_EQ(be.call_count, 0);
+
+  {
+    Resp r = http_req(srv.port(), "POST", "/v1/tokenize", R"({"content":""})");
+    CHECK_EQ(r.status, 200);
+    json::Value j;
+    CHECK(json::parse(r.body, j));
+    CHECK_EQ(j["count"].as_int(-1), 0LL);
+    CHECK_EQ(be.call_count, 0);
+  }
+
+  srv.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -2751,6 +2805,7 @@ int main() {
   test_multimodal_guards(*tk);
   test_http10_and_http11_sse_framing(*tk);
   test_json_parse_caps(*tk);
+  test_empty_messages_rejection(*tk);
   fprintf(stderr, "test_http_e2e: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
