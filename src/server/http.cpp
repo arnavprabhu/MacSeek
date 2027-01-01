@@ -1476,6 +1476,10 @@ static UiReadResult read_ui_file(const std::string& path, size_t max_bytes, std:
 }
 
 bool Server::start(std::string* err) {
+  if (cfg_.port < 0 || cfg_.port > 65535) {
+    if (err) *err = "invalid port " + std::to_string(cfg_.port) + " (expected 0..65535)";
+    return false;
+  }
   std::string bind_host = cfg_.host == "localhost" ? "127.0.0.1" : cfg_.host;
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
@@ -1579,11 +1583,21 @@ void Server::stop() {
     stopping_ = true;
     return;
   }
+  std::vector<int> pending_to_close;
   {
     std::lock_guard<std::mutex> plk(pool_mu_);
     stopping_ = true;
-    for (int fd : active_fds_) ::shutdown(fd, SHUT_RDWR);
+    // Half-close reads so blocked request readers wake, while keeping the write side open so active SSE
+    // streams can emit their final server_shutdown + [DONE] frames.
+    for (int fd : active_fds_) ::shutdown(fd, SHUT_RD);
+    while (!pending_fds_.empty()) {
+      int fd = pending_fds_.front();
+      pending_fds_.pop_front();
+      active_fds_.erase(fd);
+      pending_to_close.push_back(fd);
+    }
   }
+  for (int fd : pending_to_close) ::close(fd);
   pool_cv_.notify_all();
   if (wake_pipe_[1] >= 0) {
     char b = 1;
@@ -1596,19 +1610,19 @@ void Server::stop() {
     ::close(listen_fd_);
     listen_fd_ = -1;
   }
+  // Keep the write side open briefly so active SSE streams can flush their final shutdown event, but bound
+  // teardown for stalled/slow clients by forcing SHUT_RDWR once the grace period expires.
+  {
+    constexpr auto kShutdownWriteGrace = std::chrono::milliseconds(250);
+    const auto deadline = SteadyClock::now() + kShutdownWriteGrace;
+    std::unique_lock<std::mutex> plk(pool_mu_);
+    pool_cv_.wait_until(plk, deadline, [&] { return active_fds_.empty(); });
+    for (int fd : active_fds_) ::shutdown(fd, SHUT_RDWR);
+  }
   for (auto& w : workers_) {
     if (w.joinable()) w.join();
   }
   workers_.clear();
-  {
-    std::lock_guard<std::mutex> plk(pool_mu_);
-    while (!pending_fds_.empty()) {
-      int fd = pending_fds_.front();
-      pending_fds_.pop_front();
-      active_fds_.erase(fd);
-      ::close(fd);
-    }
-  }
 }
 
 void Server::wait() {
@@ -1652,6 +1666,7 @@ void Server::close_client_fd(int fd) {
     std::lock_guard<std::mutex> plk(pool_mu_);
     active_fds_.erase(fd);
   }
+  pool_cv_.notify_all();
   ::close(fd);
 }
 
@@ -1725,12 +1740,42 @@ void Server::accept_loop() {
     }
   } pending_guard{pending_rejects};
 
+  constexpr int kAcceptBackoffInitMs = 10;
+  constexpr int kAcceptBackoffMaxMs = 200;
+  constexpr int kPollTransientWaitMs = 10;
+  constexpr auto kErrLogInterval = std::chrono::seconds(1);
+
+  SteadyClock::time_point accept_backoff_until{};
+  int accept_backoff_ms = kAcceptBackoffInitMs;
+  SteadyClock::time_point last_accept_err_log{};
+  bool has_accept_err_log = false;
+  SteadyClock::time_point last_poll_err_log{};
+  bool has_poll_err_log = false;
+
+  auto log_transient_err = [&](SteadyClock::time_point& last_log, bool& has_logged, const char* op, int err) {
+    const auto now = SteadyClock::now();
+    if (!has_logged || (now - last_log) >= kErrLogInterval) {
+      fprintf(stderr, "http: %s transient error (errno=%d: %s)\n", op, err, strerror(err));
+      last_log = now;
+      has_logged = true;
+    }
+  };
+
   std::vector<struct pollfd> pfds;
   while (!stopping_.load(std::memory_order_relaxed)) {
+    bool in_accept_backoff = false;
+    if (accept_backoff_until != SteadyClock::time_point{}) {
+      if (SteadyClock::now() < accept_backoff_until) {
+        in_accept_backoff = true;
+      } else {
+        accept_backoff_until = SteadyClock::time_point{};
+      }
+    }
+
     pfds.clear();
-    pfds.push_back(pollfd{listen_fd_, POLLIN, 0});
+    pfds.push_back(pollfd{listen_fd_, in_accept_backoff ? short{0} : short{POLLIN}, 0});
     pfds.push_back(pollfd{wake_pipe_[0], POLLIN, 0});
-    int poll_to = -1;
+    int poll_to = in_accept_backoff ? remaining_ms(accept_backoff_until) : -1;
     if (!pending_rejects.empty()) {
       for (const auto& pr : pending_rejects) {
         const int rem = remaining_ms(pr.deadline);
@@ -1740,7 +1785,19 @@ void Server::accept_loop() {
     }
     int rc = ::poll(pfds.data(), (nfds_t)pfds.size(), poll_to);
     if (rc < 0) {
-      if (errno == EINTR) continue;
+      const int err = errno;
+      if (err == EINTR) continue;
+      if (err == EAGAIN || err == ENOMEM) {
+        log_transient_err(last_poll_err_log, has_poll_err_log, "poll", err);
+        const auto wake_at = SteadyClock::now() + std::chrono::milliseconds(kPollTransientWaitMs);
+        while (!stopping_.load(std::memory_order_relaxed) && SteadyClock::now() < wake_at) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        continue;
+      }
+      if (!stopping_.load(std::memory_order_relaxed)) {
+        fprintf(stderr, "http: poll failed (errno=%d: %s), exiting accept loop\n", err, strerror(err));
+      }
       break;
     }
     if (stopping_.load(std::memory_order_relaxed) || (pfds[1].revents & POLLIN)) break;
@@ -1777,10 +1834,28 @@ void Server::accept_loop() {
     while (!stopping_.load(std::memory_order_relaxed)) {
       int fd = ::accept(listen_fd_, nullptr, nullptr);
       if (fd < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-        if (errno == EINTR || errno == ECONNABORTED) continue;
+        const int err = errno;
+        if (err == EAGAIN || err == EWOULDBLOCK) break;
+        if (err == EINTR || err == ECONNABORTED) continue;
+        if (err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM) {
+          if (err == EMFILE || err == ENFILE) {
+            for (const auto& pr : pending_rejects) {
+              if (pr.fd >= 0) ::close(pr.fd);
+            }
+            pending_rejects.clear();
+          }
+          log_transient_err(last_accept_err_log, has_accept_err_log, "accept", err);
+          accept_backoff_until = SteadyClock::now() + std::chrono::milliseconds(accept_backoff_ms);
+          accept_backoff_ms = std::min(accept_backoff_ms * 2, kAcceptBackoffMaxMs);
+          break;
+        }
+        if (!stopping_.load(std::memory_order_relaxed)) {
+          fprintf(stderr, "http: accept failed (errno=%d: %s), exiting accept loop\n", err, strerror(err));
+        }
         return;
       }
+      accept_backoff_ms = kAcceptBackoffInitMs;
+      accept_backoff_until = SteadyClock::time_point{};
       int cflags = fcntl(fd, F_GETFL, 0);
       if (cflags >= 0) fcntl(fd, F_SETFL, cflags | O_NONBLOCK);
       fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -2842,7 +2917,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
   const bool prompt_closed_think =
       last_assistant != std::string::npos &&
       prompt.find(chat::kThinkEnd, last_assistant + kAssistantMarker.size()) != std::string::npos;
-  const bool expect_think_end = thinking && !prompt_closed_think;
+  const bool expect_think_end = thinking && last_assistant != std::string::npos && !prompt_closed_think;
   if (!stream_ok)
     return send_response(fd, 400, error_json(stream_err), keep_alive, cors_hdrs, wto);
   if (!params_ok)
@@ -2873,12 +2948,15 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
   const std::string req_suffix = next_request_suffix();
   const std::string id = "chatcmpl-" + req_suffix;
   const long long created = (long long)time(nullptr);
-  const int32_t think_end_id = tok_.find_token(chat::kThinkEnd);
+  const std::string think_start(chat::kThinkStart);
+  const std::string think_end(chat::kThinkEnd);
   const std::string tc_marker = std::string("\n\n<") + chat::kDsml + " calls>";
 
   TextStream ts(tok_, std::move(stops));
   // Streaming state: phase 0 = reasoning (thinking mode, until </think>), 1 = content, 2 = tool-call block.
   int phase = expect_think_end ? 0 : 1;
+  bool leading_think_checked = !expect_think_end;
+  size_t reason_start = 0;   // byte offset in ts.text where reasoning begins
   bool has_think_end = false;
   size_t think_end_pos = 0;  // byte offset in ts.text where </think> starts
   size_t content_start = 0;  // byte offset in ts.text where content begins
@@ -2910,12 +2988,39 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
   auto pump = [&](bool final) {
     size_t end = ts.safe_end(final);
     if (phase == 0) {
-      const size_t reason_end = has_think_end ? std::min(end, think_end_pos) : end;
-      if (reason_end > ts.emitted) {
-        send_delta("reasoning_content", ts.text.substr(ts.emitted, reason_end - ts.emitted));
-        ts.emitted = reason_end;
+      if (!leading_think_checked) {
+        if (ts.text.size() < think_start.size()) {
+          if (!final && think_start.compare(0, ts.text.size(), ts.text) == 0) return;
+          leading_think_checked = true;
+        } else if (ts.text.compare(0, think_start.size(), think_start) == 0) {
+          if (end < think_start.size() && !final) return;
+          reason_start = think_start.size();
+          ts.emitted = std::max(ts.emitted, reason_start);
+          leading_think_checked = true;
+        } else {
+          leading_think_checked = true;
+        }
       }
-      return;
+      const size_t scan_from =
+          std::max(reason_start, ts.emitted > think_end.size() ? ts.emitted - think_end.size() : size_t(0));
+      size_t m = ts.text.find(think_end, scan_from);
+      if (m != std::string::npos) {
+        has_think_end = true;
+        think_end_pos = m;
+        content_start = m + think_end.size();
+        phase = 1;
+      } else {
+        size_t reason_end = end;
+        if (!final) {
+          size_t k = TextStream::partial_suffix(ts.text, std::max(reason_start, ts.emitted), think_end);
+          reason_end = std::min(reason_end, TextStream::utf8_floor(ts.text, ts.text.size() - k, ts.emitted));
+        }
+        if (reason_end > ts.emitted) {
+          send_delta("reasoning_content", ts.text.substr(ts.emitted, reason_end - ts.emitted));
+          ts.emitted = reason_end;
+        }
+        return;
+      }
     }
     if (phase == 1) {
       if (has_think_end) {
@@ -2966,37 +3071,25 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
   }
 
   bool skipped = false;
+  bool shutdown_aborted = false;
   Finish fin = Finish::Cancelled;
   GenStats stats;
   GenError gen_err;
   {
     std::lock_guard<std::mutex> lk(gen_mu_);
-    if (stopping_.load(std::memory_order_relaxed) || (stream && !sse.ok())) {
+    if (stopping_.load(std::memory_order_relaxed)) {
+      skipped = true;
+      shutdown_aborted = true;
+    } else if (stream && !sse.ok()) {
       skipped = true;
     } else {
       fin = be_.generate(ids, gp, [&](int32_t tok) {
-        if (stopping_.load(std::memory_order_relaxed)) return false;
+        if (stopping_.load(std::memory_order_relaxed)) {
+          shutdown_aborted = true;
+          return false;
+        }
         if (tok_.is_eog(tok)) return true;  // do not render EOS; backend returns Stop
         n_gen++;
-        if (expect_think_end && phase == 0 && tok == think_end_id) {
-          // close the reasoning part: everything before </think> is reasoning
-          ts.text += ts.dec.flush();
-          if (!ts.check()) {
-            if (stream) pump(true);
-            return false;
-          }
-          has_think_end = true;
-          think_end_pos = ts.text.size();
-          ts.text += chat::kThinkEnd;  // keep the full text parseable by chat::parse_reply
-          content_start = ts.text.size();
-          if (!ts.check()) {
-            if (stream) pump(true);
-            return false;
-          }
-          phase = 1;
-          if (stream) pump(false);
-          return !stream || sse.ok();
-        }
         bool go = ts.push(tok);
         if (stream) pump(false);
         if (stream && !sse.ok()) return false;
@@ -3006,7 +3099,15 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
       if (fin == Finish::Error) gen_err = be_.last_error();
     }
   }
-  if (skipped) return stream ? sse.end() : false;
+  if (skipped) {
+    if (stream) {
+      if (shutdown_aborted && sse.ok()) {
+        sse.event(error_json("server shutting down", "server_error", "server_shutdown"));
+      }
+      return sse.end();
+    }
+    return false;
+  }
   if (fin == Finish::Error) {
     int status = 500;
     std::string payload = format_gen_error(gen_err, status);
@@ -3015,6 +3116,15 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
       return sse.end();
     }
     return send_response(fd, status, payload, keep_alive, cors_hdrs, wto);
+  }
+  if (shutdown_aborted || (fin == Finish::Cancelled && !ts.stopped && stopping_.load(std::memory_order_relaxed))) {
+    if (stream) {
+      if (sse.ok()) {
+        sse.event(error_json("server shutting down", "server_error", "server_shutdown"));
+      }
+      return sse.end();
+    }
+    return false;
   }
   if (stream && !sse.ok()) return sse.end();
   ts.finish();
@@ -3125,39 +3235,89 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
   if (!json::parse(rq.body, body, &err, http_json_parse_options(completion_json_max_nodes(be_.max_context()))) ||
       !body.is_object())
     return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive, cors_hdrs, wto);
-  std::vector<int32_t> ids;
+  std::vector<std::vector<int32_t>> prompts;
   const Value& pr = body["prompt"];
   const int32_t n_vocab = tok_.n_vocab();
+  const size_t max_prompt = prompt_byte_limit();
+  auto parse_token_array = [&](const Value& arr, std::vector<int32_t>& out, std::string& msg) -> bool {
+    if (!arr.is_array() || arr.arr().empty()) {
+      msg = "prompt must not be empty";
+      return false;
+    }
+    out.clear();
+    out.reserve(arr.size());
+    for (const Value& v : arr.arr()) {
+      int32_t tid = 0;
+      if (n_vocab <= 0 || !v.try_as_int<int32_t>(tid, 0, n_vocab - 1)) {
+        msg = "prompt token id must be an integer in [0, " + std::to_string(n_vocab) + ")";
+        return false;
+      }
+      out.push_back(tid);
+    }
+    return true;
+  };
   if (pr.is_string()) {
-    const size_t max_prompt = prompt_byte_limit();
     if (pr.str().size() > max_prompt) {
       return send_response(fd, 413,
                            error_json("prompt too large (" + std::to_string(pr.str().size()) +
                                       " bytes > max " + std::to_string(max_prompt) + ")"),
                            keep_alive, cors_hdrs, wto);
     }
-    ids = tok_.encode(pr.str(), true, false);
-  } else if (pr.is_array() && pr.size() > 0 && pr[0].is_number()) {
-    ids.reserve(pr.size());
-    for (const Value& v : pr.arr()) {
-      int32_t tid = 0;
-      if (n_vocab <= 0 || !v.try_as_int<int32_t>(tid, 0, n_vocab - 1))
-        return send_response(fd, 400,
-                             error_json("prompt token id must be an integer in [0, " + std::to_string(n_vocab) + ")"),
-                             keep_alive, cors_hdrs, wto);
-      ids.push_back(tid);
-    }
-  } else if (pr.is_array() && pr.size() == 1 && pr[0].is_string()) {
-    const size_t max_prompt = prompt_byte_limit();
-    if (pr[0].str().size() > max_prompt) {
-      return send_response(fd, 413,
-                           error_json("prompt too large (" + std::to_string(pr[0].str().size()) +
-                                      " bytes > max " + std::to_string(max_prompt) + ")"),
+    prompts.push_back(tok_.encode(pr.str(), true, false));
+  } else if (pr.is_array() && !pr.arr().empty() && pr[0].is_number()) {
+    std::vector<int32_t> ids;
+    std::string tok_err;
+    if (!parse_token_array(pr, ids, tok_err))
+      return send_response(fd, 400, error_json(tok_err), keep_alive, cors_hdrs, wto);
+    prompts.push_back(std::move(ids));
+  } else if (pr.is_array() && !pr.arr().empty() && pr[0].is_string()) {
+    if (cfg_.max_completion_batch > 0 && pr.size() > cfg_.max_completion_batch) {
+      return send_response(fd, 400,
+                           error_json("prompt batch size (" + std::to_string(pr.size()) +
+                                      ") exceeds maximum (" + std::to_string(cfg_.max_completion_batch) + ")"),
                            keep_alive, cors_hdrs, wto);
     }
-    ids = tok_.encode(pr[0].str(), true, false);
+    for (const Value& item : pr.arr()) {
+      if (!item.is_string()) {
+        return send_response(fd, 400, error_json("prompt array elements must all be strings"),
+                             keep_alive, cors_hdrs, wto);
+      }
+      if (item.str().size() > max_prompt) {
+        return send_response(fd, 413,
+                             error_json("prompt too large (" + std::to_string(item.str().size()) +
+                                        " bytes > max " + std::to_string(max_prompt) + ")"),
+                             keep_alive, cors_hdrs, wto);
+      }
+    }
+    prompts.reserve(pr.size());
+    for (const Value& item : pr.arr()) {
+      prompts.push_back(tok_.encode(item.str(), true, false));
+    }
+  } else if (pr.is_array() && !pr.arr().empty() && pr[0].is_array()) {
+    if (cfg_.max_completion_batch > 0 && pr.size() > cfg_.max_completion_batch) {
+      return send_response(fd, 400,
+                           error_json("prompt batch size (" + std::to_string(pr.size()) +
+                                      ") exceeds maximum (" + std::to_string(cfg_.max_completion_batch) + ")"),
+                           keep_alive, cors_hdrs, wto);
+    }
+    for (const Value& item : pr.arr()) {
+      if (!item.is_array()) {
+        return send_response(fd, 400, error_json("prompt array elements must all be token-id arrays"),
+                             keep_alive, cors_hdrs, wto);
+      }
+    }
+    prompts.reserve(pr.size());
+    for (const Value& item : pr.arr()) {
+      std::vector<int32_t> ids;
+      std::string tok_err;
+      if (!parse_token_array(item, ids, tok_err))
+        return send_response(fd, 400, error_json(tok_err), keep_alive, cors_hdrs, wto);
+      prompts.push_back(std::move(ids));
+    }
   } else {
-    return send_response(fd, 400, error_json("prompt must be a string or an array of token ids"), keep_alive, cors_hdrs, wto);
+    return send_response(fd, 400,
+                         error_json("prompt must be a string, an array of strings, an array of token ids, or an array of token-id arrays"),
+                         keep_alive, cors_hdrs, wto);
   }
   GenParams gp;
   if (!parse_params(body, cfg_.default_max_tokens, n_vocab, gp, &err))
@@ -3169,29 +3329,32 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
   bool include_usage = false;
   if (!parse_stream_options(body, stream, include_usage, err))
     return send_response(fd, 400, error_json(err), keep_alive, cors_hdrs, wto);
-  if (ids.empty())
-    return send_response(fd, 400, error_json("prompt must not be empty"), keep_alive, cors_hdrs, wto);
   const int max_ctx = be_.max_context();
-  if (max_ctx > 0 && ids.size() >= (size_t)max_ctx)
-    return send_response(fd, 400,
-                         error_json("prompt of " + std::to_string(ids.size()) + " tokens exceeds maximum context length (" +
-                                    std::to_string(max_ctx) + ")",
-                                    "invalid_request_error", "context_length_exceeded"),
-                         keep_alive, cors_hdrs, wto);
+  for (const auto& ids : prompts) {
+    if (ids.empty())
+      return send_response(fd, 400, error_json("prompt must not be empty"), keep_alive, cors_hdrs, wto);
+    if (max_ctx > 0 && ids.size() >= (size_t)max_ctx)
+      return send_response(fd, 400,
+                           error_json("prompt of " + std::to_string(ids.size()) + " tokens exceeds maximum context length (" +
+                                      std::to_string(max_ctx) + ")",
+                                      "invalid_request_error", "context_length_exceeded"),
+                           keep_alive, cors_hdrs, wto);
+  }
   const std::string id = "cmpl-" + next_request_suffix();
   const long long created = (long long)time(nullptr);
-  TextStream ts(tok_, std::move(stops));
-  int n_gen = 0;
   SseWriter sse(fd, cfg_.sse_max_queued_chunks, cfg_.sse_max_queued_bytes, effective_sse_timeout_ms(cfg_),
                 cfg_.sse_keepalive_ms);
-  auto chunk_json = [&](const std::string& text, const Value& finish) {
+  auto make_choice = [](long long index, const std::string& text, const Value& finish) {
     Value c = Value::object();
-    c.set("index", Value(0));
+    c.set("index", Value(index));
     c.set("text", Value(text));
     c.set("logprobs", Value());
     c.set("finish_reason", finish);
+    return c;
+  };
+  auto chunk_json = [&](long long index, const std::string& text, const Value& finish) {
     Value choices = Value::array();
-    choices.push_back(std::move(c));
+    choices.push_back(make_choice(index, text, finish));
     Value r = Value::object();
     r.set("id", Value(id));
     r.set("object", Value("text_completion"));
@@ -3200,31 +3363,53 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
     r.set("choices", std::move(choices));
     return r;
   };
-  auto pump = [&](bool final) {
-    size_t end = ts.safe_end(final);
-    if (end > ts.emitted) {
-      sse.event(chunk_json(ts.text.substr(ts.emitted, end - ts.emitted), Value()).dump());
-      ts.emitted = end;
-    }
-  };
   if (stream) {
     const bool chunked = (rq.version == "HTTP/1.1");
     if (!chunked) keep_alive = false;
     if (!sse.begin(keep_alive, cors_hdrs, chunked)) return false;
   }
-  bool skipped = false;
-  Finish fin = Finish::Cancelled;
-  GenStats stats;
+  struct PromptResult {
+    std::string text;
+    Finish fin = Finish::Cancelled;
+  };
+  std::vector<PromptResult> results;
+  if (!stream) results.reserve(prompts.size());
+  bool aborted = false;
+  bool shutdown_aborted = false;
+  bool has_error = false;
+  GenStats total_stats;
   GenError gen_err;
+  long long total_prompt_tokens = 0;
+  long long total_completion_tokens = 0;
   {
     std::lock_guard<std::mutex> lk(gen_mu_);
-    if (stopping_.load(std::memory_order_relaxed) || (stream && !sse.ok())) {
-      skipped = true;
-    } else {
-      fin = be_.generate(ids, gp, [&](int32_t tok) {
-        if (stopping_.load(std::memory_order_relaxed)) return false;
+    for (size_t i = 0; i < prompts.size(); ++i) {
+      if (stopping_.load(std::memory_order_relaxed)) {
+        aborted = true;
+        shutdown_aborted = true;
+        break;
+      }
+      if (stream && !sse.ok()) {
+        aborted = true;
+        break;
+      }
+      const auto& ids = prompts[i];
+      total_prompt_tokens += (long long)ids.size();
+      TextStream ts(tok_, stops);
+      auto pump = [&](bool final) {
+        size_t end = ts.safe_end(final);
+        if (end > ts.emitted) {
+          sse.event(chunk_json((long long)i, ts.text.substr(ts.emitted, end - ts.emitted), Value()).dump());
+          ts.emitted = end;
+        }
+      };
+      Finish fin = be_.generate(ids, gp, [&](int32_t tok) {
+        if (stopping_.load(std::memory_order_relaxed)) {
+          shutdown_aborted = true;
+          return false;
+        }
         if (tok_.is_eog(tok)) return true;
-        n_gen++;
+        total_completion_tokens++;
         bool go = ts.push(tok);
         if (stream) {
           pump(false);
@@ -3232,12 +3417,52 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
         }
         return go;
       });
-      stats = be_.last_stats();
-      if (fin == Finish::Error) gen_err = be_.last_error();
+      const GenStats st = be_.last_stats();
+      total_stats.prompt_n += st.prompt_n;
+      total_stats.cached_n += st.cached_n;
+      total_stats.prompt_ms += st.prompt_ms;
+      total_stats.predicted_n += st.predicted_n;
+      total_stats.predicted_ms += st.predicted_ms;
+      if (fin == Finish::Error) {
+        gen_err = be_.last_error();
+        has_error = true;
+        break;
+      }
+      if (shutdown_aborted || (fin == Finish::Cancelled && !ts.stopped && stopping_.load(std::memory_order_relaxed))) {
+        shutdown_aborted = true;
+        aborted = true;
+        break;
+      }
+      if (stream && !sse.ok()) {
+        aborted = true;
+        break;
+      }
+      ts.finish();
+      if (ts.stopped && fin == Finish::Cancelled) fin = Finish::Stop;
+      if (stream) {
+        pump(true);
+        if (!sse.ok()) {
+          aborted = true;
+          break;
+        }
+        sse.event(chunk_json((long long)i, "", Value(finish_str(fin, false))).dump());
+        if (!sse.ok()) {
+          aborted = true;
+          break;
+        }
+      } else {
+        results.push_back({std::move(ts.text), fin});
+      }
+      if (stopping_.load(std::memory_order_relaxed)) {
+        if (i + 1 < prompts.size()) {
+          aborted = true;
+          shutdown_aborted = true;
+        }
+        break;
+      }
     }
   }
-  if (skipped) return stream ? sse.end() : false;
-  if (fin == Finish::Error) {
+  if (has_error) {
     int status = 500;
     std::string payload = format_gen_error(gen_err, status);
     if (stream) {
@@ -3246,18 +3471,21 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
     }
     return send_response(fd, status, payload, keep_alive, cors_hdrs, wto);
   }
-  if (stream && !sse.ok()) return sse.end();
-  ts.finish();
-  if (ts.stopped && fin == Finish::Cancelled) fin = Finish::Stop;
+  if (aborted) {
+    if (stream) {
+      if (shutdown_aborted && sse.ok()) {
+        sse.event(error_json("server shutting down", "server_error", "server_shutdown"));
+      }
+      return sse.end();
+    }
+    return false;
+  }
   if (stream) {
-    if (!sse.ok()) return sse.end();
-    pump(true);
-    sse.event(chunk_json("", Value(finish_str(fin, false))).dump());
     if (include_usage) {
       Value u = Value::object();
-      u.set("prompt_tokens", Value((long long)ids.size()));
-      u.set("completion_tokens", Value(n_gen));
-      u.set("total_tokens", Value((long long)ids.size() + n_gen));
+      u.set("prompt_tokens", Value(total_prompt_tokens));
+      u.set("completion_tokens", Value(total_completion_tokens));
+      u.set("total_tokens", Value(total_prompt_tokens + total_completion_tokens));
       Value ch = Value::object();
       ch.set("id", Value(id));
       ch.set("object", Value("text_completion"));
@@ -3269,13 +3497,22 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
     }
     return sse.end();
   }
-  Value r = chunk_json(ts.text, Value(finish_str(fin, false)));
+  Value choices = Value::array();
+  for (size_t i = 0; i < results.size(); ++i) {
+    choices.push_back(make_choice((long long)i, results[i].text, Value(finish_str(results[i].fin, false))));
+  }
+  Value r = Value::object();
+  r.set("id", Value(id));
+  r.set("object", Value("text_completion"));
+  r.set("created", Value(created));
+  r.set("model", Value(cfg_.model_name));
+  r.set("choices", std::move(choices));
   Value u = Value::object();
-  u.set("prompt_tokens", Value((long long)ids.size()));
-  u.set("completion_tokens", Value(n_gen));
-  u.set("total_tokens", Value((long long)ids.size() + n_gen));
+  u.set("prompt_tokens", Value(total_prompt_tokens));
+  u.set("completion_tokens", Value(total_completion_tokens));
+  u.set("total_tokens", Value(total_prompt_tokens + total_completion_tokens));
   r.set("usage", std::move(u));
-  r.set("timings", timings_json(stats));
+  r.set("timings", timings_json(total_stats));
   return send_response(fd, 200, r.dump(), keep_alive, cors_hdrs, wto);
 }
 

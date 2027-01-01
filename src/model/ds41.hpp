@@ -137,6 +137,9 @@ class Model {
 
   bool save_state(const std::string& path) const;
   bool load_state(const std::string& path);
+  // Identity fingerprint of the loaded weights/metadata file set: model config fingerprint plus each model and
+  // external Engram GGUF split's resolved path, size, and mtime. Binds persisted prefix snapshots to the files.
+  uint64_t weights_fingerprint() const;
   std::shared_ptr<MemState> snapshot() const;
   bool restore(const MemState& s);
   std::shared_ptr<RollbackCheckpoint> checkpoint() const;
