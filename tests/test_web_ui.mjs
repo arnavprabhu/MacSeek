@@ -470,8 +470,12 @@ function createHarness(initialMsgs = [], opts = {}) {
   byId.get("storage-bar").hidden = true;
   byId.get("storage-bar").appendChild(byId.get("export-json"));
   byId.get("storage-warn").hidden = true;
+  byId.get("storage-warn").append(byId.get("storage-warn-text"), byId.get("warn-trim"), byId.get("warn-export"), byId.get("warn-dismiss"));
   byId.get("storage-import-notice").hidden = true;
+  byId.get("storage-import-notice").append(byId.get("storage-import-notice-text"), byId.get("storage-import-notice-close"));
   byId.get("storage-import-confirm").hidden = true;
+  byId.get("storage-import-confirm").append(byId.get("storage-import-confirm-text"), byId.get("storage-import-confirm-ok"), byId.get("storage-import-confirm-cancel"));
+  byId.get("tab-engine").append(byId.get("sidebar-import-json"), byId.get("storage-import-notice"), byId.get("storage-import-confirm"));
   byId.get("api-key-err").hidden = true;
   for (const id of ["api-base", "api-curl"]) {
     byId.get(id).appendChild(new MockElement("code"));
@@ -5610,4 +5614,195 @@ test("mobile Escape closes the settings drawer and focuses #togglesettings while
   h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
   await genPromise;
   assert.equal(aborted, true, "Escape with no dialog/drawer open should abort generation");
+});
+
+test("inline storage import controls use accessible region/live roles and restore focus across dismissal and #warn-trim", async () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+
+  // Requirement 1: #storage-import-confirm uses role="region" + aria-labelledby and prompt text has polite live status;
+  // zero interactive buttons sit inside role="alert" in the Engine tab storage section.
+  assert.match(
+    html,
+    /<div class="storage-confirm" id="storage-import-confirm" role="region" aria-labelledby="storage-import-confirm-text" hidden>/,
+    "#storage-import-confirm must use role=region with aria-labelledby"
+  );
+  assert.match(
+    html,
+    /<span id="storage-import-confirm-text"[^>]*role="status"[^>]*aria-live="polite"[^>]*>/,
+    "#storage-import-confirm-text must announce via role=status / aria-live=polite"
+  );
+  assert.doesNotMatch(
+    html,
+    /<div[^>]*id="storage-import-confirm"[^>]*role="alert"/,
+    "#storage-import-confirm must not use role=alert"
+  );
+  assert.doesNotMatch(
+    html,
+    /<div[^>]*id="storage-import-notice"[^>]*role="alert"/,
+    "#storage-import-notice container must not wrap its close button in role=alert"
+  );
+  assert.match(
+    html,
+    /<span id="storage-import-notice-text" role="alert"><\/span>/,
+    "#storage-import-notice-text should carry role=alert for error announcements"
+  );
+
+  // Desktop test with Engine tab active so #sidebar-import-json is visible and focusable.
+  const idb = makeMockIndexedDB();
+  const h = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Turn 2" },
+    { role: "assistant", content: "Reply 2" },
+  ], { indexedDB: idb.indexedDB });
+  h.byId.get("tab-btn-engine").click();
+  assert.equal(h.byId.get("tab-engine").hidden, false);
+
+  const importBtn = h.byId.get("sidebar-import-json");
+  const noticeClose = h.byId.get("storage-import-notice-close");
+  const confirmOk = h.byId.get("storage-import-confirm-ok");
+  const confirmCancel = h.byId.get("storage-import-confirm-cancel");
+
+  // Dismissing #storage-import-notice via close button returns focus to #sidebar-import-json.
+  await h.api.importTranscriptFile({ size: 8, text: async () => "{invalid" });
+  assert.equal(h.byId.get("storage-import-notice").hidden, false);
+  noticeClose.focus();
+  noticeClose.click();
+  assert.equal(h.byId.get("storage-import-notice").hidden, true);
+  assert.equal(h.document.activeElement, importBtn);
+
+  // Requirement 2: showImportConfirm() moves focus to non-destructive #storage-import-confirm-cancel.
+  const incoming = JSON.stringify([
+    { role: "user", content: "Imported turn" },
+    { role: "assistant", content: "Imported reply" },
+  ]);
+  await h.api.importTranscriptFile({ size: incoming.length, text: async () => incoming });
+  assert.equal(h.byId.get("storage-import-confirm").hidden, false);
+  assert.equal(h.document.activeElement, confirmCancel);
+
+  // Clicking CANCEL hides banner and returns focus to #sidebar-import-json.
+  confirmCancel.click();
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.document.activeElement, importBtn);
+
+  // Clicking REPLACE applies transcript and returns focus to #sidebar-import-json.
+  await h.api.importTranscriptFile({ size: incoming.length, text: async () => incoming });
+  assert.equal(h.document.activeElement, confirmCancel);
+  confirmOk.focus();
+  confirmOk.click();
+  await h.api.getPersistQueue();
+  assert.equal(h.byId.get("storage-import-confirm").hidden, true);
+  assert.equal(h.api.getMsgs()[0].content, "Imported turn");
+  assert.equal(h.document.activeElement, importBtn);
+
+  // Fallback when Engine tab is hidden: restoreFocus skips hidden #sidebar-import-json and focuses #togglesettings.
+  h.byId.get("tab-btn-settings").click();
+  assert.equal(h.byId.get("tab-engine").hidden, true);
+  await h.api.importTranscriptFile({ size: 8, text: async () => "{invalid" });
+  noticeClose.click();
+  assert.equal(h.document.activeElement, h.byId.get("togglesettings"));
+
+  // Requirement 4: #warn-trim keeps focus while turns remain, moves focus to #warn-export when 0 turns remain in fallback.
+  idb.setPutError(new Error("QuotaExceededError"));
+  h.api.addNode(null, { role: "user", content: "Second turn" });
+  h.api.enterStorageFallback(new Error("QuotaExceededError"));
+  const warnTrim = h.byId.get("warn-trim");
+  const warnExport = h.byId.get("warn-export");
+  assert.equal(h.byId.get("storage-warn").hidden, false);
+  assert.equal(warnTrim.disabled, false);
+
+  // First trim (2 turns -> 1 turn): #warn-trim remains enabled and keeps focus.
+  warnTrim.focus();
+  warnTrim.click();
+  await h.api.getPersistQueue();
+  assert.equal(h.api.getMsgs().length > 0, true);
+  assert.equal(warnTrim.disabled, false);
+  assert.equal(h.document.activeElement, warnTrim);
+
+  // Final trim (1 turn -> 0 turns): #warn-trim becomes disabled and focus moves to #warn-export.
+  warnTrim.click();
+  assert.equal(warnTrim.disabled, true);
+  assert.equal(h.document.activeElement, warnExport);
+  await h.api.getPersistQueue();
+  assert.equal(h.document.activeElement, warnExport);
+
+  // Async IDB recovery during #warn-trim hides #storage-warn and restores focus to #input instead of document.body.
+  idb.setPutError(null);
+  h.api.addNode(null, { role: "user", content: "Recoverable turn" });
+  h.api.enterStorageFallback(new Error("QuotaExceededError"));
+  warnTrim.focus();
+  warnTrim.click();
+  await h.api.getPersistQueue();
+  assert.equal(h.byId.get("storage-warn").hidden, true);
+  assert.equal(h.document.activeElement, h.byId.get("input"));
+});
+
+test("mobile Escape prioritizes #storage-import-confirm and focused #storage-import-notice before closing Settings drawer", async () => {
+  const h = createHarness([{ role: "user", content: "Active chat" }], { mobile: true });
+  const main = h.byId.get("main");
+  const toggle = h.byId.get("togglesettings");
+  const importBtn = h.byId.get("sidebar-import-json");
+  const confirmEl = h.byId.get("storage-import-confirm");
+  const confirmCancel = h.byId.get("storage-import-confirm-cancel");
+  const noticeEl = h.byId.get("storage-import-notice");
+  const noticeClose = h.byId.get("storage-import-notice-close");
+  const zoomModal = h.byId.get("zoom-modal");
+
+  // Open mobile Settings drawer and switch to Engine tab.
+  toggle.click();
+  h.byId.get("tab-btn-engine").click();
+  assert.equal(main.classList.contains("showsettings-mobile"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+
+  // Show import confirmation -> focus lands on CANCEL.
+  const incoming = JSON.stringify([{ role: "user", content: "New chat" }]);
+  await h.api.importTranscriptFile({ size: incoming.length, text: async () => incoming });
+  assert.equal(confirmEl.hidden, false);
+  assert.equal(h.document.activeElement, confirmCancel);
+
+  // #zoom-modal still has higher priority than #storage-import-confirm.
+  zoomModal.showModal();
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  assert.equal(zoomModal.open, false);
+  assert.equal(confirmEl.hidden, false, "#zoom-modal Escape must not dismiss #storage-import-confirm");
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+
+  // First Escape cancels #storage-import-confirm, keeps drawer open, and focuses #sidebar-import-json.
+  let prevented1 = false;
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() { prevented1 = true; } });
+  assert.equal(prevented1, true);
+  assert.equal(confirmEl.hidden, true);
+  assert.equal(main.classList.contains("showsettings-mobile"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(h.document.activeElement, importBtn);
+
+  // Second Escape closes the mobile Settings drawer and focuses #togglesettings.
+  let prevented2 = false;
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() { prevented2 = true; } });
+  assert.equal(prevented2, true);
+  assert.equal(main.classList.contains("showsettings-mobile"), false);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(h.document.activeElement, toggle);
+
+  // Re-open drawer and trigger #storage-import-notice; Escape while focused inside notice dismisses notice first.
+  toggle.click();
+  await h.api.importTranscriptFile({ size: 5, text: async () => "{bad!" });
+  assert.equal(noticeEl.hidden, false);
+  noticeClose.focus();
+  let prevented3 = false;
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() { prevented3 = true; } });
+  assert.equal(prevented3, true);
+  assert.equal(noticeEl.hidden, true);
+  assert.equal(main.classList.contains("showsettings-mobile"), true);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(h.document.activeElement, importBtn);
+
+  // If focus is NOT inside #storage-import-notice, Escape closes the mobile drawer directly.
+  await h.api.importTranscriptFile({ size: 5, text: async () => "{bad!" });
+  assert.equal(noticeEl.hidden, false);
+  importBtn.focus();
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  assert.equal(main.classList.contains("showsettings-mobile"), false);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(h.document.activeElement, toggle);
 });
