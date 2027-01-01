@@ -44,6 +44,7 @@ static int g_fail = 0, g_pass = 0;
 struct ParseResult {
   bool ok = false;
   int status = -1;
+  server::ReadError err_kind = server::ReadError::None;
   std::string err;
   server::HttpRequest rq;
   std::string remaining_buf;
@@ -62,7 +63,7 @@ static ParseResult parse_raw(const std::string& raw,
   });
   ParseResult res;
   res.ok = server::read_request(fds[0], res.remaining_buf, res.rq, max_body, &res.err, &res.status,
-                                max_header_bytes, max_header_count, max_request_line_bytes);
+                                max_header_bytes, max_header_count, max_request_line_bytes, {}, &res.err_kind);
   ::close(fds[0]);
   writer.join();
   return res;
@@ -840,6 +841,176 @@ static void test_chunked_request_bodies() {
     CHECK(!r3.ok);
     CHECK_EQ(r3.status, 431);
   }
+
+  // 9. Valid RFC 9112 §7.1.1 chunk extensions (name-only, multiple, BWS around ';'/'=', token and quoted-string) -> 200.
+  {
+    const std::string wire =
+        "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "2;flag\r\nhi\r\n"
+        "3 ; a = tok ; b = \"quoted \\\"val\\\\\\t !#~\"\r\n123\r\n"
+        "1;empty=\"\"\t;flag2\r\n!\r\n"
+        "0 ; fin=1\r\n\r\n";
+    auto r = parse_raw(wire);
+    CHECK(r.ok);
+    CHECK_EQ(r.rq.body, std::string("hi123!"));
+  }
+
+  // 10. Bare trailing whitespace and malformed chunk extensions -> 400.
+  {
+    const char* bad_ext_lines[] = {
+        "5 ",
+        "5\t",
+        "5;flag ",
+        "5;flag\t",
+        "5;ext=1 ",
+        "5;ext=\"ok\" ",
+        "5;",
+        "5;=val",
+        "5;ext=",
+        "5;ext=\"unterminated",
+        "5;ext=\"a\"junk",
+        "5;ext=\"a\"\"b\"",
+        "5;ext=\"\\\"",
+        "5;ext=v1 v2",
+        "5;bad name=1",
+    };
+    for (const char* line : bad_ext_lines) {
+      std::string wire = std::string("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n") +
+                         line + "\r\nhello\r\n0\r\n\r\n";
+      auto r = parse_raw(wire);
+      CHECK(!r.ok);
+      CHECK_EQ(r.status, 400);
+      CHECK_EQ(r.err_kind, server::ReadError::BadRequest);
+    }
+  }
+
+  // 11. ASCII control bytes in chunk extensions (token, quoted-string qdtext, quoted-pair) -> 400.
+  {
+    const unsigned char ctrl_bytes[] = {0x01, 0x08, 0x0B, 0x1F, 0x7F};
+    for (unsigned char cb : ctrl_bytes) {
+      const char ch = static_cast<char>(cb);
+      std::vector<std::string> bad_lines;
+      bad_lines.push_back(std::string("5;ext") + ch + "=1");
+      bad_lines.push_back(std::string("5;ext=v") + ch);
+      bad_lines.push_back(std::string("5;ext=\"v") + ch + "\"");
+      bad_lines.push_back(std::string("5;ext=\"\\") + ch + "\"");
+      for (const auto& line : bad_lines) {
+        std::string wire = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" +
+                           line + "\r\nhello\r\n0\r\n\r\n";
+        auto r = parse_raw(wire);
+        CHECK(!r.ok);
+        CHECK_EQ(r.status, 400);
+        CHECK_EQ(r.err_kind, server::ReadError::BadRequest);
+      }
+    }
+  }
+
+  // 12. Cumulative chunk extension overhead exceeding kMaxChunkOverheadBytes -> 413.
+  {
+    // Each chunk: "1;e=" + 7990 'a's + "\r\n" + "x\r\n" => 7996 + 2 = 7998 overhead bytes, 1 body byte.
+    // ~132 chunks exceed kMaxChunkOverheadBytes (1 MiB) while body is only ~132 bytes.
+    const std::string ext_line = "1;e=" + std::string(7990, 'a') + "\r\nx\r\n";
+    const size_t overhead_per_chunk = (4 + 7990 + 2) + 2;
+    const size_t num_chunks = (server::kMaxChunkOverheadBytes / overhead_per_chunk) + 2;
+    std::string wire = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
+    wire.reserve(wire.size() + num_chunks * ext_line.size() + 5);
+    for (size_t i = 0; i < num_chunks; i++) wire += ext_line;
+    wire += "0\r\n\r\n";
+    auto r = parse_raw(wire);
+    CHECK(!r.ok);
+    CHECK_EQ(r.status, 413);
+    CHECK_EQ(r.err_kind, server::ReadError::TooLarge);
+  }
+
+  // 13. Terminating 0-chunk line pushing cumulative overhead over kMaxChunkOverheadBytes -> 413.
+  {
+    // Fill overhead to just under kMaxChunkOverheadBytes, then overflow on the final "0;e=..." line.
+    const std::string ext_line = "1;e=" + std::string(7990, 'a') + "\r\nx\r\n";
+    const size_t overhead_per_chunk = (4 + 7990 + 2) + 2;
+    const size_t fit_chunks = server::kMaxChunkOverheadBytes / overhead_per_chunk;
+    const size_t rem = server::kMaxChunkOverheadBytes - fit_chunks * overhead_per_chunk;
+    std::string wire = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
+    for (size_t i = 0; i < fit_chunks; i++) wire += ext_line;
+    // Terminating line overhead = 4 + rem + 2 > rem, pushing total strictly over kMaxChunkOverheadBytes.
+    wire += "0;e=" + std::string(rem, 'b') + "\r\n\r\n";
+    auto r = parse_raw(wire);
+    CHECK(!r.ok);
+    CHECK_EQ(r.status, 413);
+    CHECK_EQ(r.err_kind, server::ReadError::TooLarge);
+  }
+
+  // 14. Excessive chunk count (> kMaxChunkCount) with small overhead -> 413.
+  {
+    std::string wire = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const std::string one_chunk = "1\r\na\r\n";
+    wire.reserve(wire.size() + (server::kMaxChunkCount + 1) * one_chunk.size() + 5);
+    for (size_t i = 0; i <= server::kMaxChunkCount; i++) wire += one_chunk;
+    wire += "0\r\n\r\n";
+    auto r = parse_raw(wire);
+    CHECK(!r.ok);
+    CHECK_EQ(r.status, 413);
+    CHECK_EQ(r.err_kind, server::ReadError::TooLarge);
+  }
+}
+
+static void test_duplicate_headers_and_connection_preservation() {
+  // Duplicate Origin headers (same case, mixed case, identical values) -> 400.
+  {
+    auto r1 = parse_raw("POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        "Origin: http://a.example\r\nOrigin: http://b.example\r\n\r\n");
+    CHECK(!r1.ok);
+    CHECK_EQ(r1.status, 400);
+
+    auto r2 = parse_raw("POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        "Origin: http://127.0.0.1\r\norigin: http://127.0.0.1\r\n\r\n");
+    CHECK(!r2.ok);
+    CHECK_EQ(r2.status, 400);
+  }
+
+  // Duplicate Authorization headers (same case, mixed case) -> 400.
+  {
+    auto r1 = parse_raw("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        "Authorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n");
+    CHECK(!r1.ok);
+    CHECK_EQ(r1.status, 400);
+
+    auto r2 = parse_raw("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        "Authorization: Bearer a\r\nauthorization: Bearer a\r\n\r\n");
+    CHECK(!r2.ok);
+    CHECK_EQ(r2.status, 400);
+  }
+
+  // Single Origin and Authorization headers remain valid.
+  {
+    auto r = parse_raw("POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                       "Origin: http://127.0.0.1\r\nAuthorization: Bearer tok\r\n\r\n");
+    CHECK(r.ok);
+    CHECK_EQ(r.rq.header("origin"), std::string("http://127.0.0.1"));
+    CHECK_EQ(r.rq.header("authorization"), std::string("Bearer tok"));
+  }
+
+  // Multi-line Connection headers are preserved as comma-separated values instead of overwritten.
+  {
+    auto r1 = parse_raw("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        "Connection: keep-alive\r\nConnection: close\r\n\r\n");
+    CHECK(r1.ok);
+    CHECK_EQ(r1.rq.header("connection"), std::string("keep-alive, close"));
+
+    auto r2 = parse_raw("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        "Connection: upgrade\r\nconnection: Keep-Alive\r\nConnection: close\r\n\r\n");
+    CHECK(r2.ok);
+    CHECK_EQ(r2.rq.header("connection"), std::string("upgrade, Keep-Alive, close"));
+
+    auto r3 = parse_raw("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        "Connection:\r\nConnection: close\r\n\r\n");
+    CHECK(r3.ok);
+    CHECK_EQ(r3.rq.header("connection"), std::string("close"));
+
+    auto r4 = parse_raw("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        "Connection: keep-alive\r\nConnection: \r\n\r\n");
+    CHECK(r4.ok);
+    CHECK_EQ(r4.rq.header("connection"), std::string("keep-alive"));
+  }
 }
 
 int main() {
@@ -853,6 +1024,7 @@ int main() {
   test_server_status_mapping();
   test_read_headers_and_body_buffer_reclaim();
   test_chunked_request_bodies();
+  test_duplicate_headers_and_connection_preservation();
   fprintf(stderr, "test_http_parser: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

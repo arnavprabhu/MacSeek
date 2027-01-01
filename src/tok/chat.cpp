@@ -1,7 +1,9 @@
 #include "tok/chat.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <deque>
+#include <random>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -31,6 +33,49 @@ std::string str_of(const Value& v) {
 }
 
 bool contains(const std::string& s, const char* sub) { return s.find(sub) != std::string::npos; }
+
+size_t count_occurrences(std::string_view s, std::string_view sub) {
+  if (sub.empty()) return 0;
+  size_t count = 0;
+  size_t pos = 0;
+  while ((pos = s.find(sub, pos)) != std::string_view::npos) {
+    count++;
+    pos += sub.size();
+  }
+  return count;
+}
+
+bool is_valid_role(std::string_view role) {
+  return role == "system" || role == "user" || role == "assistant" || role == "tool" || role == "latest_reminder";
+}
+
+struct KeyHash {
+  uint64_t seed = 0;
+  KeyHash() = default;
+  explicit KeyHash(uint64_t s) : seed(s) {}
+  size_t operator()(std::string_view s) const noexcept {
+    uint64_t h = 1469598103934665603ull ^ seed;
+    for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
+    h ^= seed;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    return (size_t)h;
+  }
+};
+
+inline uint64_t next_hash_seed() {
+  thread_local uint64_t state = [] {
+    std::random_device rd;
+    uint64_t a = ((uint64_t)rd() << 32) ^ (uint64_t)rd();
+    uint64_t b = ((uint64_t)rd() << 32) ^ (uint64_t)rd();
+    return a ^ (b * 0x9e3779b97f4a7c15ull);
+  }();
+  uint64_t z = (state += 0x9e3779b97f4a7c15ull);
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+  return z ^ (z >> 31);
+}
 
 bool value_contains_token(const Value& v, std::string_view tok) {
   if (v.is_string()) return v.str().find(tok) != std::string::npos;
@@ -231,12 +276,12 @@ std::vector<Value> merge_tool_messages(Value&& messages) {
         Value* content_ptr = msg.find("content");
         if (content_ptr && content_ptr->is_array()) {
           blocks = std::move(*content_ptr);
-          if (!blocks.arr().empty()) msg.erase("content");
         } else {
           blocks = Value::array();
           blocks.push_back(text_block(content_ptr ? str_of(*content_ptr) : ""));
         }
       }
+      msg.erase("content");
       for (const Value& b : blocks.arr())
         if (!b.is_object()) throw Err("content block must be an object");
       if (back_is_mergeable_user && !back_has_task) {
@@ -259,7 +304,7 @@ std::vector<Value> merge_tool_messages(Value&& messages) {
 }
 
 void sort_tool_results(std::vector<Value>& msgs) {
-  std::unordered_map<std::string_view, int> order;  // last assistant's tool_call ids (last duplicate wins)
+  std::unordered_map<std::string_view, int, KeyHash> order(0, KeyHash(next_hash_seed()));  // last assistant's tool_call ids (last duplicate wins)
   std::deque<std::string> owned_ids;                // backing storage for rare non-string IDs
   auto id_view = [&](const Value& v) -> std::string_view {
     if (v.is_string()) return v.str();
@@ -327,9 +372,10 @@ void sort_tool_results(std::vector<Value>& msgs) {
   }
 }
 
-void process_image_blocks(Value& blocks, std::vector<Value>* imgs_out, int depth = 0) {
+void process_image_blocks(Value& blocks, std::vector<Value>* imgs_out, size_t& extracted_images, int depth = 0) {
   if (!blocks.is_array()) throw Err("content_blocks must be an array");
   if (depth > kMaxBlockDepth) throw Err("content_blocks nesting too deep");
+  const bool allow_images = (depth <= 1);
   for (Value& b : blocks.arr()) {
     if (!b.is_object()) throw Err("content block must be an object");
     const Value& tv = b["type"];
@@ -337,11 +383,16 @@ void process_image_blocks(Value& blocks, std::vector<Value>* imgs_out, int depth
     if (contains(type, kImage))
       throw Err("Content block type contains image special token <｜deepseek_image｜>.");
     if (type == "image" || type == "image_url") {
-      if (imgs_out) imgs_out->push_back(std::move(b));
-      b = text_block(kImage);
+      if (allow_images) {
+        if (imgs_out) imgs_out->push_back(std::move(b));
+        extracted_images++;
+        b = text_block(kImage);
+      } else if (value_contains_token(b, kImage)) {
+        throw Err("Nested tool_result image block contains image special token <｜deepseek_image｜>.");
+      }
     } else if (type == "tool_result") {
       if (Value* c = b.find("content"); c && c->is_array()) {
-        process_image_blocks(*c, imgs_out, depth + 1);
+        process_image_blocks(*c, imgs_out, extracted_images, depth + 1);
       } else if (c && value_contains_token(*c, kImage)) {
         throw Err("tool_result content contains image special token <｜deepseek_image｜>.");
       }
@@ -352,10 +403,37 @@ void process_image_blocks(Value& blocks, std::vector<Value>* imgs_out, int depth
   }
 }
 
+void validate_non_user_content_blocks(const Value& blocks, int depth = 0) {
+  if (!blocks.is_array()) throw Err("content_blocks must be an array");
+  if (depth > kMaxBlockDepth) throw Err("content_blocks nesting too deep");
+  if (value_contains_token(blocks, kImage))
+    throw Err("content_blocks contains image special token <｜deepseek_image｜>.");
+  for (const Value& b : blocks.arr()) {
+    if (!b.is_object()) throw Err("content block must be an object");
+    const Value& tv = b["type"];
+    const std::string type = tv.is_string() ? tv.str() : str_of(tv);
+    if (type == "image" || type == "image_url")
+      throw Err("Image blocks are only allowed in user messages.");
+    if (type == "tool_result") {
+      if (const Value* c = b.find("content"); c && c->is_array()) {
+        validate_non_user_content_blocks(*c, depth + 1);
+      }
+    }
+  }
+}
+
 void validate_no_image_tokens(const Value& m) {
-  if (!m.is_object()) return;
+  if (!m.is_object()) throw Err("message must be an object");
+  const std::string& role = role_of(m);
+  if (!is_valid_role(role)) throw Err("Unknown role: " + role);
   const Value& content = m["content"];
-  if (!content.is_null() && !content.is_array() && value_contains_token(content, kImage))
+  const Value& content_blocks = m["content_blocks"];
+  const bool has_content = !content.is_null();
+  const bool has_content_blocks = !content_blocks.is_null();
+  if (has_content && has_content_blocks)
+    throw Err("Message cannot specify both content and content_blocks.");
+  const bool scan_array_content = (role != "user") || m.has("content_blocks");
+  if (has_content && (!content.is_array() || scan_array_content) && value_contains_token(content, kImage))
     throw Err("Message content contains image special token <｜deepseek_image｜>. Images should be image blocks.");
   for (const char* k : {"reasoning_content", "thinking"}) {
     const Value& v = m[k];
@@ -369,9 +447,17 @@ void validate_no_image_tokens(const Value& m) {
   }
 }
 
-void process_image_messages(std::vector<Value>& msgs, std::vector<Value>* imgs_out) {
+void process_image_messages(std::vector<Value>& msgs, std::vector<Value>* imgs_out, size_t& extracted_images) {
   if (imgs_out) imgs_out->clear();
+  extracted_images = 0;
   for (Value& m : msgs) {
+    const std::string& role = role_of(m);
+    if (role != "user") {
+      if (const Value* cb = m.find("content_blocks"); cb && !cb->is_null()) {
+        validate_non_user_content_blocks(*cb);
+      }
+      continue;
+    }
     if (Value* c = m.find("content"); c && c->is_array() && !m.has("content_blocks")) {
       Value moved = std::move(*c);
       m.erase("content");
@@ -380,7 +466,7 @@ void process_image_messages(std::vector<Value>& msgs, std::vector<Value>* imgs_o
     Value* cb = m.find("content_blocks");
     if (cb && !cb->is_null() && !cb->is_array()) throw Err("content_blocks must be an array");
     if (cb && cb->is_array() && !cb->arr().empty()) {
-      process_image_blocks(*cb, imgs_out);
+      process_image_blocks(*cb, imgs_out, extracted_images);
       if (!m["content"].is_string()) {
         std::vector<std::string> texts;
         for (const Value& b : cb->arr())
@@ -595,6 +681,7 @@ bool format(Value&& messages, Value&& tools, Value&& response_format, const Opti
             std::string& out, std::string* err, std::vector<Value>* images_out) {
   try {
     if (!messages.is_array()) throw Err("messages must be an array");
+    if (messages.arr().empty()) throw Err("messages must not be empty");
     if (!tools.is_null() && !tools.is_array()) throw Err("tools must be an array");
     if (!tools.is_null() && value_contains_token(tools, kImage))
       throw Err("tools contains image special token <｜deepseek_image｜>.");
@@ -625,7 +712,8 @@ bool format(Value&& messages, Value&& tools, Value&& response_format, const Opti
         msgs[0].set("response_format", std::move(response_format));
     }
     sort_tool_results(msgs);
-    process_image_messages(msgs, images_out);
+    size_t extracted_images = 0;
+    process_image_messages(msgs, images_out, extracted_images);
 
     out.clear();
     if (opt.add_bos) out += kBos;
@@ -636,8 +724,15 @@ bool format(Value&& messages, Value&& tools, Value&& response_format, const Opti
     const int last_user = find_last_user_index(msgs);
     for (size_t i = 0; i < msgs.size(); i++)
       out += render_message(i, msgs, last_user, thinking, drop, budget, opt.add_generation_prompt);
+    const size_t rendered_images = count_occurrences(out, kImage);
+    if (rendered_images != extracted_images || (images_out && rendered_images != images_out->size())) {
+      throw Err("Rendered image placeholder count (" + std::to_string(rendered_images) +
+                ") does not match extracted image count (" + std::to_string(extracted_images) + ")");
+    }
     return true;
   } catch (const std::exception& e) {
+    out.clear();
+    if (images_out) images_out->clear();
     if (err) *err = e.what();
     return false;
   }

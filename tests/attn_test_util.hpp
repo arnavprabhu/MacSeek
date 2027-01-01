@@ -1,5 +1,6 @@
 // Shared helpers for the attention tests (header-only; not a test itself).
 #pragma once
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -26,7 +27,7 @@ struct Rng {
 };
 inline uint64_t seed_of(int L, int pos, int what) { return (uint64_t)L * 1000003ull + (uint64_t)pos * 7919ull + what * 104729ull + 12345; }
 
-inline uint16_t f2bf(float f) { uint32_t u; memcpy(&u, &f, 4); return (uint16_t)((u + 0x7FFF + ((u >> 16) & 1)) >> 16); }
+inline uint16_t f2bf(float f) { uint32_t u = std::bit_cast<uint32_t>(f); return (uint16_t)((u + 0x7FFF + ((u >> 16) & 1)) >> 16); }
 inline float h2f(uint16_t h) { return R::f16_to_f32(h); }
 
 // ---- per-layer synthetic weights and per-token inputs ----
