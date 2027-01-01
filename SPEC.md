@@ -232,8 +232,9 @@ slot arena = remainder, auto-capped at `45.5 GiB` (`MACSEEK_ARENA_CAP_GB=45.5`, 
 residency on 1214 `UD-IQ1_S`) via `compute_arena_budget()` (`MACSEEK_PLANNED_GB=2.0`, `MACSEEK_HEADROOM_GB=3.0`). Opt-in
 `MACSEEK_AUTO_ARENA=1` (default `0`, `src/store/memguard.cpp` / `src/model/ds41.mm`) sizes the arena dynamically from Metal's
 `recommended_working_set()` minus `MACSEEK_GPU_MARGIN_GB` (default `1.0` GiB) and caps at the model's coalesced working
-set; when host RAM is clamped at startup (e.g. right after a prior process exits), `MACSEEK_SETTLE_ADAPTIVE=1` (default
-`1`, `src/model/ds41.mm`) enables adaptive memory-settle polling in `settle_memory()`. Engram row cache <= 0.5 GB.
+set; auto mode remains opt-in until hardware-verified end-to-end across tiers (96/128/192 GB Macs are untested). When
+host RAM is clamped at startup (e.g. right after a prior process exits), `MACSEEK_SETTLE_ADAPTIVE=1` (default `1`,
+`src/model/ds41.mm`) enables adaptive memory-settle polling in `settle_memory()`. Engram row cache <= 0.5 GB.
 
 ## 6. Correctness gates
 - (A) kernels & portable CPU unit tests: every kernel has a CPU reference (`tests/ref`) and a `ctest` (`metal_gpu` label on

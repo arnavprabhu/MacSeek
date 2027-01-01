@@ -600,8 +600,8 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
   if (o.verbose || arena == 0) {
     fprintf(stderr,
             "macseek: budget (%s): metal_ws %.2f GiB | gpu_budget %.2f GiB | model_ws %.2f GiB | arena %.2f GiB\n",
-            breq.auto_arena ? "auto" : "legacy", rec_ws / 1073741824.0, budget.gpu_budget / 1073741824.0,
-            model_ws / 1073741824.0, arena / 1073741824.0);
+            breq.auto_arena ? "auto, MACSEEK_AUTO_ARENA=1" : "legacy, default", rec_ws / 1073741824.0,
+            budget.gpu_budget / 1073741824.0, model_ws / 1073741824.0, arena / 1073741824.0);
   }
   co.arena_bytes = arena;
   cache_ = std::make_unique<ExpertCache>(layout, co);
