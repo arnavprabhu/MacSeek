@@ -16,7 +16,7 @@ Files: `src/tok/{tokenizer,chat,json}.{hpp,cpp}`, `src/tok/unicode_table.inc` (g
 | chat format vs `encoding.py`, 2000 random conversations | 2000/2000 identical |
 | chat format vs GGUF jinja template (jinja2 3.1.6), 2000 random conversations | 2000/2000 identical |
 | HTTP server + echo backend (`ctest -L cpu`: `test_server`, `test_http_e2e`, `test_http_parser`, `test_http_server`) | RFC 9112 framing, bounded worker pool & poll deadlines, concurrency/timings/tool-call isolation, models, chat + completions, stream + non-stream, stop strings, max_tokens, keep-alive, 4xx/503 |
-| `ctest` `test_tok` (`tests/test_tok.cpp`) | 306 `CHECK(` sites (777 passing assertions hermetically without model GGUF) |
+| `ctest -L cpu -R test_tok` (`tests/test_tok.cpp`) | passes hermetically without model GGUF (run `ctest -L cpu -R test_tok --output-on-failure`) |
 
 Speed (reference 64GB+ Mac, single thread, Release): load from split 00001 **26 ms**; encode **81 MB/s** on the 8.4 MB stdlib file
 (22K tokens/ms: a 200K-token prompt takes ~10 ms), 29 MB/s on dense random Unicode, 100 MB/s on repeated code.
