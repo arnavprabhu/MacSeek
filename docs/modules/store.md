@@ -157,16 +157,16 @@ scattered. A prompt's rows can be fetched asynchronously while layer 0 runs (the
 (`ExpertLayout::coalesced_working_set_bytes()`). `recommend_arena_bytes(planned_other, headroom = 8 GiB, cap)` remains
 available for simple callers. `swap_grew(before, after)` is for run hygiene.
 
-**Portable startup sizing (`MACSEEK_AUTO_ARENA=1`, opt-in; default `0`):**
-By default (`MACSEEK_AUTO_ARENA=0`), `ds41.mm` preserves the validated `45.5 GiB` arena cap and `60.0 GiB` GPU budget
-while still routing through `compute_arena_budget()` so `gpu_budget - self_footprint - planned` clamps cleanly to `0` on
-underflow. Opting in with `MACSEEK_AUTO_ARENA=1` queries `Device::get().recommended_working_set()`, subtracts
+**Portable startup sizing (`MACSEEK_AUTO_ARENA=1`, default; `0` = legacy rollback):**
+By default (`MACSEEK_AUTO_ARENA=1`), `ds41.mm` queries `Device::get().recommended_working_set()`, subtracts
 `MACSEEK_GPU_MARGIN_GB` (default `1.0` GiB) for Metal runtime buffers, clamps to both
 `available - MACSEEK_HEADROOM_GB - MACSEEK_PLANNED_GB` (defaults `3.0` / `2.0` GiB) and
-`gpu_budget - self_footprint - planned`, and caps at the model's 100% coalesced working set so high-memory Macs do not
-over-allocate unused slots. In auto mode, unset or `0` `MACSEEK_ARENA_CAP_GB` / `MACSEEK_GPU_BUDGET_GB` are automatic;
-positive values act as explicit ceilings, and `MACSEEK_ARENA_GB` overrides sizing in both modes. Multi-configuration
-64GB+ Mac hardware runs beyond the 64 GB baseline are untested until verified locally.
+`gpu_budget - self_footprint - planned` (clamping cleanly to `0` on underflow), and caps at the model's 100% coalesced
+working set so high-memory Macs do not over-allocate unused slots. In default auto mode, unset or `0`
+`MACSEEK_ARENA_CAP_GB` / `MACSEEK_GPU_BUDGET_GB` are automatic; positive values act as explicit ceilings, and
+`MACSEEK_ARENA_GB` overrides sizing in both modes. Setting `MACSEEK_AUTO_ARENA=0` restores the legacy `45.5 GiB` arena
+cap and `60.0 GiB` GPU budget while still routing through `compute_arena_budget()`. Multi-configuration 64GB+ Mac
+hardware runs beyond the 64 GB baseline are untested until verified locally.
 
 **Measured baseline (reference 64GB+ Mac with `iogpu.wired_limit_mb=62259`, 60 GiB unified GPU budget):**
 With `MACSEEK_GPU_BUDGET_GB=60.0`, `MACSEEK_ARENA_CAP_GB=45.5`, `MACSEEK_PLANNED_GB=2.0`, and `MACSEEK_HEADROOM_GB=3.0`,
