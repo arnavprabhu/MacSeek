@@ -5633,6 +5633,297 @@ test("same-length edits to system prompt, tools JSON, schema, and input invalida
   assert.equal(tokenizeCalls, baseline + 8, "Same-length schema_body edit must trigger /v1/tokenize");
 });
 
+test("continue, regen, and retry stream mutations invalidate budget key and re-tokenize on completion", async () => {
+  let tokenizeCalls = 0;
+  let lastTokenizedMessages = null;
+  const h = createHarness([
+    { role: "user", content: "Tell me a story" },
+    { role: "assistant", content: "Once upon" },
+  ], {
+    fetch: async (url, opts) => {
+      if (String(url).endsWith("/props")) {
+        return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, tokenize: true }) };
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        tokenizeCalls++;
+        const parsed = JSON.parse(opts.body);
+        lastTokenizedMessages = parsed.messages;
+        const totalChars = (parsed.messages || []).reduce((acc, m) => acc + String(m.content || "").length, 0);
+        return { ok: true, json: async () => ({ count: totalChars, context_max: 8192 }) };
+      }
+      if (String(url).endsWith("/v1/chat/completions")) {
+        return makeSseResponse([
+          `data: ${JSON.stringify({ choices: [{ delta: { content: " a time in a faraway land." } }] })}\n\n`,
+          `data: [DONE]\n\n`,
+        ]);
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+    },
+  });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  // 1. Continue mutates the existing assistant node in place.
+  const assistant1 = h.api.getMsgs()[1];
+  const beforeContinue = tokenizeCalls;
+  const contBtn = { dataset: { act: "continue", id: assistant1.id }, closest: () => contBtn };
+  h.log.dispatchEvent({ type: "click", target: contBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.ok(tokenizeCalls > beforeContinue, "continue completion must re-tokenize updated assistant node");
+  assert.equal(lastTokenizedMessages[1].content, "Once upon a time in a faraway land.");
+  assert.equal(h.api.getBudgetState().count, "Tell me a story".length + "Once upon a time in a faraway land.".length);
+
+  // 2. Regen adds an empty sibling assistant node, schedules budget, then streams into that same node ID.
+  const beforeRegen = tokenizeCalls;
+  const regenBtn = { dataset: { act: "regen", id: assistant1.id }, closest: () => regenBtn };
+  h.log.dispatchEvent({ type: "click", target: regenBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.ok(tokenizeCalls >= beforeRegen + 2, "regen must re-tokenize both empty sibling and completed streamed content");
+  assert.equal(lastTokenizedMessages[1].content, " a time in a faraway land.");
+  assert.equal(h.api.getBudgetState().count, "Tell me a story".length + " a time in a faraway land.".length);
+
+  // 3. Retry replaces the assistant node with an empty targetNode, schedules budget, then streams into it.
+  const currentLeaf = h.api.getMsgs()[1];
+  const beforeRetry = tokenizeCalls;
+  const retryBtn = { dataset: { act: "retry", id: currentLeaf.id }, closest: () => retryBtn };
+  h.log.dispatchEvent({ type: "click", target: retryBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.ok(tokenizeCalls >= beforeRetry + 2, "retry must re-tokenize both empty targetNode and completed streamed content");
+  assert.equal(lastTokenizedMessages[1].content, " a time in a faraway land.");
+});
+
+test("mid-stream typing and visibilitychange loadProps do not prevent post-stream re-tokenization", async () => {
+  let tokenizeCalls = 0;
+  let lastTokenizedAssistant = "";
+  let releaseSecondChunk;
+  const secondChunkGate = new Promise((resolve) => { releaseSecondChunk = resolve; });
+
+  const enc = new TextEncoder();
+  const h = createHarness([
+    { role: "user", content: "Hello" },
+  ], {
+    fetch: async (url, opts) => {
+      if (String(url).endsWith("/props")) {
+        return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, tokenize: true }) };
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        tokenizeCalls++;
+        const parsed = JSON.parse(opts.body);
+        const asst = (parsed.messages || []).find((m) => m.role === "assistant");
+        lastTokenizedAssistant = asst ? String(asst.content || "") : "";
+        return { ok: true, json: async () => ({ count: 20 + lastTokenizedAssistant.length, context_max: 8192 }) };
+      }
+      if (String(url).endsWith("/v1/chat/completions")) {
+        let step = 0;
+        return {
+          ok: true,
+          body: {
+            getReader() {
+              return {
+                async read() {
+                  if (step === 0) {
+                    step++;
+                    return { value: enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: "part1" } }] })}\n\n`), done: false };
+                  }
+                  if (step === 1) {
+                    step++;
+                    await secondChunkGate;
+                    return { value: enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: " part2 final" } }] })}\n\n`), done: false };
+                  }
+                  if (step === 2) {
+                    step++;
+                    return { value: enc.encode(`data: [DONE]\n\n`), done: false };
+                  }
+                  return { value: undefined, done: true };
+                },
+              };
+            },
+          },
+        };
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+    },
+  });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const targetNode = h.api.addNode(h.api.getMsgs()[0].id, { role: "assistant", content: "", reasoning: "" });
+  const genPromise = h.api.generate({ targetNode });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getBusy(), true, "Generation must be in progress after first chunk");
+  assert.equal(targetNode.content, "part1");
+
+  // Mid-stream #input typing caches the partial streaming node.
+  h.byId.get("input").value = "next draft";
+  h.byId.get("input").dispatchEvent({ type: "input" });
+  await h.advanceTimersBy(300);
+  assert.equal(lastTokenizedAssistant, "part1");
+
+  // Returning to the tab while busy calls loadProps() -> scheduleBudget(true) with partial content.
+  h.setHidden(false);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  const callsBeforeFinish = tokenizeCalls;
+
+  // Complete the stream; generate() finally calls scheduleBudget(true) and must re-tokenize the final content.
+  releaseSecondChunk();
+  await genPromise;
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.ok(tokenizeCalls > callsBeforeFinish, "Stream completion must re-tokenize after mid-stream caching");
+  assert.equal(lastTokenizedAssistant, "part1 part2 final");
+  assert.equal(h.api.getBudgetState().count, 20 + "part1 part2 final".length);
+});
+
+test("JSON transcript re-import with same path length and activeLeafId invalidates budget cache", async () => {
+  let tokenizeCalls = 0;
+  let lastTokenizedContent = "";
+  const h = createHarness([], {
+    fetch: async (url, opts) => {
+      if (String(url).endsWith("/props")) {
+        return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, tokenize: true }) };
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        tokenizeCalls++;
+        const parsed = JSON.parse(opts.body);
+        lastTokenizedContent = (parsed.messages || []).map((m) => String(m.content || "")).join("|");
+        return { ok: true, json: async () => ({ count: lastTokenizedContent.length, context_max: 8192 }) };
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+    },
+  });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const treeV1 = {
+    version: 2,
+    rootIds: ["n1"],
+    activeLeafId: "n2",
+    nodes: {
+      n1: { id: "n1", parentId: null, role: "user", content: "Alpha", children: ["n2"] },
+      n2: { id: "n2", parentId: "n1", role: "assistant", content: "Reply one", children: [] },
+    },
+  };
+  await h.api.importTranscriptFile({ name: "v1.json", size: 200, text: async () => JSON.stringify(treeV1) });
+  await new Promise((r) => setImmediate(r));
+  const afterFirstImport = tokenizeCalls;
+  assert.ok(afterFirstImport >= 1);
+  assert.equal(lastTokenizedContent, "Alpha|Reply one");
+
+  // Re-import edited transcript keeping identical path.length (2) and activeLeafId ("n2").
+  const treeV2 = {
+    version: 2,
+    rootIds: ["n1"],
+    activeLeafId: "n2",
+    nodes: {
+      n1: { id: "n1", parentId: null, role: "user", content: "Bravo", children: ["n2"] },
+      n2: { id: "n2", parentId: "n1", role: "assistant", content: "Reply two", children: [] },
+    },
+  };
+  await h.api.importTranscriptFile({ name: "v2.json", size: 200, text: async () => JSON.stringify(treeV2) });
+  // Confirm overwrite when import confirmation is armed.
+  const confirmBtn = h.byId.get("storage-import-confirm-ok");
+  assert.ok(confirmBtn, "Expected #storage-import-confirm-ok button");
+  confirmBtn.click();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.ok(tokenizeCalls > afterFirstImport, "Re-importing edited JSON transcript must re-tokenize");
+  assert.equal(lastTokenizedContent, "Bravo|Reply two");
+  assert.equal(h.api.getBudgetState().count, "Bravo|Reply two".length);
+});
+
+test("non-vision HTTP 400 fallback is settled for unchanged drafts while 5xx/network errors remain retryable", async () => {
+  let tokenizeCalls = 0;
+  let tokenizeMode = "400";
+  let propsVision = false;
+  let resolveInitialProps;
+  const initialPropsGate = new Promise((resolve) => { resolveInitialProps = resolve; });
+
+  const img = { id: 1, name: "pic.png", type: "image/png", bytes: 64, width: 128, height: 128, dataUrl: "data:image/png;base64,AAAA" };
+  const h = createHarness([
+    { role: "user", content: "Describe image", images: [img] },
+  ], {
+    fetch: async (url) => {
+      if (String(url).endsWith("/props")) {
+        await initialPropsGate;
+        return { ok: true, json: async () => ({ model: "ds41", n_ctx: 8192, tokenize: true, vision_loaded: propsVision, modalities: { vision: propsVision } }) };
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        tokenizeCalls++;
+        if (tokenizeMode === "400") {
+          return { ok: false, status: 400, json: async () => ({ error: "vision projector not loaded" }) };
+        }
+        if (tokenizeMode === "500") {
+          return { ok: false, status: 500, json: async () => ({ error: "temporary server error" }) };
+        }
+        if (tokenizeMode === "network") {
+          throw new Error("connection reset");
+        }
+        return { ok: true, status: 200, json: async () => ({ count: 321, context_max: 8192 }) };
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 8192, requests: 0, last: {} }) };
+    },
+  });
+
+  // Before /props resolves (visionEnabled === null), the first HTTP 400 settles the fallback.
+  await h.api.runBudget();
+  assert.equal(h.api.getVisionEnabled(), null);
+  assert.equal(tokenizeCalls, 1);
+  assert.equal(h.api.getBudgetState().exact, false);
+  assert.ok(h.api.getBudgetState().count > 0);
+
+  // Repeated scheduleBudget(true) for the same unchanged draft must NOT spam /v1/tokenize.
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, 1, "Settled HTTP 400 fallback must be treated as fresh for unchanged draft");
+
+  // When /props resolves with vision_loaded: true, visionEnabled changes in computeDraftKey and re-tokenizes to exact.
+  propsVision = true;
+  tokenizeMode = "200";
+  resolveInitialProps();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getVisionEnabled(), true);
+  assert.equal(tokenizeCalls, 2, "Capability change to vision_loaded=true must invalidate settled fallback");
+  assert.equal(h.api.getBudgetState().exact, true);
+  assert.equal(h.api.getBudgetState().count, 321);
+
+  // Transient 500 error must NOT settle the fallback, so subsequent scheduleBudget(true) retries.
+  tokenizeMode = "500";
+  h.byId.get("input").value = "new draft for 500";
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, 3);
+  assert.equal(h.api.getBudgetState().exact, false);
+
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, 4, "Transient 500 error must remain retryable");
+
+  // Network error must also NOT settle the fallback, so subsequent scheduleBudget(true) retries.
+  tokenizeMode = "network";
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, 5);
+  assert.equal(h.api.getBudgetState().exact, false);
+
+  tokenizeMode = "200";
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(tokenizeCalls, 6, "Network error must remain retryable and recover on 200");
+  assert.equal(h.api.getBudgetState().exact, true);
+  assert.equal(h.api.getBudgetState().count, 321);
+});
+
 test("monotonic persist sequence prevents an earlier save() completion from overwriting newer storageState.bytes", async () => {
   const writeTxs = [];
   const customIdb = {
