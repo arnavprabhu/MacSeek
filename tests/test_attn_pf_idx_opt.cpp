@@ -11,11 +11,11 @@
 #include "ref/attn_ref.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <limits>
 #include <optional>
 #include <random>
@@ -55,9 +55,7 @@ class ScopedEnv {
 };
 
 static inline uint32_t f32_bits(float f) {
-  uint32_t u = 0;
-  std::memcpy(&u, &f, 4);
-  return u;
+  return std::bit_cast<uint32_t>(f);
 }
 
 // Mirror of attn_fkey in src/kernels/attn_common.h.
