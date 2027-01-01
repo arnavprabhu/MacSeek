@@ -673,9 +673,12 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
   static void* pso_guru1[48] = {};
   static void* pso_guru2[48][3] = {};
   static void* pso_guruM[48] = {};
+  static void* pso_guruM8[48] = {};
   static void* pso_dr[48][5] = {};
   static const long gu_dedup_env = env_int("MACSEEK_MOE_GU_DEDUP", -1);
   static const long gu_u2_mode = env_int("MACSEEK_MOE_GU_U2", 2);  // 0=u1+uM, 1=u1+u2_r1+uM3+, 2=u1+u2_r2+uM3+
+  const bool gu_um8_enabled = moe_gu_um8_from_env();
+  const bool use_um8 = moe_verify_use_um8(n, gu_um8_enabled);
   // 1) Routed gate+up+SwiGLU: auto uses indirect u1+uM (or u1+u2+uM3+) dedup on IQ1_S & IQ2_XXS.
   if (part == 0 || part == 1) {
     const int ks = (int)env_gu_ks;
@@ -721,10 +724,11 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
         if (n >= 3) {
           const int nrM = 1, rsgM = 8, rptM = nrM * rsgM;
           args.tiles = (kExpertInter + rptM - 1) / rptM;
-          void* pM = (ti >= 0 && ti < 48) ? pso_guruM[ti] : nullptr;
+          void** pso_uM_cache = use_um8 ? pso_guruM8 : pso_guruM;
+          void* pM = (ti >= 0 && ti < 48) ? pso_uM_cache[ti] : nullptr;
           if (!pM) {
-            pM = quant_pipeline(a.t_gate_up, std::string("q_moe_gu_t_r_uM_") + r_gu + "_r1");
-            if (ti >= 0 && ti < 48) pso_guruM[ti] = pM;
+            pM = quant_pipeline(a.t_gate_up, moe_verify_um_kernel_name(a.t_gate_up, n, gu_um8_enabled));
+            if (ti >= 0 && ti < 48) pso_uM_cache[ti] = pM;
           }
           e.set_pipeline(pM);
           e.set_buffer(0, a.x); e.set_buffer(1, a.scratch); e.set_value(2, args);
@@ -737,10 +741,11 @@ void encode_moe_verify_routed(Enc& e, const MoeDecodeArgs& a, const Buffer& uniq
         // Dispatch B (concurrent, disjoint h rows): nu>=2 dedup path (NR=1, rsg=8 -> 8 rows/TG)
         const int nrM = 1, rsgM = 8, rptM = nrM * rsgM;
         args.tiles = (kExpertInter + rptM - 1) / rptM;
-        void* pM = (ti >= 0 && ti < 48) ? pso_guruM[ti] : nullptr;
+        void** pso_uM_cache = use_um8 ? pso_guruM8 : pso_guruM;
+        void* pM = (ti >= 0 && ti < 48) ? pso_uM_cache[ti] : nullptr;
         if (!pM) {
-          pM = quant_pipeline(a.t_gate_up, std::string("q_moe_gu_t_r_uM_") + r_gu + "_r1");
-          if (ti >= 0 && ti < 48) pso_guruM[ti] = pM;
+          pM = quant_pipeline(a.t_gate_up, moe_verify_um_kernel_name(a.t_gate_up, n, gu_um8_enabled));
+          if (ti >= 0 && ti < 48) pso_uM_cache[ti] = pM;
         }
         e.set_pipeline(pM);
         e.set_buffer(0, a.x); e.set_buffer(1, a.scratch); e.set_value(2, args);
