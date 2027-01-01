@@ -3772,7 +3772,7 @@ test("streaming freezes completed markdown blocks with stable DOM identity and f
   const headingNode = contentSlot.children[0];
   const paraNode = contentSlot.children[1];
   const tailNode = contentSlot.querySelector(".slot-content-tail");
-  assert.equal(headingNode.tagName, "H1");
+  assert.equal(headingNode.tagName, "H3");
   assert.equal(paraNode.tagName, "P");
   assert.ok(tailNode, "Expected .slot-content-tail during live streaming");
 
@@ -3820,7 +3820,7 @@ test("incremental streaming resets cleanly on prefix rewrite or content clear", 
 
   a.content = "# Original\nBody\n\nTail";
   h.api.patchActiveMessage();
-  assert.equal(contentSlot.children[0].tagName, "H1");
+  assert.equal(contentSlot.children[0].tagName, "H3");
 
   // Non-monotonic prefix replacement must reset committed blocks and re-render accurately.
   a.content = "## Replaced\nNew body";
