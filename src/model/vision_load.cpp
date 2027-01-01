@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <exception>
 #include <limits>
 #include <memory>
+#include <new>
 #include <thread>
 
 namespace ms::ds41 {
@@ -223,8 +225,25 @@ bool load_vision_tensors_parallel(const std::vector<VisionTensorLoadDesc>& descs
   const size_t n_threads = std::min(chunks.size(), std::max<size_t>(1, pool_cap));
 
   constexpr size_t kNoFail = std::numeric_limits<size_t>::max();
+
+  // Pre-allocate one reusable uninitialized scratch buffer per worker on the main thread before
+  // spawning any threads. Allocation failure is reported cleanly instead of throwing inside a
+  // std::thread (which would call std::terminate).
+  std::vector<std::unique_ptr<uint8_t[]>> scratches(n_threads);
+  if (max_scratch_bytes > 0) {
+    for (size_t t = 0; t < n_threads; ++t) {
+      scratches[t].reset(new (std::nothrow) uint8_t[max_scratch_bytes]);
+      if (!scratches[t]) {
+        if (err) *err = "mmproj worker scratch allocation failed";
+        return false;
+      }
+    }
+  }
+
   std::atomic<size_t> next_chunk{0};
   std::atomic<size_t> first_fail_desc{kNoFail};
+  std::atomic<bool> abort{false};
+  std::atomic<bool> worker_exception{false};
 
   auto record_fail = [&](size_t desc_idx) {
     size_t cur = first_fail_desc.load(std::memory_order_relaxed);
@@ -233,61 +252,93 @@ bool load_vision_tensors_parallel(const std::vector<VisionTensorLoadDesc>& descs
     }
   };
 
-  auto worker = [&]() {
-    // Reused uninitialized per-worker scratch buffer (no zero-fill overhead).
-    std::unique_ptr<uint8_t[]> scratch;
-    if (max_scratch_bytes > 0) {
-      scratch.reset(new uint8_t[max_scratch_bytes]);
-    }
-    while (true) {
-      if (first_fail_desc.load(std::memory_order_relaxed) != kNoFail) break;
-      const size_t ci = next_chunk.fetch_add(1, std::memory_order_relaxed);
-      if (ci >= chunks.size()) break;
+  auto worker = [&](size_t worker_idx) {
+    uint8_t* scratch = scratches[worker_idx].get();
+    size_t current_desc = kNoFail;
+    try {
+      while (!abort.load(std::memory_order_relaxed)) {
+        if (first_fail_desc.load(std::memory_order_relaxed) != kNoFail) break;
+        const size_t ci = next_chunk.fetch_add(1, std::memory_order_relaxed);
+        if (ci >= chunks.size()) break;
 
-      const LoadChunk& c = chunks[ci];
-      const VisionTensorLoadDesc& d = descs[c.desc_idx];
-      void* read_dst = c.needs_scratch ? static_cast<void*>(scratch.get()) : c.dst;
-      if (pread_full(d.fd, read_dst, c.src_bytes, c.file_off) != static_cast<long long>(c.src_bytes)) {
-        record_fail(c.desc_idx);
-        break;
-      }
-
-      if (!c.needs_scratch) continue;
-
-      if (d.target == VisionTargetFormat::BF16) {
-        auto* out = static_cast<uint16_t*>(c.dst);
-        if (d.type == GType::Q8_0) {
-          convert_q8_0_to_bf16(scratch.get(), out, c.count);
-        } else if (d.type == GType::F16) {
-          convert_f16_to_bf16(reinterpret_cast<const uint16_t*>(scratch.get()), out, c.count);
-        } else {
-          convert_f32_to_bf16(reinterpret_cast<const float*>(scratch.get()), out, c.count);
+        const LoadChunk& c = chunks[ci];
+        const VisionTensorLoadDesc& d = descs[c.desc_idx];
+        current_desc = c.desc_idx;
+        void* read_dst = c.needs_scratch ? static_cast<void*>(scratch) : c.dst;
+        if (pread_full(d.fd, read_dst, c.src_bytes, c.file_off) != static_cast<long long>(c.src_bytes)) {
+          record_fail(c.desc_idx);
+          break;
         }
-      } else {
-        auto* out = static_cast<float*>(c.dst);
-        if (d.type == GType::BF16) {
-          convert_bf16_to_f32(reinterpret_cast<const uint16_t*>(scratch.get()), out, c.count);
-        } else {
-          convert_f16_to_f32(reinterpret_cast<const uint16_t*>(scratch.get()), out, c.count);
+
+        if (!c.needs_scratch) {
+          current_desc = kNoFail;
+          continue;
         }
+
+        if (d.target == VisionTargetFormat::BF16) {
+          auto* out = static_cast<uint16_t*>(c.dst);
+          if (d.type == GType::Q8_0) {
+            convert_q8_0_to_bf16(scratch, out, c.count);
+          } else if (d.type == GType::F16) {
+            convert_f16_to_bf16(reinterpret_cast<const uint16_t*>(scratch), out, c.count);
+          } else {
+            convert_f32_to_bf16(reinterpret_cast<const float*>(scratch), out, c.count);
+          }
+        } else {
+          auto* out = static_cast<float*>(c.dst);
+          if (d.type == GType::BF16) {
+            convert_bf16_to_f32(reinterpret_cast<const uint16_t*>(scratch), out, c.count);
+          } else {
+            convert_f16_to_f32(reinterpret_cast<const uint16_t*>(scratch), out, c.count);
+          }
+        }
+        current_desc = kNoFail;
       }
+    } catch (...) {
+      // Defensive: no worker path is expected to throw, but never let an exception escape a
+      // std::thread entry point (that would call std::terminate).
+      worker_exception.store(true, std::memory_order_relaxed);
+      if (current_desc != kNoFail) record_fail(current_desc);
+      abort.store(true, std::memory_order_relaxed);
     }
   };
 
   if (n_threads == 1) {
-    worker();
+    worker(0);
   } else {
     std::vector<std::thread> threads;
     threads.reserve(n_threads);
-    for (size_t t = 0; t < n_threads; ++t) {
-      threads.emplace_back(worker);
+    auto join_started = [&]() {
+      for (auto& th : threads) {
+        if (th.joinable()) th.join();
+      }
+    };
+    try {
+      for (size_t t = 0; t < n_threads; ++t) {
+        threads.emplace_back(worker, t);
+      }
+    } catch (const std::exception& e) {
+      abort.store(true, std::memory_order_relaxed);
+      join_started();
+      if (err) *err = std::string("mmproj failed to start worker thread: ") + e.what();
+      return false;
+    } catch (...) {
+      abort.store(true, std::memory_order_relaxed);
+      join_started();
+      if (err) *err = "mmproj failed to start worker thread";
+      return false;
     }
-    for (auto& th : threads) {
-      th.join();
-    }
+    join_started();
   }
 
   const size_t failed = first_fail_desc.load(std::memory_order_relaxed);
+  if (worker_exception.load(std::memory_order_relaxed)) {
+    if (err) {
+      *err = (failed != kNoFail) ? "mmproj conversion failed on " + descs[failed].name
+                                 : std::string("mmproj vision loader worker failed");
+    }
+    return false;
+  }
   if (failed != kNoFail) {
     if (err) *err = "mmproj read failed on " + descs[failed].name;
     return false;

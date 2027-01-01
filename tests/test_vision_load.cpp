@@ -5,18 +5,23 @@
 //   4. Multi-chunk boundary parity (Q8_0, F16, BF16, F32) across 1-thread and multi-thread runs
 //   5. Error propagation: missing tensor, size mismatch, unsupported GType, unaligned Q8_0, and deterministic
 //      earliest-tensor failure reporting on truncated GGUF files
+//   6. Allocation-failure safety: scratch buffer allocation failure returns an error cleanly (including the
+//      nothrow new path) without throwing from worker threads or corrupting destinations
 #include "model/vision_load.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -24,6 +29,33 @@
 
 using namespace ms;
 using namespace ms::ds41;
+
+namespace {
+// Fault injection for allocation-failure tests: while armed, allocations >= this many bytes throw
+// std::bad_alloc (and return nullptr from the std::nothrow overloads).
+std::atomic<size_t> g_fail_alloc_min_bytes{std::numeric_limits<size_t>::max()};
+}  // namespace
+
+void* operator new(std::size_t n) {
+  if (n >= g_fail_alloc_min_bytes.load(std::memory_order_relaxed)) throw std::bad_alloc();
+  void* p = std::malloc(n ? n : 1);
+  if (!p) throw std::bad_alloc();
+  return p;
+}
+void* operator new[](std::size_t n) { return ::operator new(n); }
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
+  if (n >= g_fail_alloc_min_bytes.load(std::memory_order_relaxed)) return nullptr;
+  return std::malloc(n ? n : 1);
+}
+void* operator new[](std::size_t n, const std::nothrow_t&) noexcept {
+  return ::operator new(n, std::nothrow);
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { std::free(p); }
 
 #define CHECK(cond)                                                                      \
   do {                                                                                   \
@@ -427,6 +459,76 @@ void test_error_propagation() {
   printf("test_vision_load: error propagation (missing/mismatch/type/align/truncated) OK\n");
 }
 
+void test_allocation_failure_safety() {
+  // Empty descriptor list is a no-op success.
+  {
+    std::string err = "unchanged";
+    CHECK(load_vision_tensors_parallel({}, &err, 4));
+    CHECK(err == "unchanged");
+
+    // Null destination with nonzero elements is rejected before any thread is spawned.
+    VisionTensorLoadDesc null_dst{
+        VisionTargetFormat::BF16, -1, 0, 1024, GType::F16, nullptr, "v.null_dst"};
+    err.clear();
+    CHECK(!load_vision_tensors_parallel({null_dst}, &err, 4));
+    CHECK(err == "mmproj null destination buffer on v.null_dst");
+
+    // Zero-element descriptor is skipped even with a null destination.
+    VisionTensorLoadDesc zero_desc{
+        VisionTargetFormat::BF16, -1, 0, 0, GType::F16, nullptr, "v.zero"};
+    err.clear();
+    CHECK(load_vision_tensors_parallel({zero_desc}, &err, 4));
+    CHECK(err.empty());
+  }
+
+  // Two F16 -> BF16 tensors of 1024 elements each -> 2 chunks, 2 workers, 2048-byte scratch per worker.
+  constexpr size_t kElems = 1024;
+  constexpr size_t kBytes = kElems * 2;
+  std::vector<uint16_t> raw16(2 * kElems);
+  std::vector<uint16_t> ref(2 * kElems);
+  for (size_t i = 0; i < raw16.size(); ++i) {
+    raw16[i] = static_cast<uint16_t>((i * 7919u) & 0xFFFFu);
+    const float f = f16_to_f32(raw16[i]);
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) <= 0x7F800000u) u += 0x7FFFu + ((u >> 16) & 1u);
+    ref[i] = static_cast<uint16_t>(u >> 16);
+  }
+  const std::string path = write_temp_raw(raw16.data(), raw16.size() * 2);
+  int fd = open(path.c_str(), O_RDONLY);
+  CHECK(fd >= 0);
+
+  for (size_t threads : {size_t{1}, size_t{4}}) {
+    std::vector<uint16_t> dst0(kElems, 0xAAAAu);
+    std::vector<uint16_t> dst1(kElems, 0xAAAAu);
+    std::vector<VisionTensorLoadDesc> descs = {
+        {VisionTargetFormat::BF16, fd, 0, kElems, GType::F16, dst0.data(), "v.alloc0"},
+        {VisionTargetFormat::BF16, fd, kBytes, kElems, GType::F16, dst1.data(), "v.alloc1"},
+    };
+
+    // Arm allocation failure for the per-worker scratch buffers (>= kBytes) right before the call.
+    g_fail_alloc_min_bytes.store(kBytes, std::memory_order_relaxed);
+    std::string err;
+    const bool ok = load_vision_tensors_parallel(descs, &err, threads);
+    g_fail_alloc_min_bytes.store(std::numeric_limits<size_t>::max(), std::memory_order_relaxed);
+    CHECK(!ok);
+    CHECK(err == "mmproj worker scratch allocation failed");
+    // Failure happens before workers read or write any chunk.
+    for (uint16_t v : dst0) CHECK(v == 0xAAAAu);
+    for (uint16_t v : dst1) CHECK(v == 0xAAAAu);
+
+    // Without fault injection the same batch succeeds and matches the reference conversion.
+    err.clear();
+    CHECK(load_vision_tensors_parallel(descs, &err, threads) && err.empty());
+    CHECK(std::memcmp(dst0.data(), ref.data(), kBytes) == 0);
+    CHECK(std::memcmp(dst1.data(), ref.data() + kElems, kBytes) == 0);
+  }
+
+  close(fd);
+  unlink(path.c_str());
+  printf("test_vision_load: allocation-failure safety (1/4 threads, null/empty desc) OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -435,6 +537,7 @@ int main() {
   test_other_conversions();
   test_multichunk_boundaries();
   test_error_propagation();
+  test_allocation_failure_safety();
   printf("test_vision_load: ALL PASSED\n");
   return 0;
 }

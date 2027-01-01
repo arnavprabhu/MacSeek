@@ -155,6 +155,7 @@ src/model/     config.hpp      model hyperparameters and layer role helpers
                spec_drafter.hpp   zero-weight multi-tier SpecDrafter v6.2 (S4+/S3/Resync/Byte/Tri/Bi/IDF-PPM/Ident/Indent)
                telemetry.hpp/.cpp read-only telemetry structures and JSON serializers for /props and /v1/stats
                vision.hpp/.mm     optional mmproj vision encoder
+               vision_load.hpp/.cpp  portable parallel mmproj tensor loader and BF16/F16/F32, Q8_0 conversion
 src/tok/       tokenizer.*     GPT-2 byte-level BPE from GGUF vocab+merges, pre-tokenizer `joyai-llm`, special tokens
                chat.*          DeepSeek V4.1 chat formatting (hard-coded, matches the GGUF jinja template)
                json.*          ordered JSON value/parser/serializer (Python json.dumps-exact), shared with server

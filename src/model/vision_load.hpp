@@ -96,7 +96,9 @@ bool prepare_vision_tensor_desc(const Gguf& g, const std::string& name, size_t e
 // Read and convert all validated vision tensors across a bounded worker pool (up to 8 threads by default;
 // pass `max_threads > 0` to override). Skips spawning threads when chunk count <= 1 or thread count <= 1.
 // On read failure, stops claiming new chunks and returns `"mmproj read failed on " + name` for the earliest
-// failing tensor index after joining all workers.
+// failing tensor index after joining all workers. Worker scratch buffers are allocated on the calling thread
+// and worker exceptions are caught; allocation or thread-start failure returns false with an error after
+// cleanly joining any already-started workers.
 bool load_vision_tensors_parallel(const std::vector<VisionTensorLoadDesc>& descs,
                                   std::string* err = nullptr,
                                   size_t max_threads = 0);
