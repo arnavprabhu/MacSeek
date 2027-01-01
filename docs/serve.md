@@ -39,6 +39,12 @@
   last `<｜Assistant｜>`). For multimodal conversations, prefix/checkpoint reuse is image-aware (`hist_imgs_` /
   `ckpt_imgs_`): cached state is reused only when every image span in the prefix matches in start offset, token count,
   and content hash (and never splits an image span).
+- Disk prefix snapshots (`MACSEEK_PREFIX_CACHE=1` default): text-only requests persist the cut-point `.state` and a
+  checksummed `.ids` token file in a private `0700` cache directory (`$HOME/Library/Caches/MacSeek/prefix`, snapshot
+  files `0600`) so restarts and conversation switches can skip prefill. Snapshots are bound to the model config, GGUF
+  file set (path/size/mtime), and tokenizer fingerprint; files are written with `O_NOFOLLOW` via atomic temp + rename,
+  serialized with an advisory `flock`, and pruned LRU by `MACSEEK_PREFIX_CACHE_MAX_ENTRIES` / `_MAX_MB`. Multimodal
+  requests skip disk snapshots, and no shared `/tmp` fallback is used when `HOME` is unset.
 - One model process at a time (tools/modellock.sh); stop it with Ctrl+C before running benchmarks.
 
 ## Token counting (`POST /v1/tokenize` and `POST /tokenize`)
