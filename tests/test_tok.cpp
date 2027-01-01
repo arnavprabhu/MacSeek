@@ -379,6 +379,121 @@ static void test_json() {
     CHECK_EQ(v.str(), std::string("😀"));
   }
 
+  // SWAR + lookup-table string scanning & dump_string span-copy edge cases
+  {
+    // 1. Plain strings across 8-byte word boundaries (lengths 0..33)
+    for (size_t len = 0; len <= 33; ++len) {
+      std::string raw(len, 'a');
+      for (size_t i = 0; i < len; ++i) raw[i] = static_cast<char>(' ' + (i % 90));
+      // avoid '"' and '\\' in plain test
+      for (char& ch : raw) {
+        if (ch == '"' || ch == '\\') ch = '_';
+      }
+      std::string quoted = "\"" + raw + "\"";
+      CHECK(json::parse(quoted, v, &err));
+      CHECK_EQ(v.str(), raw);
+      CHECK_EQ(v.dump(), quoted);
+    }
+
+    // 2. Special bytes ('"', '\\', control chars) at every offset 0..16 within aligned/unaligned 8-byte words
+    for (size_t pos = 0; pos <= 16; ++pos) {
+      std::string prefix(pos, 'x');
+      std::string suffix(17 - pos, 'y');
+
+      // Quote escape and round-trip
+      {
+        std::string raw = prefix + "\"" + suffix;
+        std::string dumped = json::Value(raw).dump();
+        CHECK_EQ(dumped, "\"" + prefix + "\\\"" + suffix + "\"");
+        CHECK(json::parse(dumped, v, &err));
+        CHECK_EQ(v.str(), raw);
+      }
+      // Backslash escape and round-trip
+      {
+        std::string raw = prefix + "\\" + suffix;
+        std::string dumped = json::Value(raw).dump();
+        CHECK_EQ(dumped, "\"" + prefix + "\\\\" + suffix + "\"");
+        CHECK(json::parse(dumped, v, &err));
+        CHECK_EQ(v.str(), raw);
+      }
+      // Unescaped control byte rejected at exact byte offset (opening '"' is at offset 0, so control byte is at pos + 1)
+      {
+        std::string bad = "\"" + prefix + std::string(1, '\x07') + suffix + "\"";
+        err.clear();
+        CHECK(!json::parse(bad, v, &err));
+        CHECK(err.find("at offset " + std::to_string(pos + 1)) != std::string::npos);
+      }
+    }
+
+    // 3. Exhaustive control bytes 0x00..0x1F: rejected unescaped, escaped via hex/short table, round-trip clean
+    for (int c = 0; c < 0x20; ++c) {
+      std::string bad = std::string("\"0123456789") + static_cast<char>(c) + "abcdef\"";
+      err.clear();
+      CHECK(!json::parse(bad, v, &err));
+      CHECK(err.find("at offset 11") != std::string::npos);
+
+      std::string raw = std::string("prefix_01234567_") + static_cast<char>(c) + "_suffix_89abcdef";
+      std::string dumped = json::Value(raw).dump();
+      if (c == '\b') CHECK(dumped.find("\\b") != std::string::npos);
+      else if (c == '\f') CHECK(dumped.find("\\f") != std::string::npos);
+      else if (c == '\n') CHECK(dumped.find("\\n") != std::string::npos);
+      else if (c == '\r') CHECK(dumped.find("\\r") != std::string::npos);
+      else if (c == '\t') CHECK(dumped.find("\\t") != std::string::npos);
+      else {
+        char expected[8];
+        snprintf(expected, sizeof(expected), "\\u%04x", c);
+        CHECK(dumped.find(expected) != std::string::npos);
+      }
+      CHECK(json::parse(dumped, v, &err));
+      CHECK_EQ(v.str(), raw);
+    }
+
+    // 4. Multi-byte UTF-8 (>= 0x80, including 0x80..0x9F and 0xA0..0xFF bytes) across 8-byte boundaries
+    {
+      const std::string utf8 =
+          "é"            // C3 A9
+          "€"            // E2 82 AC (contains 0x82 in 0x80..0x9F)
+          "日本語テスト"  // 3-byte CJK
+          "😀🚀𐍈"       // 4-byte supplementary plane (contains 0x80..0x9F and 0xF0)
+          "ÿ"            // C3 BF (contains 0xBF)
+          "ascii_tail_0123456789";
+      for (size_t pad = 0; pad < 8; ++pad) {
+        std::string s = std::string(pad, 'z') + utf8 + "\n" + utf8;
+        std::string dumped = json::Value(s).dump();
+        CHECK(json::parse(dumped, v, &err));
+        CHECK_EQ(v.str(), s);
+        CHECK_EQ(v.dump(), dumped);
+      }
+    }
+
+    // 5. Lone surrogates after long SWAR-scanned prefix
+    {
+      std::string long_prefix(25, 'a');
+      CHECK(!json::parse("\"" + long_prefix + "\\ud800\"", v, &err));
+      CHECK(!json::parse("\"" + long_prefix + "\\udc00\"", v, &err));
+      CHECK(!json::parse("\"" + long_prefix + "\\ud800\\u0041\"", v, &err));
+      CHECK(json::parse("\"" + long_prefix + "\\ud83d\\ude00" + long_prefix + "\"", v, &err));
+      CHECK_EQ(v.str(), long_prefix + "😀" + long_prefix);
+    }
+
+    // 6. dump_string on empty vs non-empty output buffers & empty/nested containers in Value::dump
+    {
+      std::string buf;
+      json::dump_string(buf, "hello\tworld");
+      CHECK_EQ(buf, std::string("\"hello\\tworld\""));
+      buf += ", ";
+      json::dump_string(buf, "second\n\"line\"\\end");
+      CHECK_EQ(buf, std::string("\"hello\\tworld\", \"second\\n\\\"line\\\"\\\\end\""));
+
+      CHECK_EQ(json::Value::array().dump(), std::string("[]"));
+      CHECK_EQ(json::Value::object().dump(), std::string("{}"));
+      std::string deep(128, '[');
+      deep.append(128, ']');
+      CHECK(json::parse(deep, v, &err));
+      CHECK_EQ(v.dump(), deep);
+    }
+  }
+
   // Strict RFC 8259 numbers: reject leading zeros, trailing decimal, empty exponent, NaN/Infinity by default
   {
     CHECK(!json::parse("01", v, &err));
@@ -1113,6 +1228,196 @@ static void test_chat_move_and_alloc() {
       fprintf(stderr, "  unexpectedly large allocation during move format_request: %zu bytes\n", alloc_bytes);
     }
     CHECK(alloc_bytes < (1u << 20));
+  }
+}
+
+static void test_chat_image_and_sort_hardening() {
+  auto count_img_tokens = [](std::string_view s) {
+    const std::string_view tok = "<｜deepseek_image｜>";
+    size_t count = 0, pos = 0;
+    while ((pos = s.find(tok, pos)) != std::string_view::npos) {
+      count++;
+      pos += tok.size();
+    }
+    return count;
+  };
+
+  auto check_reject_both = [&](const std::string& js) {
+    json::Value r1, r2;
+    CHECK(json::parse(js, r1));
+    CHECK(json::parse(js, r2));
+    std::string o1 = "stale_out_1", o2 = "stale_out_2", e1, e2;
+    std::vector<json::Value> i1 = {json::Value("stale_img_1")};
+    std::vector<json::Value> i2 = {json::Value("stale_img_2")};
+    CHECK(!chat::format_request(r1, o1, &e1, nullptr, &i1));
+    CHECK(!chat::format_request(std::move(r2), o2, &e2, nullptr, &i2));
+    CHECK(!e1.empty() && e1 == e2);
+    CHECK(o1.empty() && o2.empty());
+    CHECK(i1.empty() && i2.empty());
+    // Also check images_out == nullptr overload clears out on failure
+    json::Value r3;
+    CHECK(json::parse(js, r3));
+    std::string o3 = "stale_out_3", e3;
+    CHECK(!chat::format_request(r3, o3, &e3, nullptr, nullptr));
+    CHECK(!e3.empty() && o3.empty());
+  };
+
+  // 1. Array content with <｜deepseek_image｜> alongside empty or non-empty content_blocks across all roles
+  const char* all_roles[] = {"user", "system", "assistant", "tool", "latest_reminder"};
+  for (const char* role : all_roles) {
+    const std::string r(role);
+    // Both content (array with token) and empty content_blocks
+    check_reject_both(R"({"messages":[{"role":")" + r +
+                      R"(","content":["<｜deepseek_image｜>"],"content_blocks":[]}]})");
+    // Both content (array with token) and non-empty content_blocks
+    check_reject_both(R"({"messages":[{"role":")" + r +
+                      R"(","content":[{"type":"text","text":"<｜deepseek_image｜>"}],"content_blocks":[{"type":"text","text":"ok"}]}]})");
+    // Both benign content and content_blocks (ambiguous dual fields rejected)
+    check_reject_both(R"({"messages":[{"role":")" + r +
+                      R"(","content":"ok","content_blocks":[]}]})");
+    check_reject_both(R"({"messages":[{"role":")" + r +
+                      R"(","content":"ok","content_blocks":[{"type":"text","text":"ok"}]}]})");
+  }
+
+  // Non-user array content with <｜deepseek_image｜> (without content_blocks)
+  for (const char* role : {"system", "assistant", "tool", "latest_reminder"}) {
+    const std::string r(role);
+    check_reject_both(R"({"messages":[{"role":")" + r + R"(","content":["<｜deepseek_image｜>"]}]})");
+    check_reject_both(R"({"messages":[{"role":")" + r +
+                      R"(","content":[{"type":"text","text":"<｜deepseek_image｜>"}]}]})");
+  }
+
+  // User array content with <｜deepseek_image｜> alongside null content_blocks
+  check_reject_both(
+      R"({"messages":[{"role":"user","content":["<｜deepseek_image｜>"],"content_blocks":null}]})");
+  check_reject_both(
+      R"({"messages":[{"role":"user","content":[{"type":"text","text":"<｜deepseek_image｜>"}],"content_blocks":null}]})");
+
+  // User empty array content / empty content_blocks succeeds cleanly without stale content
+  for (const char* js : {
+           R"({"thinking_mode":"chat","messages":[{"role":"user","content":[]}]})",
+           R"({"thinking_mode":"chat","messages":[{"role":"user","content_blocks":[]}]})",
+       }) {
+    json::Value r1, r2;
+    CHECK(json::parse(js, r1));
+    CHECK(json::parse(js, r2));
+    std::string o1, o2, e1, e2;
+    std::vector<json::Value> i1, i2;
+    CHECK(chat::format_request(r1, o1, &e1, nullptr, &i1));
+    CHECK(chat::format_request(std::move(r2), o2, &e2, nullptr, &i2));
+    CHECK(o1 == o2);
+    CHECK(i1.empty() && i2.empty());
+    CHECK_EQ(count_img_tokens(o1), (size_t)0);
+  }
+
+  // 2. Nested tool_result images (depth >= 2): no ghost images extracted, 0 placeholders rendered
+  {
+    const char* nested_cases[] = {
+        R"({"thinking_mode":"chat","messages":[{"role":"user","content_blocks":[)"
+        R"({"type":"tool_result","content":[{"type":"tool_result","content":[)"
+        R"({"type":"image","data":"GHOST1"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]}]}]})",
+        R"({"thinking_mode":"chat","messages":[{"role":"tool","tool_call_id":"c1","content":[)"
+        R"({"type":"tool_result","content":[{"type":"image","data":"GHOST2"}]}]}]})",
+    };
+    for (const char* js : nested_cases) {
+      json::Value r1, r2;
+      CHECK(json::parse(js, r1));
+      CHECK(json::parse(js, r2));
+      std::string o1, o2, e1, e2;
+      std::vector<json::Value> i1, i2;
+      CHECK(chat::format_request(r1, o1, &e1, nullptr, &i1));
+      CHECK(chat::format_request(std::move(r2), o2, &e2, nullptr, &i2));
+      CHECK(o1 == o2);
+      CHECK(i1.empty() && i2.empty());
+      CHECK_EQ(count_img_tokens(o1), (size_t)0);
+      CHECK(o1.find("[Unsupported tool_result]") != std::string::npos);
+    }
+
+    // Token injection inside nested tool_result is still rejected
+    check_reject_both(
+        R"({"messages":[{"role":"user","content_blocks":[{"type":"tool_result","content":[{"type":"tool_result","content":[{"type":"text","text":"<｜deepseek_image｜>"}]}]}]}]})");
+    check_reject_both(
+        R"({"messages":[{"role":"user","content_blocks":[{"type":"tool_result","content":[{"type":"tool_result","content":[{"type":"image","data":"<｜deepseek_image｜>"}]}]}]}]})");
+  }
+
+  // 3. Non-user content_blocks with images or <｜deepseek_image｜> rejected
+  for (const char* role : {"system", "assistant", "latest_reminder"}) {
+    const std::string r(role);
+    check_reject_both(R"({"messages":[{"role":")" + r +
+                      R"(","content_blocks":[{"type":"image","data":"AAAA"}]}]})");
+    check_reject_both(R"({"messages":[{"role":")" + r +
+                      R"(","content_blocks":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]})");
+    check_reject_both(R"({"messages":[{"role":")" + r +
+                      R"(","content_blocks":[{"type":"tool_result","content":[{"type":"image","data":"AAAA"}]}]}]})");
+    check_reject_both(R"({"messages":[{"role":")" + r +
+                      R"(","content_blocks":[{"type":"text","text":"<｜deepseek_image｜>"}]}]})");
+  }
+
+  // 4. Unknown roles (including before last_user with drop_thinking=true) rejected early
+  check_reject_both(
+      R"({"thinking_mode":"thinking","drop_thinking":true,"messages":[)"
+      R"({"role":"ghost","content_blocks":[{"type":"image","data":"AAAA"}]},)"
+      R"({"role":"user","content":"hi"}]})");
+  check_reject_both(
+      R"({"thinking_mode":"thinking","drop_thinking":true,"messages":[)"
+      R"({"role":"direct_search_results","content":"x"},)"
+      R"({"role":"user","content":"hi"}]})");
+  check_reject_both(
+      R"({"thinking_mode":"thinking","drop_thinking":true,"messages":[)"
+      R"({"content":"missing_role"},{"role":"user","content":"hi"}]})");
+
+  // 5. Placeholder-count parity with both images_out == nullptr and images_out != nullptr
+  {
+    const std::string js =
+        R"({"thinking_mode":"chat","messages":[{"role":"user","content":[)"
+        R"({"type":"text","text":"one"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},)"
+        R"({"type":"text","text":"two"},{"type":"image","data":"BBBB"}]}]})";
+    json::Value r1, r2;
+    CHECK(json::parse(js, r1));
+    CHECK(json::parse(js, r2));
+    std::string o_with, o_null, e1, e2;
+    std::vector<json::Value> imgs;
+    CHECK(chat::format_request(r1, o_with, &e1, nullptr, &imgs));
+    CHECK(chat::format_request(std::move(r2), o_null, &e2, nullptr, nullptr));
+    CHECK(o_with == o_null);
+    CHECK_EQ(imgs.size(), (size_t)2);
+    CHECK_EQ(count_img_tokens(o_with), (size_t)2);
+  }
+
+  // 6. Seeded sort_tool_results produces identical deterministic ordering across repeated calls
+  {
+    const std::string js =
+        R"({"thinking_mode":"chat","messages":[)"
+        R"({"role":"assistant","content":"","tool_calls":[)"
+        R"({"id":"k_dup","type":"function","function":{"name":"f","arguments":"{}"}},)"
+        R"({"id":"k_a","type":"function","function":{"name":"f","arguments":"{}"}},)"
+        R"({"id":42,"type":"function","function":{"name":"f","arguments":"{}"}},)"
+        R"({"id":"k_b","type":"function","function":{"name":"f","arguments":"{}"}},)"
+        R"({"id":"k_dup","type":"function","function":{"name":"f","arguments":"{}"}}]},)"
+        R"({"role":"tool","tool_call_id":"k_dup","content":"R_DUP"},)"
+        R"({"role":"tool","tool_call_id":"k_unk1","content":"R_UNK1"},)"
+        R"({"role":"tool","tool_call_id":"k_b","content":"R_B"},)"
+        R"({"role":"tool","tool_call_id":42,"content":"R_42"},)"
+        R"({"role":"tool","tool_call_id":"k_unk2","content":"R_UNK2"},)"
+        R"({"role":"tool","tool_call_id":"k_a","content":"R_A"}]})";
+    std::string first_out;
+    for (int round = 0; round < 5; round++) {
+      json::Value req;
+      CHECK(json::parse(js, req));
+      std::string out, err;
+      CHECK(chat::format_request(std::move(req), out, &err));
+      if (round == 0) first_out = out;
+      else CHECK(out == first_out);
+      size_t p_u1 = out.find("R_UNK1");
+      size_t p_u2 = out.find("R_UNK2");
+      size_t p_a = out.find("R_A");
+      size_t p_42 = out.find("R_42");
+      size_t p_b = out.find("R_B");
+      size_t p_dup = out.find("R_DUP");
+      CHECK(p_u1 != std::string::npos && p_u2 != std::string::npos && p_a != std::string::npos &&
+            p_42 != std::string::npos && p_b != std::string::npos && p_dup != std::string::npos);
+      CHECK(p_u1 < p_u2 && p_u2 < p_a && p_a < p_42 && p_42 < p_b && p_b < p_dup);
+    }
   }
 }
 
@@ -3376,17 +3681,151 @@ static void test_tokenizer_special_id_bounds() {
   }
 }
 
+static void test_tokenizer_token_table_and_merges() {
+  // 1. Default-constructed (uninitialized) Tokenizer: find_token() returns -1 safely
+  {
+    tok::Tokenizer empty_tk;
+    CHECK_EQ(empty_tk.find_token("a"), -1);
+    CHECK_EQ(empty_tk.find_token(""), -1);
+    CHECK_EQ(empty_tk.find_token("<think>"), -1);
+  }
+
+  // 2. Zero-token vocab fails cleanly and find_token() stays safe
+  {
+    tok::VocabData vd;
+    vd.model = "gpt2";
+    vd.pre = "joyai-llm";
+    tok::Tokenizer tk;
+    std::string err;
+    CHECK(!tk.init(std::move(vd), &err));
+    CHECK(err.find("byte token") != std::string::npos);
+    CHECK_EQ(tk.find_token("a"), -1);
+    CHECK_EQ(tk.find_token(""), -1);
+  }
+
+  const tok::VocabData base = make_test_vocab();
+
+  // 3. Duplicate tokens preserve first-wins for find_token() and merges, plus long (>64B) merge buffer growth
+  {
+    tok::VocabData vd = base;
+    int32_t id_ab_first = (int32_t)vd.tokens.size();
+    vd.tokens.push_back("ab");
+    vd.types.push_back(tok::kTokNormal);
+    vd.tokens.push_back("ab");  // duplicate
+    vd.types.push_back(tok::kTokNormal);
+    vd.tokens.push_back("a");   // duplicate of byte token 'a'
+    vd.types.push_back(tok::kTokNormal);
+    vd.tokens.push_back("b");   // duplicate of byte token 'b'
+    vd.types.push_back(tok::kTokNormal);
+
+    // Long merge (> 64 bytes) to exercise scratch buffer growth
+    std::string long_a(40, 'x');
+    std::string long_b(40, 'y');
+    std::string long_ab = long_a + long_b;
+    vd.tokens.push_back(long_a);
+    vd.types.push_back(tok::kTokNormal);
+    vd.tokens.push_back(long_b);
+    vd.types.push_back(tok::kTokNormal);
+    int32_t id_long_ab = (int32_t)vd.tokens.size();
+    vd.tokens.push_back(long_ab);
+    vd.types.push_back(tok::kTokNormal);
+
+    vd.merges.push_back("a b");
+    vd.merges.push_back(long_a + " " + long_b);
+
+    tok::Tokenizer tk;
+    std::string err;
+    CHECK(tk.init(std::move(vd), &err));
+    CHECK_EQ(tk.find_token("ab"), id_ab_first);
+    CHECK_EQ(tk.find_token("a"), (int32_t)'a');
+    CHECK_EQ(tk.find_token("b"), (int32_t)'b');
+    CHECK_EQ(tk.find_token(long_ab), id_long_ab);
+
+    // Merge uses first-wins IDs for a, b, and ab
+    auto ids = tk.encode("ab");
+    CHECK_EQ(ids.size(), (size_t)1);
+    CHECK_EQ(ids[0], id_ab_first);
+
+    // find_token() misses
+    CHECK_EQ(tk.find_token("nonexistent_token"), -1);
+    CHECK_EQ(tk.find_token(""), -1);
+    CHECK_EQ(tk.find_token("abc"), -1);
+    CHECK_EQ(tk.find_token("<think"), -1);
+  }
+
+  // 4. Missing byte token fails init()
+  {
+    tok::VocabData vd = base;
+    vd.tokens[(size_t)'z'] = "replaced_z";
+    tok::Tokenizer tk;
+    std::string err;
+    CHECK(!tk.init(std::move(vd), &err));
+    CHECK(err.find("byte token") != std::string::npos);
+  }
+
+  // 5. Malformed and missing merges report exact bad count
+  {
+    tok::VocabData vd = base;
+    vd.tokens.push_back("ab");
+    vd.types.push_back(tok::kTokNormal);
+    vd.merges = {
+        "a b",            // valid
+        "nospace",        // bad #1: no space
+        " leadingspace",  // bad #2: space only at index 0 (find(' ', 1) == npos)
+        "missing_a b",    // bad #3: left token missing
+        "a missing_b",    // bad #4: right token missing
+        "a c",            // bad #5: merged token "ac" missing
+    };
+    tok::Tokenizer tk;
+    std::string err;
+    CHECK(!tk.init(std::move(vd), &err));
+    CHECK(err.find("5 merges reference tokens missing") != std::string::npos);
+  }
+
+  // 6. Re-initializing an existing Tokenizer resets TokenTable cleanly (including on failed re-init)
+  {
+    tok::Tokenizer tk;
+    std::string err;
+
+    tok::VocabData v1 = base;
+    int32_t id_v1 = (int32_t)v1.tokens.size();
+    v1.tokens.push_back("only_in_v1");
+    v1.types.push_back(tok::kTokNormal);
+    CHECK(tk.init(std::move(v1), &err));
+    CHECK_EQ(tk.find_token("only_in_v1"), id_v1);
+    CHECK_EQ(tk.find_token("only_in_v2"), -1);
+
+    tok::VocabData v2 = base;
+    int32_t id_v2 = (int32_t)v2.tokens.size();
+    v2.tokens.push_back("only_in_v2");
+    v2.types.push_back(tok::kTokNormal);
+    CHECK(tk.init(std::move(v2), &err));
+    CHECK_EQ(tk.find_token("only_in_v1"), -1);
+    CHECK_EQ(tk.find_token("only_in_v2"), id_v2);
+
+    // Failed re-init with empty vocab must clear stale TokenTable slots
+    tok::VocabData bad_v;
+    bad_v.model = "unsupported";
+    bad_v.pre = "joyai-llm";
+    CHECK(!tk.init(std::move(bad_v), &err));
+    CHECK_EQ(tk.find_token("only_in_v2"), -1);
+    CHECK_EQ(tk.find_token("a"), -1);
+  }
+}
+
 int main() {
   test_json();
   test_chat_vectors();
   test_chat_misc();
   test_chat_move_and_alloc();
+  test_chat_image_and_sort_hardening();
   test_server_tokenize();
   test_server_hardening();
   test_gguf_vocab_hardening();
   test_server_validation();
   test_read_gguf_vocab_synth();
   test_tokenizer_special_id_bounds();
+  test_tokenizer_token_table_and_merges();
   if (auto syn = make_synthetic_tokenizer()) {
     test_server_async_sse(*syn);
     test_synthetic_bpe_and_cache(*syn);
