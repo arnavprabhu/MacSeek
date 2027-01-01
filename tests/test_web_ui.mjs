@@ -8683,6 +8683,146 @@ test("non-final partial nodes and tool_calls nodes omit CONTINUE and show RETRY 
   assert.ok(tcOverflowErr.includes("TRIM &amp; RETRY"));
   assert.ok(tcOverflowErr.includes("RETRY AS BRANCH"));
 });
+test("SSE generate() flushes split UTF-8 bytes, normalizes CRLF, and drains a trailing frame lacking a closing blank line", async () => {
+  const h = createHarness([{ role: "user", content: "Say hello" }]);
+  const enc = new TextEncoder();
+  const frame1 = enc.encode(
+    `data: ${JSON.stringify({ choices: [{ delta: { content: "Hi 🚀" } }] })}\r\n\r\n`
+  );
+  // Split the 4-byte UTF-8 emoji sequence across two binary chunks, and omit the trailing \n\n on the final frame.
+  const emojiOffset = frame1.indexOf(0xf0);
+  assert.ok(emojiOffset > 0, "Expected 4-byte UTF-8 emoji bytes in encoded frame");
+  const partA = frame1.slice(0, emojiOffset + 2);
+  const partB = frame1.slice(emojiOffset + 2);
+  const tailNoBlankLine = enc.encode(
+    `data: ${JSON.stringify({ choices: [{ delta: { content: " done" }, finish_reason: "stop" }] })}`
+  );
+  const rawChunks = [partA, partB, tailNoBlankLine];
+
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      let i = 0;
+      return {
+        ok: true,
+        body: {
+          getReader() {
+            return {
+              async read() {
+                if (i >= rawChunks.length) return { value: undefined, done: true };
+                return { value: rawChunks[i++], done: false };
+              },
+            };
+          },
+        },
+      };
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  await h.api.generate();
+  const msg = h.api.getMsgs()[1];
+  assert.equal(msg.content, "Hi 🚀 done");
+  assert.equal(msg.meta?.finish, "stop");
+  assert.equal(msg.error, undefined);
+  assert.equal(h.log.children[1].querySelector(".slot-err").innerHTML, "");
+});
+
+test("SSE premature EOF with no output sets a.error and renders RETRY without CONTINUE", async () => {
+  const h = createHarness([{ role: "user", content: "Hello" }]);
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { role: "assistant", content: "" } }] })}\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  await h.api.generate();
+  const msg = h.api.getMsgs()[1];
+  assert.equal(msg.content, "");
+  assert.ok(typeof msg.error === "string" && msg.error.length > 0, "Premature empty EOF must set a.error");
+  assert.equal(msg.meta?.finish, undefined);
+  const errHtmlStr = h.log.children[1].querySelector(".slot-err").innerHTML;
+  assert.ok(errHtmlStr.includes('role="alert"'), "Error banner must render");
+  assert.ok(errHtmlStr.includes('data-act="retry"'), "Error banner must expose RETRY");
+  const toolsHtmlStr = h.log.children[1].querySelector(".slot-tools").innerHTML;
+  assert.equal(toolsHtmlStr.includes('data-act="continue"'), false, "Empty failed turn must not expose CONTINUE");
+});
+
+test("SSE premature EOF with partial output preserves text, sets finish=interrupted, and exposes RETRY and CONTINUE", async () => {
+  const h = createHarness([{ role: "user", content: "Write a story" }]);
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { role: "assistant", content: "" } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Once upon a " } }] })}\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  await h.api.generate();
+  const msg = h.api.getMsgs()[1];
+  assert.equal(msg.content, "Once upon a ");
+  assert.equal(msg.meta?.finish, "interrupted");
+  assert.ok(typeof msg.error === "string" && msg.error.length > 0, "Premature partial EOF must set a.error");
+  const metaHtmlStr = h.log.children[1].querySelector(".slot-meta").innerHTML;
+  assert.ok(metaHtmlStr.includes("FINISH <b>INTERRUPTED</b>"), "Meta bar must show FINISH INTERRUPTED badge");
+  const errHtmlStr = h.log.children[1].querySelector(".slot-err").innerHTML;
+  assert.ok(errHtmlStr.includes('data-act="retry"'), "Error banner must expose RETRY");
+  const toolsHtmlStr = h.log.children[1].querySelector(".slot-tools").innerHTML;
+  assert.ok(toolsHtmlStr.includes('data-act="continue"'), "Interrupted partial turn must expose CONTINUE");
+});
+
+test("SSE [DONE]-only empty stream surfaces an error alert while minimal [DONE] streams with output succeed and continueNode preserves prevFinish", async () => {
+  // 1) [DONE]-only empty stream (no output, no finish_reason) -> error alert with RETRY
+  const h1 = createHarness([{ role: "user", content: "Ping" }]);
+  h1.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([`data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h1.api.generate();
+  const emptyDoneMsg = h1.api.getMsgs()[1];
+  assert.ok(typeof emptyDoneMsg.error === "string" && emptyDoneMsg.error.length > 0, "[DONE]-only stream must set a.error");
+  assert.ok(h1.log.children[1].querySelector(".slot-err").innerHTML.includes('data-act="retry"'));
+
+  // 2) Minimal OpenAI-compatible stream: content delta + [DONE] without finish_reason -> succeeds cleanly
+  const h2 = createHarness([{ role: "user", content: "Ping" }]);
+  h2.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "Pong" } }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  await h2.api.generate();
+  const okDoneMsg = h2.api.getMsgs()[1];
+  assert.equal(okDoneMsg.content, "Pong");
+  assert.equal(okDoneMsg.error, undefined);
+  assert.equal(h2.log.children[1].querySelector(".slot-err").innerHTML, "");
+
+  // 3) Failed continuation on premature empty EOF preserves prior finish state
+  const h3 = createHarness([
+    { role: "user", content: "Long answer" },
+    { role: "assistant", content: "Part 1", meta: { finish: "length" } },
+  ]);
+  h3.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([`data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+  const contNode = h3.api.getMsgs()[1];
+  await h3.api.generate({ continueNode: contNode });
+  assert.equal(contNode.content, "Part 1");
+  assert.equal(contNode.meta?.finish, "length");
+  assert.ok(typeof contNode.error === "string" && contNode.error.length > 0);
+});
 
 test("mobile .skip-link closes showsettings-mobile and focuses #input while respecting #zoom-modal and desktop layout", () => {
   // Mobile: opening Settings hides .chat; activating .skip-link closes Settings and focuses #input.
