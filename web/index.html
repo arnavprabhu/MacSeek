@@ -166,6 +166,24 @@ main.nosettings .chat { border-right: none; }
 .msg-thumb:hover { outline: 2px solid var(--ink); outline-offset: -2px; }
 .msg-thumb:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .msg-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.heic-fallback {
+  width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 3px; padding: 6px; background: var(--paper); color: var(--ink); border-radius: 0;
+  text-align: center; font-variant-numeric: tabular-nums; overflow: hidden;
+}
+.heic-fallback[hidden] { display: none; }
+.heic-badge {
+  display: inline-block; background: var(--ink); color: var(--paper); border-radius: 0;
+  padding: 2px 6px; font-size: var(--fs-xs); font-weight: 700; letter-spacing: .12em;
+  text-transform: uppercase; line-height: 1.2;
+}
+.heic-dims, .heic-size {
+  font-size: var(--fs-2xs); line-height: 1.2; max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.heic-dims { color: var(--ink); }
+.heic-size { color: var(--mute); }
+.msg-thumb .heic-fallback-msg { border: var(--hair); }
 .msg .tools { display: flex; flex-wrap: wrap; align-items: stretch; gap: 10px; margin-top: 12px; }
 .msg .tool-group { display: inline-flex; flex-wrap: wrap; align-items: stretch; }
 .msg .tools button { border: var(--hair); background: var(--paper); padding: 4px 10px; min-height: max(28px, var(--target-min)); font-size: var(--fs-xs); cursor: pointer;
@@ -333,6 +351,7 @@ details.think .tbody { padding: 10px 12px; color: var(--mute); white-space: pre-
 .tile-thumb:hover { outline: 2px solid var(--ink); outline-offset: -2px; }
 .tile-thumb:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .tile-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.tile-thumb .heic-fallback-tile { padding: 18px 6px 6px; }
 .tile-rm {
   position: absolute; top: 0; right: 0; min-width: var(--target-min); min-height: var(--target-min); border: none;
   background: var(--ink); color: var(--paper); font-size: var(--fs-2xs); font-weight: 700;
@@ -449,6 +468,14 @@ form#composer.dragover { outline: 2px solid var(--ink); outline-offset: -4px; ba
   max-width: 100%; max-height: 100%; min-width: 0; min-height: 0; width: auto; height: auto; flex: 0 1 auto;
   object-fit: contain; display: block; border: var(--hair); background: var(--paper);
 }
+.zoom-body img[hidden] { display: none; }
+.zoom-body .heic-fallback-zoom {
+  width: auto; height: auto; min-width: 280px; max-width: 86vw; padding: 28px 32px; gap: 10px;
+  border: var(--hair); background: var(--paper); color: var(--ink);
+}
+.zoom-body .heic-fallback-zoom .heic-badge { font-size: var(--fs-base); padding: 4px 12px; letter-spacing: .16em; }
+.zoom-body .heic-fallback-zoom .heic-meta { font-size: var(--fs-sm); font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--ink); }
+.zoom-body .heic-fallback-zoom .heic-note { font-size: var(--fs-xs); letter-spacing: .06em; text-transform: uppercase; color: var(--mute); }
 
 /* ---------- settings & telemetry sidebar ---------- */
 aside { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
@@ -632,6 +659,9 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   .tile { width: calc(56px + var(--target-min) + 2px); }
   .tile-box { width: 100%; height: 56px; }
   .tile-thumb { width: 56px; height: 100%; }
+  .tile-thumb .heic-fallback-tile { padding: 4px; gap: 0; }
+  .tile-thumb .heic-fallback-tile .heic-dims,
+  .tile-thumb .heic-fallback-tile .heic-size { display: none; }
   .tile-meta { margin-top: 3px; line-height: 1.2; }
   .tile-meta > div:not(.tile-name) { display: none; }
   #text-attachments-bar { padding: 6px 12px; gap: 8px; }
@@ -1082,7 +1112,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
       <span id="zoom-caption"></span>
       <button id="zoom-close" type="button">CLOSE [ESC]</button>
     </div>
-    <div class="zoom-body"><img id="zoom-img" alt="Zoomed image preview"></div>
+    <div class="zoom-body"><img id="zoom-img" alt="Zoomed image preview"><div id="zoom-fallback" class="heic-fallback heic-fallback-zoom" hidden></div></div>
   </div>
 </dialog>
 <script>
@@ -1337,6 +1367,7 @@ if ($("#text-attach-notice-close")) $("#text-attach-notice-close").addEventListe
 
 // ---------- IndexedDB transcript storage ----------
 const IDB_NAME = "macseek", IDB_STORE = "transcripts", IDB_KEY = "active";
+const IDB_NODE_PREFIX = "node:", IDB_BLOB_PREFIX = "blob:", IDB_SCHEMA_VERSION = 3;
 let idbConn = null;
 let transcriptDirty = false;
 let legacyChatPresent = false;
@@ -1350,19 +1381,69 @@ function formatBytes(n) {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
+function isV3Manifest(raw) {
+  return Boolean(raw && typeof raw === "object" && !Array.isArray(raw) && raw.version === IDB_SCHEMA_VERSION && Array.isArray(raw.nodeIds));
+}
 function hasPersistedChat(raw) {
   if (Array.isArray(raw)) return raw.length > 0;
-  return Boolean(raw && typeof raw === "object" && raw.nodes && typeof raw.nodes === "object" && Object.keys(raw.nodes).length > 0);
+  if (!raw || typeof raw !== "object") return false;
+  if (isV3Manifest(raw)) return raw.nodeIds.length > 0;
+  return Boolean(raw.nodes && typeof raw.nodes === "object" && Object.keys(raw.nodes).length > 0);
 }
 const utf8Encoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
 const nodeBytesCache = new WeakMap();
 const cleanTreeSourceNodes = new WeakMap();
+let nodeMutationSeq = 0;
+const nodeMutationVersion = new WeakMap();
+let blobSeq = 0;
+const blobIdByObj = new WeakMap();
+const persistedState = {
+  initialized: false,
+  needsFullSweep: false,
+  manifest: null,
+  nodes: new Map(),
+  blobs: new Map(),
+  orphanKeys: new Set(),
+};
 
+function resetPersistedState() {
+  persistedState.initialized = false;
+  persistedState.needsFullSweep = true;
+  persistedState.manifest = null;
+  persistedState.nodes.clear();
+  persistedState.blobs.clear();
+  persistedState.orphanKeys.clear();
+}
+function arraysShallowEqual(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+function getOrAssignBlobId(obj, kind, value) {
+  if (obj && typeof obj === "object") {
+    const cached = blobIdByObj.get(obj);
+    if (cached && cached.valueRef === value) return cached.blobId;
+  }
+  let blobId;
+  do {
+    blobId = `${kind === "image" ? "img" : "att"}_${Date.now().toString(36)}_${++blobSeq}`;
+  } while (persistedState.blobs.has(blobId));
+  if (obj && typeof obj === "object") {
+    blobIdByObj.set(obj, { blobId, valueRef: value });
+  }
+  return blobId;
+}
 function utf8ByteLength(str) {
   return utf8Encoder ? utf8Encoder.encode(str).length : str.length;
 }
 function invalidateNodeBytes(node) {
-  if (node && typeof node === "object") nodeBytesCache.delete(node);
+  if (node && typeof node === "object") {
+    nodeBytesCache.delete(node);
+    nodeMutationVersion.set(node, ++nodeMutationSeq);
+  }
 }
 function measureNodePointerBytes(node) {
   return utf8ByteLength(JSON.stringify({
@@ -1538,21 +1619,518 @@ function idbPut(db, key, val) {
     }
   });
 }
+function capturePersistSnapshot(data) {
+  const sourceNodes = cleanTreeSourceNodes.get(data) || data.nodes || {};
+  const origNodes = data.nodes || {};
+  const nodeIds = Object.keys(origNodes);
+  const nodes = new Map();
+  let hasAttachmentText = false;
+  for (let i = 0; i < nodeIds.length; i++) {
+    const id = nodeIds[i];
+    const cleanNode = origNodes[id];
+    const sourceNode = sourceNodes[id] || cleanNode;
+    if (Array.isArray(cleanNode.attachments) && cleanNode.attachments.some((a) => a && typeof a.text === "string")) {
+      hasAttachmentText = true;
+    }
+    nodes.set(id, {
+      id,
+      cleanNode,
+      sourceNode,
+      parentId: cleanNode.parentId,
+      lastChildId: cleanNode.lastChildId,
+      children: Array.isArray(cleanNode.children) ? cleanNode.children.slice() : [],
+      mutationVersion: nodeMutationVersion.get(sourceNode) || 0,
+    });
+  }
+  return {
+    rootIds: Array.isArray(data.rootIds) ? data.rootIds.slice() : [],
+    activeLeafId: data.activeLeafId || null,
+    nodeIds,
+    nodes,
+    hasAttachmentText,
+  };
+}
+function buildV3NodeRecord(snap, { omitAttachments = false } = {}) {
+  const src = snap.cleanNode;
+  const record = {
+    id: snap.id,
+    parentId: snap.parentId,
+    role: src.role,
+    content: src.content,
+    children: snap.children,
+    lastChildId: snap.lastChildId,
+  };
+  const blobs = [];
+  if (Array.isArray(src.images) && src.images.length) {
+    const v3Imgs = [];
+    for (const img of src.images) {
+      if (!img || typeof img !== "object" || typeof img.dataUrl !== "string") continue;
+      const blobId = getOrAssignBlobId(img, "image", img.dataUrl);
+      blobs.push({ blobId, kind: "image", data: img.dataUrl });
+      const { dataUrl, ...meta } = img;
+      v3Imgs.push(Object.assign({}, meta, { blobId }));
+    }
+    if (v3Imgs.length) record.images = v3Imgs;
+  }
+  if (Array.isArray(src.attachments) && src.attachments.length) {
+    const v3Atts = [];
+    for (const a of src.attachments) {
+      if (!a || typeof a !== "object") continue;
+      const { text, ...meta } = a;
+      if (typeof text === "string") {
+        if (omitAttachments) {
+          v3Atts.push(Object.assign({}, meta, { textOmitted: true }));
+        } else {
+          const blobId = getOrAssignBlobId(a, "attachment", text);
+          blobs.push({ blobId, kind: "attachment", data: text });
+          v3Atts.push(Object.assign({}, meta, { blobId }));
+        }
+      } else {
+        v3Atts.push(Object.assign({}, meta));
+      }
+    }
+    if (v3Atts.length) record.attachments = v3Atts;
+  }
+  if (src.reasoning) record.reasoning = src.reasoning;
+  if (Array.isArray(src.tool_calls) && src.tool_calls.length) record.tool_calls = src.tool_calls;
+  if (typeof src.tool_call_id === "string") record.tool_call_id = src.tool_call_id;
+  if (src.meta) record.meta = src.meta;
+  if (src.error) record.error = src.error;
+  if (typeof src.errorOverflow === "boolean") record.errorOverflow = src.errorOverflow;
+  return { record, blobs };
+}
+function isNodeSnapshotClean(prev, snap, omitAttachments) {
+  if (!prev) return false;
+  if (prev.nodeRef !== snap.sourceNode) return false;
+  if (prev.mutationVersion !== snap.mutationVersion) return false;
+  if (prev.parentId !== snap.parentId) return false;
+  if (prev.lastChildId !== snap.lastChildId) return false;
+  if (!arraysShallowEqual(prev.children, snap.children)) return false;
+  if (prev.hasAttachmentText && prev.omittedAttachments !== omitAttachments) return false;
+  return true;
+}
+function computeV3PersistDelta(snapshot, { omitAttachments = false } = {}) {
+  const puts = [];
+  const deletes = [];
+  const liveKeys = new Set([IDB_KEY]);
+  const nextNodes = new Map();
+  const nextBlobs = new Map();
+  const newBlobsToPut = new Map();
+
+  for (const [id, snap] of snapshot.nodes.entries()) {
+    liveKeys.add(IDB_NODE_PREFIX + id);
+    const prev = persistedState.initialized ? persistedState.nodes.get(id) : null;
+    if (isNodeSnapshotClean(prev, snap, omitAttachments)) {
+      nextNodes.set(id, prev);
+      for (const blobId of prev.blobIds) {
+        liveKeys.add(IDB_BLOB_PREFIX + blobId);
+        const prevBlob = persistedState.blobs.get(blobId);
+        if (prevBlob) nextBlobs.set(blobId, prevBlob);
+      }
+      continue;
+    }
+    const { record, blobs } = buildV3NodeRecord(snap, { omitAttachments });
+    puts.push([IDB_NODE_PREFIX + id, record]);
+    const blobIds = new Set();
+    for (const b of blobs) {
+      blobIds.add(b.blobId);
+      liveKeys.add(IDB_BLOB_PREFIX + b.blobId);
+      nextBlobs.set(b.blobId, { kind: b.kind });
+      if (!persistedState.initialized || !persistedState.blobs.has(b.blobId)) {
+        if (!newBlobsToPut.has(b.blobId)) newBlobsToPut.set(b.blobId, { kind: b.kind, data: b.data });
+      }
+    }
+    const nodeHasAttText = Array.isArray(snap.cleanNode.attachments) && snap.cleanNode.attachments.some((a) => a && typeof a.text === "string");
+    nextNodes.set(id, {
+      nodeRef: snap.sourceNode,
+      mutationVersion: snap.mutationVersion,
+      parentId: snap.parentId,
+      lastChildId: snap.lastChildId,
+      children: snap.children,
+      hasAttachmentText: nodeHasAttText,
+      omittedAttachments: omitAttachments,
+      blobIds,
+    });
+  }
+
+  for (const [blobId, payload] of newBlobsToPut.entries()) {
+    puts.push([IDB_BLOB_PREFIX + blobId, payload]);
+  }
+
+  if (persistedState.initialized) {
+    for (const oldId of persistedState.nodes.keys()) {
+      if (!nextNodes.has(oldId)) deletes.push(IDB_NODE_PREFIX + oldId);
+    }
+    for (const oldBlobId of persistedState.blobs.keys()) {
+      if (!nextBlobs.has(oldBlobId)) deletes.push(IDB_BLOB_PREFIX + oldBlobId);
+    }
+    for (const orphanKey of persistedState.orphanKeys) {
+      if (!liveKeys.has(orphanKey)) deletes.push(orphanKey);
+    }
+  }
+
+  const manifest = {
+    version: IDB_SCHEMA_VERSION,
+    rootIds: snapshot.rootIds,
+    activeLeafId: snapshot.activeLeafId,
+    nodeIds: snapshot.nodeIds,
+  };
+  puts.push([IDB_KEY, manifest]);
+
+  return {
+    puts,
+    deletes,
+    liveKeys,
+    manifest,
+    nextNodes,
+    nextBlobs,
+    sweepUnknown: !persistedState.initialized || persistedState.needsFullSweep,
+  };
+}
+function idbWriteDelta(db, delta) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err || new Error("IndexedDB write failed"));
+    };
+    try {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      const os = tx.objectStore(IDB_STORE);
+      tx.oncomplete = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      tx.onerror = () => fail(tx.error || new Error("IndexedDB write failed"));
+      tx.onabort = () => fail(tx.error || new Error("IndexedDB write aborted"));
+
+      const issueWrites = (extraDeletes) => {
+        const deleteSet = new Set(delta.deletes);
+        if (extraDeletes) {
+          for (const k of extraDeletes) deleteSet.add(k);
+        }
+        if (typeof os.delete === "function") {
+          for (const key of deleteSet) {
+            const dreq = os.delete(key);
+            if (dreq) dreq.onerror = () => fail(dreq.error || tx.error || new Error("IndexedDB delete failed"));
+          }
+        }
+        for (const [key, val] of delta.puts) {
+          const preq = os.put(val, key);
+          if (preq) preq.onerror = () => fail(preq.error || tx.error || new Error("IndexedDB write failed"));
+        }
+      };
+
+      if (delta.sweepUnknown && typeof os.getAllKeys === "function") {
+        const kreq = os.getAllKeys();
+        kreq.onerror = () => fail(kreq.error || tx.error || new Error("IndexedDB key scan failed"));
+        kreq.onsuccess = () => {
+          const extra = [];
+          const existing = Array.isArray(kreq.result) ? kreq.result : [];
+          for (const k of existing) {
+            if (typeof k !== "string") continue;
+            if ((k.startsWith(IDB_NODE_PREFIX) || k.startsWith(IDB_BLOB_PREFIX)) && !delta.liveKeys.has(k)) {
+              extra.push(k);
+            }
+          }
+          issueWrites(extra);
+        };
+      } else {
+        issueWrites(null);
+      }
+    } catch (e) {
+      fail(e);
+    }
+  });
+}
+function commitPersistedDelta(delta) {
+  persistedState.initialized = true;
+  persistedState.needsFullSweep = false;
+  persistedState.manifest = delta.manifest;
+  persistedState.nodes = delta.nextNodes;
+  persistedState.blobs = delta.nextBlobs;
+  persistedState.orphanKeys.clear();
+}
+function idbReadV3Tree(db, manifest) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err || new Error("IndexedDB read failed"));
+    };
+    try {
+      const tx = db.transaction(IDB_STORE, "readonly");
+      const os = tx.objectStore(IDB_STORE);
+      tx.onerror = () => fail(tx.error || new Error("IndexedDB read failed"));
+      tx.onabort = () => fail(tx.error || new Error("IndexedDB read aborted"));
+
+      const seenNodeIds = new Set();
+      const nodeIds = [];
+      for (const id of manifest.nodeIds) {
+        if (typeof id === "string" && id && !seenNodeIds.has(id)) {
+          seenNodeIds.add(id);
+          nodeIds.push(id);
+        }
+      }
+
+      const rawNodes = new Map();
+      const loadedBlobs = new Map();
+      let allKeys = null;
+      let pendingNodes = nodeIds.length;
+      let pendingBlobs = 0;
+      let blobsStarted = false;
+      let pendingAllKeys = typeof os.getAllKeys === "function" ? 1 : 0;
+
+      const finishIfReady = () => {
+        if (settled || !blobsStarted || pendingBlobs > 0 || pendingAllKeys > 0) return;
+        settled = true;
+        resolve({ rawNodes, loadedBlobs, allKeys, nodeIds });
+      };
+
+      const startBlobReads = () => {
+        blobsStarted = true;
+        const blobIds = new Set();
+        for (const rec of rawNodes.values()) {
+          if (!rec || typeof rec !== "object") continue;
+          if (Array.isArray(rec.images)) {
+            for (const img of rec.images) {
+              if (img && typeof img.blobId === "string" && img.blobId) blobIds.add(img.blobId);
+            }
+          }
+          if (Array.isArray(rec.attachments)) {
+            for (const a of rec.attachments) {
+              if (a && typeof a.blobId === "string" && a.blobId) blobIds.add(a.blobId);
+            }
+          }
+        }
+        pendingBlobs = blobIds.size;
+        if (pendingBlobs === 0) {
+          finishIfReady();
+          return;
+        }
+        for (const blobId of blobIds) {
+          const breq = os.get(IDB_BLOB_PREFIX + blobId);
+          breq.onerror = () => fail(breq.error || tx.error || new Error("IndexedDB blob read failed"));
+          breq.onsuccess = () => {
+            if (breq.result !== undefined) loadedBlobs.set(blobId, breq.result);
+            pendingBlobs--;
+            finishIfReady();
+          };
+        }
+      };
+
+      if (pendingAllKeys) {
+        const kreq = os.getAllKeys();
+        kreq.onerror = () => fail(kreq.error || tx.error || new Error("IndexedDB key scan failed"));
+        kreq.onsuccess = () => {
+          allKeys = Array.isArray(kreq.result) ? kreq.result : [];
+          pendingAllKeys = 0;
+          finishIfReady();
+        };
+      }
+
+      if (pendingNodes === 0) {
+        startBlobReads();
+        return;
+      }
+
+      for (const id of nodeIds) {
+        const nreq = os.get(IDB_NODE_PREFIX + id);
+        nreq.onerror = () => fail(nreq.error || tx.error || new Error("IndexedDB node read failed"));
+        nreq.onsuccess = () => {
+          if (nreq.result && typeof nreq.result === "object") rawNodes.set(id, nreq.result);
+          pendingNodes--;
+          if (pendingNodes === 0) startBlobReads();
+        };
+      }
+    } catch (e) {
+      fail(e);
+    }
+  });
+}
+function extractBlobData(rawBlob) {
+  if (typeof rawBlob === "string") return rawBlob;
+  if (rawBlob && typeof rawBlob === "object" && typeof rawBlob.data === "string") return rawBlob.data;
+  return null;
+}
+function hydrateV3Tree(manifest, { rawNodes, loadedBlobs, allKeys, nodeIds }) {
+  const rehydratedNodes = {};
+  const nodeBlobBindings = new Map();
+  let hadRepair = false;
+
+  for (const id of nodeIds) {
+    const rec = rawNodes.get(id);
+    if (!rec) {
+      hadRepair = true;
+      continue;
+    }
+    const hydrated = Object.assign({}, rec);
+    const imgBindings = [];
+    const attBindings = [];
+
+    if (Array.isArray(rec.images)) {
+      const imgs = [];
+      for (const img of rec.images) {
+        if (!img || typeof img !== "object") { hadRepair = true; continue; }
+        let dataUrl = null;
+        let blobId = null;
+        if (typeof img.blobId === "string" && img.blobId) {
+          blobId = img.blobId;
+          dataUrl = extractBlobData(loadedBlobs.get(blobId));
+        } else if (typeof img.dataUrl === "string") {
+          dataUrl = img.dataUrl;
+        }
+        const safeUrl = dataUrl ? safeImageUrl(dataUrl) : null;
+        if (!safeUrl) {
+          hadRepair = true;
+          continue;
+        }
+        const { blobId: _dropBlobId, ...meta } = img;
+        imgs.push(Object.assign({}, meta, { dataUrl: safeUrl }));
+        imgBindings.push({ blobId, value: safeUrl });
+      }
+      if (imgs.length) hydrated.images = imgs;
+      else delete hydrated.images;
+    }
+
+    if (Array.isArray(rec.attachments)) {
+      const atts = [];
+      for (const a of rec.attachments) {
+        if (!a || typeof a !== "object" || typeof a.name !== "string" || !a.name) { hadRepair = true; continue; }
+        const { blobId: rawBlobId, ...meta } = a;
+        if (typeof rawBlobId === "string" && rawBlobId) {
+          const text = extractBlobData(loadedBlobs.get(rawBlobId));
+          if (typeof text === "string") {
+            atts.push(Object.assign({}, meta, { text }));
+            attBindings.push({ blobId: rawBlobId, value: text });
+          } else {
+            hadRepair = true;
+            atts.push(Object.assign({}, meta, { textOmitted: true }));
+            attBindings.push({ blobId: null, value: null });
+          }
+        } else {
+          atts.push(Object.assign({}, meta));
+          attBindings.push({ blobId: null, value: typeof a.text === "string" ? a.text : null });
+        }
+      }
+      if (atts.length) hydrated.attachments = atts;
+      else delete hydrated.attachments;
+    }
+
+    rehydratedNodes[id] = hydrated;
+    nodeBlobBindings.set(id, { imgBindings, attBindings });
+  }
+
+  const loaded = loadTree({
+    version: 2,
+    nodes: rehydratedNodes,
+    rootIds: manifest.rootIds,
+    activeLeafId: manifest.activeLeafId,
+  });
+  const hydratedTree = loaded.tree;
+
+  const persistedNodes = new Map();
+  const persistedBlobs = new Map();
+  const liveKeys = new Set([IDB_KEY]);
+
+  for (const [id, node] of Object.entries(hydratedTree.nodes)) {
+    const bindings = nodeBlobBindings.get(id);
+    const nodeBlobIds = new Set();
+    let allNodeBlobsBound = Boolean(bindings && rawNodes.has(id));
+
+    if (Array.isArray(node.images)) {
+      for (let i = 0; i < node.images.length; i++) {
+        const img = node.images[i];
+        const b = bindings && bindings.imgBindings[i];
+        if (b && b.blobId && b.value === img.dataUrl) {
+          blobIdByObj.set(img, { blobId: b.blobId, valueRef: img.dataUrl });
+          nodeBlobIds.add(b.blobId);
+          persistedBlobs.set(b.blobId, { kind: "image" });
+          liveKeys.add(IDB_BLOB_PREFIX + b.blobId);
+        } else {
+          allNodeBlobsBound = false;
+        }
+      }
+    }
+    if (Array.isArray(node.attachments)) {
+      for (let i = 0; i < node.attachments.length; i++) {
+        const att = node.attachments[i];
+        const b = bindings && bindings.attBindings[i];
+        if (typeof att.text === "string") {
+          if (b && b.blobId && b.value === att.text) {
+            blobIdByObj.set(att, { blobId: b.blobId, valueRef: att.text });
+            nodeBlobIds.add(b.blobId);
+            persistedBlobs.set(b.blobId, { kind: "attachment" });
+            liveKeys.add(IDB_BLOB_PREFIX + b.blobId);
+          } else {
+            allNodeBlobsBound = false;
+          }
+        }
+      }
+    }
+
+    liveKeys.add(IDB_NODE_PREFIX + id);
+    if (!hadRepair && allNodeBlobsBound) {
+      const hasAttText = Array.isArray(node.attachments) && node.attachments.some((a) => a && typeof a.text === "string");
+      persistedNodes.set(id, {
+        nodeRef: node,
+        mutationVersion: nodeMutationVersion.get(node) || 0,
+        parentId: node.parentId,
+        lastChildId: node.lastChildId,
+        children: Array.isArray(node.children) ? node.children.slice() : [],
+        hasAttachmentText: hasAttText,
+        omittedAttachments: false,
+        blobIds: nodeBlobIds,
+      });
+    }
+  }
+
+  const orphanKeys = new Set();
+  if (Array.isArray(allKeys)) {
+    for (const k of allKeys) {
+      if (typeof k !== "string") continue;
+      if ((k.startsWith(IDB_NODE_PREFIX) || k.startsWith(IDB_BLOB_PREFIX)) && !liveKeys.has(k)) {
+        orphanKeys.add(k);
+      }
+    }
+  }
+
+  return {
+    tree: hydratedTree,
+    persistedSnapshot: {
+      initialized: true,
+      needsFullSweep: hadRepair,
+      manifest,
+      nodes: persistedNodes,
+      blobs: persistedBlobs,
+      orphanKeys,
+    },
+  };
+}
 function enqueuePersistTreeData(data, bytes) {
   const seq = ++persistSeq;
+  const snapshot = capturePersistSnapshot(data);
   const run = async () => {
     try {
       const db = await idbOpen();
       let persistedBytes = bytes;
       let compacted = false;
+      const delta = computeV3PersistDelta(snapshot, { omitAttachments: false });
       try {
-        await idbPut(db, IDB_KEY, data);
+        await idbWriteDelta(db, delta);
+        commitPersistedDelta(delta);
       } catch (putErr) {
         const msg = String((putErr && putErr.name) || "") + " " + String((putErr && putErr.message) || putErr || "");
-        const compact = /quota/i.test(msg) ? stripAttachmentTextFromTreeData(data) : null;
-        if (!compact) throw putErr;
-        await idbPut(db, IDB_KEY, compact.data);
-        persistedBytes = compact.bytes;
+        const canCompact = /quota/i.test(msg) && snapshot.hasAttachmentText;
+        if (!canCompact) throw putErr;
+        const compactDelta = computeV3PersistDelta(snapshot, { omitAttachments: true });
+        await idbWriteDelta(db, compactDelta);
+        commitPersistedDelta(compactDelta);
+        const compact = stripAttachmentTextFromTreeData(data);
+        persistedBytes = compact ? compact.bytes : bytes;
         compacted = true;
         showTextNotice("STORAGE QUOTA EXCEEDED · SAVED CHAT HISTORY WITHOUT OVERSIZED ATTACHMENT TEXT (KEPT IN MEMORY THIS SESSION)");
       }
@@ -1627,7 +2205,24 @@ async function initStorage() {
       return;
     }
     if (hasPersistedChat(saved)) {
-      tree = loadTree(saved).tree;
+      if (isV3Manifest(saved)) {
+        const rawV3 = await idbReadV3Tree(db, saved);
+        if (transcriptDirty) {
+          await save();
+          return;
+        }
+        const hydrated = hydrateV3Tree(saved, rawV3);
+        tree = hydrated.tree;
+        persistedState.initialized = hydrated.persistedSnapshot.initialized;
+        persistedState.needsFullSweep = hydrated.persistedSnapshot.needsFullSweep;
+        persistedState.manifest = hydrated.persistedSnapshot.manifest;
+        persistedState.nodes = hydrated.persistedSnapshot.nodes;
+        persistedState.blobs = hydrated.persistedSnapshot.blobs;
+        persistedState.orphanKeys = hydrated.persistedSnapshot.orphanKeys;
+      } else {
+        resetPersistedState();
+        tree = loadTree(saved).tree;
+      }
       clearLegacyChatStorage();
       storageState.mode = "idb";
       storageState.reason = "";
@@ -1639,6 +2234,7 @@ async function initStorage() {
       renderStorageBar();
       scheduleBudget(true);
     } else if (hasLegacy) {
+      resetPersistedState();
       const loadedTree = loadTree(legacy).tree;
       const { data, bytes } = serializeTree(loadedTree);
       const res = await enqueuePersistTreeData(data, bytes);
@@ -1664,6 +2260,12 @@ async function initStorage() {
         scheduleBudget(true);
       }
     } else {
+      persistedState.initialized = true;
+      persistedState.needsFullSweep = false;
+      persistedState.manifest = isV3Manifest(saved) ? saved : null;
+      persistedState.nodes.clear();
+      persistedState.blobs.clear();
+      persistedState.orphanKeys.clear();
       clearLegacyChatStorage();
       storageState.mode = "idb";
       storageState.reason = "";
@@ -2086,17 +2688,20 @@ function renderTray() {
     budgetEl.textContent = `${totalCount} / ${lim.max_images_per_request} IMG · ${fmtMp(totalPx)} / ${fmtMp(lim.max_request_pixels)} MP` +
       (hist.count > 0 ? ` (${hist.count} CHAT + ${staged.length} STAGED)` : "");
   }
-  const stagedKey = staged.map((img) => `${img.id}:${img.name}:${img.width}x${img.height}:${img.bytes}`).join("|");
+  const stagedKey = staged.map((img) => `${img.id}:${img.name}:${img.width}x${img.height}:${img.bytes}:${img.previewUnsupported ? 1 : 0}`).join("|");
   const tilesEl = $("#tray-tiles");
   if (tilesEl && stagedKey !== lastRenderedStagedKey) {
     lastRenderedStagedKey = stagedKey;
     tilesEl.innerHTML = staged.map((img, idx) => {
       const safeUrl = safeImageFor(img);
       const w = Number(img.width) || 0, h = Number(img.height) || 0;
+      const thumbInner = img.previewUnsupported
+        ? heicFallbackHtml(img, "tile")
+        : `<img src="${esc(safeUrl)}" alt="">`;
       return `<div class="tile" data-staged="${idx}">` +
         `<div class="tile-box">` +
           `<button class="tile-thumb" type="button" data-zoom-staged="${idx}" aria-label="Preview ${esc(img.name || "image")}">` +
-            `<img src="${esc(safeUrl)}" alt="">` +
+            thumbInner +
           `</button>` +
           `<button class="tile-rm" type="button" data-rm-staged="${idx}" aria-label="Remove ${esc(img.name)}">X</button>` +
         `</div>` +
@@ -2106,17 +2711,90 @@ function renderTray() {
   }
   syncComposerState();
 }
+function isHeicImage(img, url) {
+  const mime = img && typeof img.type === "string" ? img.type.toLowerCase() : "";
+  if (mime === "image/heic") return true;
+  const u = typeof url === "string" ? url : (img && typeof img.dataUrl === "string" ? img.dataUrl : "");
+  return /^data:image\/heic;base64,/i.test(u);
+}
+function heicFallbackInnerHtml(img, variant = "tile") {
+  const w = Number(img && img.width) || 0;
+  const h = Number(img && img.height) || 0;
+  const bytes = Number(img && img.bytes) || 0;
+  const dimsText = w > 0 && h > 0 ? `${w}x${h}` : "";
+  const sizeText = bytes > 0 ? fmtBytes(bytes) : "";
+  if (variant === "zoom") {
+    const meta = [dimsText, sizeText].filter(Boolean).join(" · ");
+    return `<span class="heic-badge">HEIC</span>` +
+      `<span class="heic-meta">${esc(meta || "PREVIEW UNAVAILABLE")}</span>` +
+      `<span class="heic-note">BROWSER PREVIEW UNSUPPORTED — WILL SEND TO SERVER</span>`;
+  }
+  return `<span class="heic-badge">HEIC</span>` +
+    (dimsText ? `<span class="heic-dims">${esc(dimsText)}</span>` : "") +
+    (sizeText ? `<span class="heic-size">${esc(sizeText)}</span>` : "");
+}
+function heicFallbackHtml(img, variant = "tile") {
+  return `<span class="heic-fallback heic-fallback-${variant}">${heicFallbackInnerHtml(img, variant)}</span>`;
+}
+function onHeicImgError(e) {
+  const target = e && e.target;
+  if (!target || String(target.tagName || "").toUpperCase() !== "IMG") return;
+  const btn = typeof target.closest === "function" ? target.closest(".tile-thumb, .msg-thumb") : null;
+  if (!btn || !btn.dataset) return;
+  if (btn.dataset.zoomStaged != null) {
+    const img = staged[Number(btn.dataset.zoomStaged)];
+    if (!img || !isHeicImage(img)) return;
+    img.previewUnsupported = true;
+    btn.innerHTML = heicFallbackHtml(img, "tile");
+  } else if (btn.dataset.zoomMsg != null && btn.dataset.zoomImg != null) {
+    const path = getActivePath();
+    const m = path[Number(btn.dataset.zoomMsg)];
+    const img = m && Array.isArray(m.images) ? m.images[Number(btn.dataset.zoomImg)] : null;
+    if (!img || !isHeicImage(img)) return;
+    img.previewUnsupported = true;
+    btn.innerHTML = heicFallbackHtml(img, "msg");
+  }
+}
+function showZoomFallback(img) {
+  const zImg = $("#zoom-img");
+  const zFallback = $("#zoom-fallback");
+  if (zImg) {
+    zImg.onerror = null;
+    zImg.hidden = true;
+    zImg.removeAttribute("src");
+  }
+  if (zFallback) {
+    zFallback.innerHTML = heicFallbackInnerHtml(img, "zoom");
+    zFallback.hidden = false;
+  }
+}
 let zoomReturnEl = null;
 function openZoom(img, triggerEl) {
   const safeUrl = safeImageFor(img);
   if (!safeUrl) return;
   const zImg = $("#zoom-img");
+  const zFallback = $("#zoom-fallback");
   const zCap = $("#zoom-caption");
   const zModal = $("#zoom-modal");
   if (!zImg || !zModal) return;
   zoomReturnEl = triggerEl || document.activeElement || null;
-  zImg.src = safeUrl;
-  zImg.alt = img.name || "Attached image";
+  if (img.previewUnsupported) {
+    showZoomFallback(img);
+  } else {
+    if (zFallback) {
+      zFallback.hidden = true;
+      zFallback.innerHTML = "";
+    }
+    zImg.hidden = false;
+    zImg.onerror = isHeicImage(img, safeUrl)
+      ? () => {
+          img.previewUnsupported = true;
+          showZoomFallback(img);
+        }
+      : null;
+    zImg.src = safeUrl;
+    zImg.alt = img.name || "Attached image";
+  }
   if (zCap) zCap.textContent = `${img.name || "image"} · ${Number(img.width) || 0}x${Number(img.height) || 0} · ${fmtBytes(Number(img.bytes) || 0)}`;
   if (!zModal.open) {
     if (typeof zModal.showModal === "function") zModal.showModal();
@@ -2136,7 +2814,16 @@ function closeZoom() {
 }
 function onZoomClose() {
   const zImg = $("#zoom-img");
-  if (zImg) zImg.removeAttribute("src");
+  if (zImg) {
+    zImg.onerror = null;
+    zImg.removeAttribute("src");
+    zImg.hidden = false;
+  }
+  const zFallback = $("#zoom-fallback");
+  if (zFallback) {
+    zFallback.hidden = true;
+    zFallback.innerHTML = "";
+  }
   const target = zoomReturnEl;
   zoomReturnEl = null;
   if (target && target.isConnected && typeof target.focus === "function") {
@@ -2161,6 +2848,165 @@ function decodeImageDims(dataUrl) {
     im.onerror = () => reject(new Error("unreadable image"));
     im.src = dataUrl;
   });
+}
+const HEIC_VALID_BRANDS = new Set(["heic", "heix", "hevc", "hevx", "mif1", "msf1"]);
+function parseHeicDims(input) {
+  let bytes;
+  if (input instanceof Uint8Array) {
+    bytes = input;
+  } else if (typeof input === "string") {
+    const comma = input.indexOf(",");
+    const b64 = comma >= 0 ? input.slice(comma + 1) : input;
+    if (!b64) return null;
+    let bin;
+    try {
+      bin = atob(b64);
+    } catch {
+      return null;
+    }
+    bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  } else {
+    return null;
+  }
+  const len = bytes.length;
+  if (len < 12) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, len);
+  const fourcc = (pos) => String.fromCharCode(bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]);
+  const readBox = (offset, end) => {
+    if (offset + 8 > end) return null;
+    const size32 = view.getUint32(offset);
+    const type = fourcc(offset + 4);
+    let headerSize = 8;
+    let boxEnd;
+    if (size32 === 0) {
+      boxEnd = end;
+    } else if (size32 === 1) {
+      if (offset + 16 > end) return null;
+      const hi = view.getUint32(offset + 8);
+      const lo = view.getUint32(offset + 12);
+      if (hi > 0x1fffff) return null;
+      const size64 = hi * 4294967296 + lo;
+      if (size64 < 16) return null;
+      headerSize = 16;
+      boxEnd = offset + size64;
+    } else {
+      if (size32 < 8) return null;
+      boxEnd = offset + size32;
+    }
+    if (boxEnd <= offset || boxEnd > end) return null;
+    return { type, start: offset + headerSize, end: boxEnd };
+  };
+
+  let hasValidBrand = false;
+  let metaBox = null;
+  for (let off = 0; off + 8 <= len; ) {
+    const box = readBox(off, len);
+    if (!box) break;
+    if (box.type === "ftyp" && box.start + 8 <= box.end) {
+      const major = fourcc(box.start);
+      if (HEIC_VALID_BRANDS.has(major)) hasValidBrand = true;
+      for (let p = box.start + 8; !hasValidBrand && p + 4 <= box.end; p += 4) {
+        if (HEIC_VALID_BRANDS.has(fourcc(p))) hasValidBrand = true;
+      }
+    } else if (box.type === "meta" && !metaBox) {
+      metaBox = box;
+    }
+    off = box.end;
+  }
+  if (!hasValidBrand || !metaBox) return null;
+  if (metaBox.start + 4 > metaBox.end) return null;
+
+  let primaryItemId = null;
+  let iprpBox = null;
+  for (let off = metaBox.start + 4; off + 8 <= metaBox.end; ) {
+    const box = readBox(off, metaBox.end);
+    if (!box) break;
+    if (box.type === "pitm" && box.start + 4 <= box.end) {
+      const ver = bytes[box.start];
+      if (ver === 0 && box.start + 6 <= box.end) {
+        primaryItemId = view.getUint16(box.start + 4);
+      } else if (ver >= 1 && box.start + 8 <= box.end) {
+        primaryItemId = view.getUint32(box.start + 4);
+      }
+    } else if (box.type === "iprp" && !iprpBox) {
+      iprpBox = box;
+    }
+    off = box.end;
+  }
+  if (!iprpBox) return null;
+
+  const props = []; // 1-indexed via props[idx - 1]
+  let firstIspe = null;
+  let firstIrot = null;
+  const ipmaBoxes = [];
+  for (let off = iprpBox.start; off + 8 <= iprpBox.end; ) {
+    const box = readBox(off, iprpBox.end);
+    if (!box) break;
+    if (box.type === "ipco") {
+      for (let pOff = box.start; pOff + 8 <= box.end; ) {
+        const pBox = readBox(pOff, box.end);
+        if (!pBox) break;
+        let prop = { type: pBox.type };
+        if (pBox.type === "ispe" && pBox.start + 12 <= pBox.end) {
+          const width = view.getUint32(pBox.start + 4);
+          const height = view.getUint32(pBox.start + 8);
+          prop = { type: "ispe", width, height };
+          if (!firstIspe && width > 0 && height > 0) firstIspe = prop;
+        } else if (pBox.type === "irot" && pBox.start + 1 <= pBox.end) {
+          const angle = bytes[pBox.start] & 0x03;
+          prop = { type: "irot", angle };
+          if (firstIrot === null) firstIrot = angle;
+        }
+        props.push(prop);
+        pOff = pBox.end;
+      }
+    } else if (box.type === "ipma") {
+      ipmaBoxes.push(box);
+    }
+    off = box.end;
+  }
+
+  let chosenIspe = null;
+  let chosenIrot = null;
+  if (primaryItemId !== null && ipmaBoxes.length) {
+    for (const ipma of ipmaBoxes) {
+      if (ipma.start + 8 > ipma.end) continue;
+      const ver = bytes[ipma.start];
+      const flags = (bytes[ipma.start + 1] << 16) | (bytes[ipma.start + 2] << 8) | bytes[ipma.start + 3];
+      const entryCount = view.getUint32(ipma.start + 4);
+      let pos = ipma.start + 8;
+      const idSize = ver < 1 ? 2 : 4;
+      const propRefSize = (flags & 1) ? 2 : 1;
+      for (let e = 0; e < entryCount && pos + idSize + 1 <= ipma.end; e++) {
+        const itemId = ver < 1 ? view.getUint16(pos) : view.getUint32(pos);
+        pos += idSize;
+        const assocCount = bytes[pos++];
+        if (pos + assocCount * propRefSize > ipma.end) break;
+        if (itemId === primaryItemId) {
+          for (let a = 0; a < assocCount; a++) {
+            const propIdx = propRefSize === 2 ? (view.getUint16(pos) & 0x7fff) : (bytes[pos] & 0x7f);
+            pos += propRefSize;
+            const p = propIdx > 0 ? props[propIdx - 1] : null;
+            if (!p) continue;
+            if (p.type === "ispe" && p.width > 0 && p.height > 0 && !chosenIspe) chosenIspe = p;
+            else if (p.type === "irot" && chosenIrot === null) chosenIrot = p.angle;
+          }
+        } else {
+          pos += assocCount * propRefSize;
+        }
+      }
+    }
+  }
+
+  const ispe = chosenIspe || firstIspe;
+  if (!ispe || ispe.width <= 0 || ispe.height <= 0) return null;
+  const irot = chosenIspe ? chosenIrot : firstIrot;
+  const swap = irot === 1 || irot === 3;
+  return {
+    width: swap ? ispe.height : ispe.width,
+    height: swap ? ispe.width : ispe.height,
+  };
 }
 async function addImageFiles(fileList) {
   const files = Array.from(fileList || []);
@@ -2195,11 +3041,21 @@ async function addImageFiles(fileList) {
       errs.push(`${name}: MAX ${lim.max_images_per_request} IMAGES PER REQUEST EXCEEDED`);
       continue;
     }
-    let dataUrl, dims;
+    let dataUrl, dims, previewUnsupported = false;
     try {
       dataUrl = normalizeImageDataUrl(await readFileAsDataUrl(file), mime);
       if (!safeImageUrl(dataUrl)) throw new Error("invalid image data URL");
-      dims = await decodeImageDims(dataUrl);
+      try {
+        dims = await decodeImageDims(dataUrl);
+      } catch (decodeErr) {
+        if (mime === "image/heic") {
+          dims = parseHeicDims(dataUrl);
+          if (!dims) throw decodeErr;
+          previewUnsupported = true;
+        } else {
+          throw decodeErr;
+        }
+      }
     } catch {
       errs.push(`${name}: FAILED TO DECODE IMAGE`);
       continue;
@@ -2222,6 +3078,7 @@ async function addImageFiles(fileList) {
       continue;
     }
     const candidate = { id: nextImgId++, name, type: mime, bytes: file.size, width: dims.width, height: dims.height, dataUrl };
+    if (previewUnsupported) candidate.previewUnsupported = true;
     safeImageUrlCache.set(candidate, { dataUrl, safeUrl: dataUrl });
     const estBytes = baseBytes + dataUrl.length + 64;
     if (estBytes > lim.max_body_bytes) {
@@ -2360,6 +3217,7 @@ function sanitizeNodeData(raw) {
           height: Number(img.height) || 0,
           dataUrl,
         };
+        if (img.previewUnsupported) clean.previewUnsupported = true;
         safeImageUrlCache.set(clean, { dataUrl, safeUrl: dataUrl });
         return clean;
       });
@@ -3583,7 +4441,9 @@ function createMsgNode(m, idx, live, isLatest = false, path = getActivePath(), r
       if (validImgs.length) {
         html += `<div class="msg-imgs">` + validImgs.map(({ img, j, url }) =>
           `<button class="msg-thumb" type="button" data-zoom-msg="${idx}" data-zoom-img="${j}" title="${esc(img.name || "image")} (${Number(img.width) || 0}x${Number(img.height) || 0})">` +
-            `<img src="${esc(url)}" alt="${esc(img.name || "attached image")}">` +
+            (img.previewUnsupported
+              ? heicFallbackHtml(img, "msg")
+              : `<img src="${esc(url)}" alt="${esc(img.name || "attached image")}">`) +
           `</button>`
         ).join("") + `</div>`;
       }
@@ -4147,6 +5007,7 @@ function flashCopyState(btn, ok, idleLabel) {
   }, 900);
 }
 
+$("#log").addEventListener("error", onHeicImgError, true);
 $("#log").addEventListener("click", async (e) => {
   const z = e.target.closest("[data-zoom-msg]");
   if (z && z.dataset && z.dataset.zoomMsg != null) {
@@ -4375,6 +5236,7 @@ $("#log").addEventListener("click", async (e) => {
 });
 
 if ($("#tray-tiles")) {
+  $("#tray-tiles").addEventListener("error", onHeicImgError, true);
   $("#tray-tiles").addEventListener("click", (e) => {
     const rm = e.target.closest("[data-rm-staged]");
     if (rm && rm.dataset && rm.dataset.rmStaged != null) {
