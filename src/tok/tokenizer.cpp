@@ -1005,6 +1005,43 @@ bool Tokenizer::add_bos() const { return d_->v.add_bos; }
 const std::string& Tokenizer::chat_template() const { return d_->v.chat_template; }
 const std::string& Tokenizer::pre() const { return d_->v.pre; }
 
+uint64_t Tokenizer::fingerprint() const {
+  const VocabData& v = d_->v;
+  uint64_t h = 14695981039346656037ull;
+  auto upd = [&](const void* p, size_t n) {
+    const auto* b = (const uint8_t*)p;
+    for (size_t i = 0; i < n; i++) {
+      h ^= b[i];
+      h *= 1099511628211ull;
+    }
+  };
+  auto upd_u64 = [&](uint64_t x) {
+    uint8_t b[8];
+    for (int i = 0; i < 8; i++) b[i] = (uint8_t)(x >> (8 * i));
+    upd(b, sizeof(b));
+  };
+  auto upd_str = [&](const std::string& s) {
+    upd_u64(s.size());
+    upd(s.data(), s.size());
+  };
+  upd("macseek-tokenizer-v1", 20);
+  upd_str(v.model);
+  upd_str(v.pre);
+  upd_u64(v.tokens.size());
+  for (const auto& tok : v.tokens) upd_str(tok);
+  upd_u64(v.types.size());
+  for (int32_t t : v.types) upd_u64((uint64_t)(uint32_t)t);
+  upd_u64(v.merges.size());
+  for (const auto& m : v.merges) upd_str(m);
+  upd_u64((uint64_t)(uint32_t)v.bos);
+  upd_u64((uint64_t)(uint32_t)v.eos);
+  upd_u64((uint64_t)(uint32_t)v.pad);
+  upd_u64(v.add_bos ? 1 : 0);
+  upd_u64(v.add_eos ? 1 : 0);
+  upd_str(v.chat_template);
+  return h;
+}
+
 // ------------------------------------------------------------------------------------------------------------
 // UTF-8 streaming
 // ------------------------------------------------------------------------------------------------------------
