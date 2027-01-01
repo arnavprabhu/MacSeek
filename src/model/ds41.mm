@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <sys/stat.h>
 #include <thread>
 #include <type_traits>
 
@@ -599,8 +600,8 @@ Model::Model(const ModelOptions& o) : p_(std::make_unique<Impl>()), o_(o) {
   if (o.verbose || arena == 0) {
     fprintf(stderr,
             "macseek: budget (%s): metal_ws %.2f GiB | gpu_budget %.2f GiB | model_ws %.2f GiB | arena %.2f GiB\n",
-            breq.auto_arena ? "auto" : "legacy", rec_ws / 1073741824.0, budget.gpu_budget / 1073741824.0,
-            model_ws / 1073741824.0, arena / 1073741824.0);
+            breq.auto_arena ? "auto, MACSEEK_AUTO_ARENA=1" : "legacy, default", rec_ws / 1073741824.0,
+            budget.gpu_budget / 1073741824.0, model_ws / 1073741824.0, arena / 1073741824.0);
   }
   co.arena_bytes = arena;
   cache_ = std::make_unique<ExpertCache>(layout, co);
@@ -1642,8 +1643,8 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     // prefill: start streaming layer 0's first `pf_lead` experts while layer 0 attention runs; later layers are
     // prefetched right after layer l's last MoE group is ensured (below) so l+1 never evicts l's own experts.
     if (!dec && n >= pf_prefetch_min) {
-      if (l == 0) cache_->prefetch(0, all_ids.data(), std::min(384, pf_lead));
-      if (!pf_pred && pf_lead_early && l + 1 < cfg_.n_layers) cache_->prefetch(l + 1, all_ids.data(), std::min(384, pf_lead));
+      if (l == 0) cache_->prefetch(0, all_ids.data(), std::min(384, pf_lead), 0, PrefetchMode::Bulk);
+      if (!pf_pred && pf_lead_early && l + 1 < cfg_.n_layers) cache_->prefetch(l + 1, all_ids.data(), std::min(384, pf_lead), 0, PrefetchMode::Bulk);
     }
     static const bool dbg_pf = getenv("MACSEEK_DBG_PF") != nullptr;   // diagnostics: prefill per-layer row-0 checkpoints
     auto dbg_pf_copy = [&](int slot, Buffer src) {
@@ -1703,7 +1704,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         }
         std::vector<int> ids;
         for (int x = 0; x < 384; x++) if (want[x]) ids.push_back(x);
-        cache_->prefetch(l + 1, ids.data(), (int)ids.size());
+        cache_->prefetch(l + 1, ids.data(), (int)ids.size(), 0, PrefetchMode::Bulk);
       }
       // CPU routing tables, experts processed in groups that fit the cache
       Timer troute;
@@ -1753,7 +1754,7 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         else if (!pf_pred && !pf_lead_early && pf_lead > 0 && n >= pf_prefetch_min && l + 1 < cfg_.n_layers) {
           // Pin layer l's hottest resident experts BEFORE prefetch(l+1) evicts them!
           if (pf_pin_l && pf_pin_bal_l && n >= 1024) pinned_ += cache_->pin_layer_resident(l, pf_pin_pl_l, pf_pin_min_l);
-          cache_->prefetch(l + 1, all_ids.data(), std::min(384, pf_lead));  // overlap l+1 with l's last group + l+1 attn
+          cache_->prefetch(l + 1, all_ids.data(), std::min(384, pf_lead), 0, PrefetchMode::Bulk);  // overlap l+1 with l's last group + l+1 attn
         }
         if (gi >= 2) { encs[gi - 2]->wait(); moe_gpu_ms += encs[gi - 2]->gpu_ms(); encs[gi - 2].reset(); }  // scratch reuse
         std::vector<int> gids = group_ids(gi);
@@ -3050,6 +3051,37 @@ bool restore_state(const MemState& st, attn::State& ast, EngramHasher::State& hs
 
 bool Model::save_state(const std::string& path) const {
   return save_state_file(path, cfg_, p_->ast, hasher_->state(), pos_);
+}
+
+uint64_t Model::weights_fingerprint() const {
+  Fnv1a64 h;
+  const uint64_t cfg_fp = state_config_fingerprint(cfg_);
+  h.update_val<uint64_t>(cfg_fp);
+  static constexpr char kDomain[] = "macseek-model-files-v1";
+  h.update(kDomain, sizeof(kDomain) - 1);
+  auto add_file = [&](const std::string& p) {
+    h.update_val<uint64_t>((uint64_t)p.size());
+    h.update(p.data(), p.size());
+    struct stat st{};
+    uint64_t sz = 0;
+    int64_t sec = 0, nsec = 0;
+    if (stat(p.c_str(), &st) == 0) {
+      sz = (uint64_t)st.st_size;
+      sec = (int64_t)st.st_mtime;
+#ifdef __APPLE__
+      nsec = (int64_t)st.st_mtimespec.tv_nsec;
+#else
+      nsec = (int64_t)st.st_mtim.tv_nsec;
+#endif
+    }
+    h.update_val<uint64_t>(sz);
+    h.update_val<int64_t>(sec);
+    h.update_val<int64_t>(nsec);
+  };
+  if (g_)
+    for (int i = 0; i < g_->n_splits(); i++) add_file(g_->path(i));
+  if (engram_g_) add_file(engram_g_->path(0));
+  return h.digest();
 }
 
 bool Model::load_state(const std::string& path) {

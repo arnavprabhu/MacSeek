@@ -162,8 +162,8 @@ underflow. Opting in with `MACSEEK_AUTO_ARENA=1` queries `Device::get().recommen
 `available - MACSEEK_HEADROOM_GB - MACSEEK_PLANNED_GB` (defaults `3.0` / `2.0` GiB) and
 `gpu_budget - self_footprint - planned`, and caps at the model's 100% coalesced working set so high-memory Macs do not
 over-allocate unused slots. In auto mode, unset or `0` `MACSEEK_ARENA_CAP_GB` / `MACSEEK_GPU_BUDGET_GB` are automatic;
-positive values act as explicit ceilings, and `MACSEEK_ARENA_GB` overrides sizing in both modes. Multi-configuration
-64GB+ Mac hardware runs beyond the 64 GB baseline are untested until verified locally.
+positive values act as explicit ceilings, and `MACSEEK_ARENA_GB` overrides sizing in both modes. Auto mode stays opt-in
+(`MACSEEK_AUTO_ARENA=0` default) until hardware-verified end-to-end; 96/128/192 GB Mac tiers are untested.
 
 **Measured baseline (reference 64GB+ Mac with `iogpu.wired_limit_mb=62259`, 60 GiB unified GPU budget):**
 With `MACSEEK_GPU_BUDGET_GB=60.0`, `MACSEEK_ARENA_CAP_GB=45.5`, `MACSEEK_PLANNED_GB=2.0`, and `MACSEEK_HEADROOM_GB=3.0`,
@@ -183,7 +183,7 @@ Portable CPU tests (`ctest -L cpu`):
 - `test_store_memguard` (`tests/test_store_memguard.cpp`): device-aware startup arena budgeting (`compute_arena_budget()` + `ExpertLayout::coalesced_working_set_bytes()`).
 - `test_store_policy` (`tests/test_store_policy.cpp`): `policy_name()`, `make_policy()`, `LruPolicy`, and `LfuPolicy` (ranking, tie-breaking, aging, sampled probing + full-scan fallback, layer/bulk weights, cold inserts, and empty/non-evictable paths).
 - `test_memguard_arena` (`tests/test_memguard_arena.cpp`): guardrail tests for `memguard` arena sizing across 64, 96, 128, and 192 GiB profiles and `0.00 MB` swap-growth invariants.
-- `test_prefetch_policy` (`tests/test_prefetch_policy.cpp`): slot-aware decode/verify prefetch policy (`MACSEEK_PF_SLOT_AUTO`, `MACSEEK_PF_LARGE_SLOT_MB`, explicit env override precedence, `qdepth_cap` admission, and 2,560-slot MXFP4 LFU simulation).
+- `test_prefetch_policy` (`tests/test_prefetch_policy.cpp`): slot-aware decode/verify prefetch policy (opt-in `MACSEEK_PF_SLOT_AUTO` / `MACSEEK_PF_COUNT_INFLIGHT`, rollback/override combinations, `MACSEEK_PF_LARGE_SLOT_MB`, speculative vs bulk `qdepth_cap` admission with `MACSEEK_PF_BULK_QDEPTH_CAP`, and 2,560-slot MXFP4 LFU simulation).
 - `test_lease_release` (`tests/test_lease_release.cpp`): rolling prior-layer `ExpertLease` release (`MACSEEK_LEASE_RELEASE_EARLY`), peak pinned-slot bounds in `n=1` decode / `n=8` verify, final-layer retention, and LFU eviction recovery.
 
 Metal GPU tests (`ctest -L metal_gpu`, macOS Metal 4 only):
