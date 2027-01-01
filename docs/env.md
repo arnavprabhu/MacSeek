@@ -3,7 +3,7 @@
 MacSeek reads `MACSEEK_*` environment variables through the helpers in `src/core/env.hpp` (`env_int`, `env_bool`, `env_f`, `env_str`) and a small number of direct `getenv()` lookups.
 
 - **Boolean flags**: parsed as integers (`0` = off, non-zero integer = on; unset or empty string uses the default). `MACSEEK_VERBOSE` uses `env_bool()` consistently across `src/model/ds41.mm` (default `true`), `src/app/main.cpp` (default `false`), and `src/store/experts.mm` (default `false`), so `MACSEEK_VERBOSE=0` disables verbose logs everywhere and `MACSEEK_VERBOSE=1` enables them everywhere.
-- **Scope**: this document covers all **233** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
+- **Scope**: this document covers all **236** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
   1. [Tier 1: User-facing runtime variables](#tier-1-user-facing-runtime-variables)
   2. [Tier 2: Advanced tuning variables](#tier-2-advanced-tuning-variables)
   3. [Tier 3: Internal debug, profiling, and test variables](#tier-3-internal-debug-profiling-and-test-variables)
@@ -84,6 +84,9 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_PARALLEL_ROUTER_INIT` | `1` | `src/model/ds41.mm` | Parallelize startup router BF16 validation/packing and predictor router quantization across layers (`0` = sequential). |
 | `MACSEEK_FUSED_ROUTER_INIT` | `1` | `src/model/ds41.mm` | Fuse startup router F32→BF16 validation/packing with predictor (`Q4_0`/`Q8_0`) quantization in a single pass (`0` = separate passes). |
 | `MACSEEK_ARENA_PREFAULT` | `1` | `src/store/experts.mm` | Prefault anonymous expert arena pages at allocation time. |
+| `MACSEEK_ARENA_PREFAULT_ASYNC` | `0` | `src/store/experts.mm`, `src/core/startup.cpp` | Opt-in async tail prefault: prefault only a bounded low-index prefix synchronously and fault remaining untouched free slots in background workers when `MACSEEK_ARENA_PREFAULT=1` and `MACSEEK_ARENA_MLOCK=0` (`0` = default legacy synchronous full-arena prefault; `1` = enable async tail prefault). |
+| `MACSEEK_ARENA_PREFAULT_SYNC_MB` | `512` | `src/store/experts.mm`, `src/core/startup.cpp` | Synchronous prefix prefault byte budget in MiB across size classes (subject to a 12-slot per-class floor) when `MACSEEK_ARENA_PREFAULT_ASYNC=1`. |
+| `MACSEEK_ARENA_PREFAULT_THREADS` | `2` | `src/store/experts.mm`, `src/core/startup.cpp` | Number of low-priority background prefault worker threads (clamped to `1..8`) when `MACSEEK_ARENA_PREFAULT_ASYNC=1`. |
 | `MACSEEK_ARENA_MLOCK` | `0` | `src/store/experts.mm` | Wire (`mlock`) the expert arena pages (`1` = on). |
 | `MACSEEK_CLASS_SLACK_PCT` | `9.0` | `src/store/experts.mm` | Per-size-class slot allocation slack percentage. |
 | `MACSEEK_POLICY` | `"lfu"` (or `"static"` if `MACSEEK_ROUTING_STATS` set) | `src/store/experts.mm` | Expert cache eviction policy: `lfu`, `lru`, or `static`. |
