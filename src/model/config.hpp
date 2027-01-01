@@ -5,7 +5,7 @@
 namespace ms::ds41 {
 
 struct Config {
-  int n_layers = 40, dim = 5120, vocab = 129280;
+  int n_layers = 40, n_experts = 384, dim = 5120, vocab = 129280;
   float norm_eps = 1e-20f;
   std::vector<int> compress_ratio = std::vector<int>(40, 0);
   std::vector<int> kv_sources{2, 8, 14, 20}, index_sources{2, 8, 14, 20, 24, 28, 32, 36}, engram_layers{1, 14};
