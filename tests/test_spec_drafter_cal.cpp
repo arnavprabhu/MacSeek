@@ -225,7 +225,7 @@ void test_env_flag() {
   unsetenv("MACSEEK_SPEC_T1_SPLIT_CAL");
   {
     SpecDrafter::Options o;
-    CHECK(o.split_t1_cal == true);
+    CHECK(o.split_t1_cal == false);
   }
   setenv("MACSEEK_SPEC_T1_SPLIT_CAL", "1", 1);
   {
@@ -905,14 +905,17 @@ void test_t1_split_cal_replays() {
 
     unsetenv("MACSEEK_SPEC_RAW_CAL");
     unsetenv("MACSEEK_SPEC_T1_SPLIT_CAL");
+    SpecDrafter::Options opt_default;
+    CHECK(opt_default.split_t1_cal == false);
     SpecDrafter::Options opt_split;
-    CHECK(opt_split.split_t1_cal == true);
+    opt_split.split_t1_cal = true;
 
     long split_t1_hits = 0, split_t1_props = 0;
     float split_tail0 = 0.f, split_tail1 = 0.f;
     std::vector<int32_t> emitted_split;
+    std::vector<float> probs_split;
     ReplayStats st_split =
-        run_with_details(ids, plen, opt_split, split_t1_hits, split_t1_props, split_tail0, split_tail1, &emitted_split, nullptr);
+        run_with_details(ids, plen, opt_split, split_t1_hits, split_t1_props, split_tail0, split_tail1, &emitted_split, &probs_split);
 
     SpecDrafter::Options opt_leg;
     opt_leg.split_t1_cal = false;
@@ -923,7 +926,7 @@ void test_t1_split_cal_replays() {
     ReplayStats st_leg =
         run_with_details(ids, plen, opt_leg, leg_t1_hits, leg_t1_props, leg_tail0, leg_tail1, &emitted_leg, &probs_leg);
 
-    // Flag test: MACSEEK_SPEC_T1_SPLIT_CAL=0 must match legacy stats and output probabilities bit-for-bit.
+    // Flag test: default (unset) and MACSEEK_SPEC_T1_SPLIT_CAL=0 must match legacy stats and output probabilities bit-for-bit.
     setenv("MACSEEK_SPEC_T1_SPLIT_CAL", "0", 1);
     SpecDrafter::Options opt_env0;
     CHECK(opt_env0.split_t1_cal == false);
@@ -938,6 +941,22 @@ void test_t1_split_cal_replays() {
     CHECK(env0_t1_hits == leg_t1_hits);
     CHECK(env0_t1_props == leg_t1_props);
     CHECK(probs_env0 == probs_leg);
+
+    // Opt-in MACSEEK_SPEC_T1_SPLIT_CAL=1 must reproduce explicit split-mode stats and probabilities bit-for-bit.
+    setenv("MACSEEK_SPEC_T1_SPLIT_CAL", "1", 1);
+    SpecDrafter::Options opt_env1;
+    CHECK(opt_env1.split_t1_cal == true);
+    long env1_t1_hits = 0, env1_t1_props = 0;
+    float env1_tail0 = 0.f, env1_tail1 = 0.f;
+    std::vector<float> probs_env1;
+    ReplayStats st_env1 =
+        run_with_details(ids, plen, opt_env1, env1_t1_hits, env1_t1_props, env1_tail0, env1_tail1, nullptr, &probs_env1);
+    unsetenv("MACSEEK_SPEC_T1_SPLIT_CAL");
+
+    CHECK(st_env1 == st_split);
+    CHECK(env1_t1_hits == split_t1_hits);
+    CHECK(env1_t1_props == split_t1_props);
+    CHECK(probs_env1 == probs_split);
 
     // Bit-exact greedy token sequence parity.
     CHECK(emitted_split == emitted_leg);

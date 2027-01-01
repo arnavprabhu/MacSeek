@@ -214,7 +214,7 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_SPEC_RAW_CAL` | `1` | `src/model/spec_drafter.hpp` | Accumulate raw pre-calibration probabilities (`raw_p`) in per-tier speculative acceptance calibration (`0` = calibrated probabilities). |
 | `MACSEEK_SPEC_WARMUP_STEPS` | `4` | `src/model/spec_drafter.hpp` | Minimum `K=1` decode steps before locking per-`K` (`K=2..8`) verify cost EMA entries and enabling >25% `K=1` drift rescaling (`0` = legacy immediate lock). |
 | `MACSEEK_SPEC_RESET_TIER_ON_SYNC` | `1` | `src/model/spec_drafter.hpp` | Reset per-tier speculative acceptance calibration priors on `SpecDrafter::sync_prompt` (`0` = retain prior-turn calibration). |
-| `MACSEEK_SPEC_T1_SPLIT_CAL` | `1` | `src/model/spec_drafter.hpp` | Split Tier 1 (`S4+`) calibration into `L == 4` and `L >= 5` buckets with independent entry (`j == 1`) and conditional tail (`j >= 2`) estimators (`0` = legacy single-scalar Tier 1 calibration). |
+| `MACSEEK_SPEC_T1_SPLIT_CAL` | `0` | `src/model/spec_drafter.hpp` | Opt-in split of Tier 1 (`S4+`) calibration into `L == 4` and `L >= 5` buckets with independent entry (`j == 1`) and conditional tail (`j >= 2`) estimators (`1` = split calibration; `0` = legacy single-scalar Tier 1 calibration, default). |
 | `MACSEEK_PARALLEL_WARMUP` | `1` | `src/model/ds41.mm` | Parallelize Metal pipeline compilation in `Model::warmup_verify` across worker threads (`0` = sequential). |
 | `MACSEEK_VERIFY_PF_MAX_ISSUE` | `2` | `src/model/ds41.mm` | Maximum speculative verify prefetches issued per layer. |
 | `MACSEEK_VERIFY_PF_REACH` | `0.50` | `src/model/ds41.mm` | Minimum token reachability probability required to prefetch predicted verify experts. |

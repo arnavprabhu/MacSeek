@@ -1,5 +1,6 @@
 // CPU guardrail tests for src/core/env.hpp and core roofline MACSEEK_* flags with scoped env restoration.
 #include "core/env.hpp"
+#include "model/spec_drafter.hpp"
 #include "store/engram.hpp"
 #include "store/memguard.hpp"
 #include "store/prefetch_policy.hpp"
@@ -350,6 +351,26 @@ void test_core_roofline_flags() {
     CHECK(ms::env_int("MACSEEK_FUSED_ROUTER_INIT", 1) == 0, "MACSEEK_FUSED_ROUTER_INIT=0 rollback");
     CHECK(ms::env_int("MACSEEK_LAZY_KV_ALLOC", 1) == 0, "MACSEEK_LAZY_KV_ALLOC=0 rollback");
     CHECK(ms::env_int("MACSEEK_BATCH_LAYOUT_PROBES", 1) == 0, "MACSEEK_BATCH_LAYOUT_PROBES=0 rollback");
+  }
+
+  // MACSEEK_SPEC_T1_SPLIT_CAL (spec_drafter.hpp: default 0 = legacy single-scalar Tier 1 calibration,
+  // 1 = opt-in split Tier 1 calibration by suffix length and entry vs tail)
+  {
+    ScopedEnv g("MACSEEK_SPEC_T1_SPLIT_CAL", nullptr);
+    {
+      ms::ds41::SpecDrafter::Options o;
+      CHECK(!o.split_t1_cal, "MACSEEK_SPEC_T1_SPLIT_CAL default 0");
+    }
+    {
+      ScopedEnv o1("MACSEEK_SPEC_T1_SPLIT_CAL", "1");
+      ms::ds41::SpecDrafter::Options o;
+      CHECK(o.split_t1_cal, "MACSEEK_SPEC_T1_SPLIT_CAL=1 opt-in");
+    }
+    {
+      ScopedEnv o0("MACSEEK_SPEC_T1_SPLIT_CAL", "0");
+      ms::ds41::SpecDrafter::Options o;
+      CHECK(!o.split_t1_cal, "MACSEEK_SPEC_T1_SPLIT_CAL=0 baseline");
+    }
   }
 
   // MACSEEK_QUANT_ALU_LUT (quant.mm: default 0 = baseline constant LUTs, 1 = opt-in branchless ALU)
