@@ -162,7 +162,7 @@ followed by `data: [DONE]\n\n` on `Finish::Error`.
   `reasoning_content` deltas until the `</think>` token, then `content` deltas, a final `tool_calls` delta if the reply
   contains a DSML block (content is held back only while its tail could still be the `\n\n<｜DSML｜ calls>` marker),
   `finish_reason` (`stop` | `length` | `tool_calls`), optional usage (`stream_options.include_usage`), `[DONE]`.
-- `POST /v1/completions` (and `/completions`): `prompt` string (special tokens parsed, no BOS added) or token-id array.
+- `POST /v1/completions` (and `/completions`): `prompt` string (special tokens parsed, no BOS added), flat token-id array, or bounded batch (`string[]` or nested `number[][]`, capped by `ServerConfig::max_completion_batch`).
 - Params: `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`,
   `frequency_penalty`, `repetition_penalty` (alias `repeat_penalty`), `repeat_last_n`, `seed`, `logit_bias`,
   `ignore_eos`, `stop` (string or list; streamed text never contains a prefix of a pending stop string).
