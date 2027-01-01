@@ -412,11 +412,13 @@ form#composer.dragover { outline: 2px solid var(--ink); outline-offset: -4px; ba
 #zoom-modal[open] { display: flex; align-items: center; justify-content: center; }
 #zoom-modal::backdrop { background: rgba(0, 0, 0, 0.84); }
 .zoom-frame {
-  background: var(--paper); border: var(--rule); max-width: 92vw; max-height: 92vh;
+  background: var(--paper); border: var(--rule);
+  max-width: min(92vw, 100%); max-height: min(92vh, 100%); max-height: min(92dvh, 100%);
+  min-width: 0; min-height: 0; overflow: hidden;
   display: flex; flex-direction: column;
 }
 .zoom-bar {
-  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-shrink: 0;
   padding: 6px 12px; border-bottom: var(--hair); font-size: var(--fs-xs); text-transform: uppercase;
   letter-spacing: .08em; font-variant-numeric: tabular-nums;
 }
@@ -429,8 +431,14 @@ form#composer.dragover { outline: 2px solid var(--ink); outline-offset: -4px; ba
 .zoom-bar button:hover { background: var(--paper); color: var(--ink); }
 .zoom-bar button:focus-visible { outline: 2px solid var(--paper); outline-offset: -3px; }
 .zoom-bar button:hover:focus-visible { outline: 2px solid var(--ink); outline-offset: -3px; }
-.zoom-body { padding: 12px; background: var(--code-bg); display: flex; align-items: center; justify-content: center; overflow: auto; }
-.zoom-body img { max-width: 86vw; max-height: 80vh; object-fit: contain; display: block; border: var(--hair); background: var(--paper); }
+.zoom-body {
+  padding: 12px; background: var(--code-bg); flex: 1 1 auto; min-height: 0; min-width: 0;
+  display: flex; flex-direction: column; align-items: safe center; justify-content: safe center; overflow: auto;
+}
+.zoom-body img {
+  max-width: 100%; max-height: 100%; min-width: 0; min-height: 0; width: auto; height: auto; flex: 0 1 auto;
+  object-fit: contain; display: block; border: var(--hair); background: var(--paper);
+}
 
 /* ---------- settings & telemetry sidebar ---------- */
 aside { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }

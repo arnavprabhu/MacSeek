@@ -5611,3 +5611,43 @@ test("mobile Escape closes the settings drawer and focuses #togglesettings while
   await genPromise;
   assert.equal(aborted, true, "Escape with no dialog/drawer open should abort generation");
 });
+
+test("zoom modal constrains #zoom-img inside flex .zoom-body with safe centering", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const frameRule = html.match(/\.zoom-frame\s*\{([^}]*)\}/);
+  const barRule = html.match(/\.zoom-bar\s*\{([^}]*)\}/);
+  const bodyRule = html.match(/\.zoom-body\s*\{([^}]*)\}/);
+  const imgRule = html.match(/\.zoom-body\s+img\s*\{([^}]*)\}/);
+
+  assert.ok(frameRule, ".zoom-frame rule must exist");
+  assert.match(frameRule[1], /max-width:\s*min\(92vw,\s*100%\)/);
+  assert.match(frameRule[1], /max-height:\s*min\(92vh,\s*100%\)/);
+  assert.match(frameRule[1], /max-height:\s*min\(92dvh,\s*100%\)/);
+  assert.match(frameRule[1], /min-width:\s*0/);
+  assert.match(frameRule[1], /min-height:\s*0/);
+  assert.match(frameRule[1], /overflow:\s*hidden/);
+
+  assert.ok(barRule, ".zoom-bar rule must exist");
+  assert.match(barRule[1], /flex-shrink:\s*0/);
+
+  assert.ok(bodyRule, ".zoom-body rule must exist");
+  assert.match(bodyRule[1], /flex:\s*1\s+1\s+auto/);
+  assert.match(bodyRule[1], /min-height:\s*0/);
+  assert.match(bodyRule[1], /min-width:\s*0/);
+  assert.match(bodyRule[1], /flex-direction:\s*column/);
+  assert.match(bodyRule[1], /align-items:\s*safe\s+center/);
+  assert.match(bodyRule[1], /justify-content:\s*safe\s+center/);
+  assert.match(bodyRule[1], /overflow:\s*auto/);
+
+  assert.ok(imgRule, ".zoom-body img rule must exist");
+  assert.match(imgRule[1], /max-width:\s*100%/);
+  assert.match(imgRule[1], /max-height:\s*100%/);
+  assert.match(imgRule[1], /min-width:\s*0/);
+  assert.match(imgRule[1], /min-height:\s*0/);
+  assert.match(imgRule[1], /width:\s*auto/);
+  assert.match(imgRule[1], /height:\s*auto/);
+  assert.match(imgRule[1], /flex:\s*0\s+1\s+auto/);
+  assert.match(imgRule[1], /object-fit:\s*contain/);
+  assert.doesNotMatch(imgRule[1], /max-height:\s*80vh/);
+  assert.doesNotMatch(imgRule[1], /max-width:\s*86vw/);
+});
