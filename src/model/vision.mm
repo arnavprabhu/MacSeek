@@ -66,8 +66,25 @@ bool check_allowed_image_source_uti(CGImageSourceRef src, std::string* err) {
   return false;
 }
 
-// Apple ImageIO returns kCGImageStatusComplete and silently renders partial pixels for truncated PNG/JPEG streams.
-// Verify both ImageIO status and container framing (PNG chunks through IEND, JPEG markers through EOI).
+inline uint16_t read_le16(const uint8_t* p) {
+  return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+inline uint32_t read_le32(const uint8_t* p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+inline uint16_t read_be16(const uint8_t* p) {
+  return ((uint16_t)p[0] << 8) | (uint16_t)p[1];
+}
+
+inline uint32_t read_be32(const uint8_t* p) {
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+// Apple ImageIO returns kCGImageStatusComplete and silently renders partial pixels for truncated streams.
+// Verify both ImageIO status and container framing (PNG through IEND, JPEG through EOI, WebP RIFF lengths,
+// GIF block walk through trailer 0x3B, and BMP header/pixel-data bounds).
 bool check_image_source_complete(CGImageSourceRef src, const uint8_t* bytes, size_t len, std::string* err) {
   if (CGImageSourceGetStatus(src) != kCGImageStatusComplete ||
       CGImageSourceGetStatusAtIndex(src, 0) != kCGImageStatusComplete) {
@@ -147,6 +164,144 @@ bool check_image_source_complete(CGImageSourceRef src, const uint8_t* bytes, siz
     }
     if (err) *err = "truncated or incomplete image data";
     return false;
+  }
+  if (CFStringCompare(uti, CFSTR("org.webmproject.webp"), 0) == kCFCompareEqualTo) {
+    if (len < 20 || memcmp(bytes, "RIFF", 4) != 0 || memcmp(bytes + 8, "WEBP", 4) != 0) {
+      if (err) *err = "truncated or incomplete image data";
+      return false;
+    }
+    const uint32_t riff_size = read_le32(bytes + 4);
+    if (riff_size < 12 || (size_t)riff_size > len - 8) {
+      if (err) *err = "truncated or incomplete image data";
+      return false;
+    }
+    const size_t riff_end = 8 + (size_t)riff_size;
+    bool saw_image_chunk = false;
+    size_t pos = 12;
+    while (pos < riff_end) {
+      if (pos + 8 > riff_end) {
+        if (err) *err = "truncated or incomplete image data";
+        return false;
+      }
+      const uint32_t csz = read_le32(bytes + pos + 4);
+      if ((size_t)csz > riff_end - pos - 8) {
+        if (err) *err = "truncated or incomplete image data";
+        return false;
+      }
+      if (memcmp(bytes + pos, "VP8 ", 4) == 0 || memcmp(bytes + pos, "VP8L", 4) == 0 ||
+          memcmp(bytes + pos, "VP8X", 4) == 0) {
+        saw_image_chunk = true;
+      }
+      pos += 8 + (size_t)csz;
+      if ((csz & 1u) && pos < riff_end) pos++;
+    }
+    if (saw_image_chunk) return true;
+    if (err) *err = "truncated or incomplete image data";
+    return false;
+  }
+  if (CFStringCompare(uti, CFSTR("com.compuserve.gif"), 0) == kCFCompareEqualTo) {
+    if (len < 14 || (memcmp(bytes, "GIF87a", 6) != 0 && memcmp(bytes, "GIF89a", 6) != 0)) {
+      if (err) *err = "truncated or incomplete image data";
+      return false;
+    }
+    size_t pos = 13;
+    if ((bytes[10] & 0x80u) != 0) {
+      const size_t gct_bytes = (size_t)3 << ((bytes[10] & 0x07u) + 1u);
+      if (gct_bytes > len - pos) {
+        if (err) *err = "truncated or incomplete image data";
+        return false;
+      }
+      pos += gct_bytes;
+    }
+    auto skip_sub_blocks = [&]() -> bool {
+      while (true) {
+        if (pos >= len) return false;
+        const uint8_t sub_len = bytes[pos++];
+        if (sub_len == 0) return true;
+        if ((size_t)sub_len > len - pos) return false;
+        pos += sub_len;
+      }
+    };
+    bool saw_image = false;
+    while (pos < len) {
+      const uint8_t blk = bytes[pos++];
+      if (blk == 0x3B) {
+        if (saw_image) return true;
+        if (err) *err = "truncated or incomplete image data";
+        return false;
+      }
+      if (blk == 0x2C) {
+        if (pos + 9 > len) break;
+        const uint8_t packed = bytes[pos + 8];
+        pos += 9;
+        if ((packed & 0x80u) != 0) {
+          const size_t lct_bytes = (size_t)3 << ((packed & 0x07u) + 1u);
+          if (lct_bytes > len - pos) break;
+          pos += lct_bytes;
+        }
+        if (pos >= len) break;
+        pos++;  // LZW minimum code size
+        if (!skip_sub_blocks()) break;
+        saw_image = true;
+      } else if (blk == 0x21) {
+        if (pos >= len) break;
+        pos++;  // extension label
+        if (!skip_sub_blocks()) break;
+      } else {
+        break;
+      }
+    }
+    if (err) *err = "truncated or incomplete image data";
+    return false;
+  }
+  if (CFStringCompare(uti, CFSTR("com.microsoft.bmp"), 0) == kCFCompareEqualTo) {
+    if (len < 26 || bytes[0] != 'B' || bytes[1] != 'M') {
+      if (err) *err = "truncated or incomplete image data";
+      return false;
+    }
+    const uint32_t bf_size = read_le32(bytes + 2);
+    const uint32_t bf_off = read_le32(bytes + 10);
+    const uint32_t dib_size = read_le32(bytes + 14);
+    if (dib_size < 12 || (size_t)dib_size > len - 14 ||
+        (size_t)bf_off < 14 + (size_t)dib_size || (size_t)bf_off >= len ||
+        (bf_size != 0 && (bf_size < bf_off || (size_t)bf_size > len))) {
+      if (err) *err = "truncated or incomplete image data";
+      return false;
+    }
+    const size_t avail_px = len - (size_t)bf_off;
+    if (dib_size == 12) {
+      const uint64_t w = read_le16(bytes + 18);
+      const uint64_t h = read_le16(bytes + 20);
+      const uint64_t bpp = read_le16(bytes + 24);
+      if (w == 0 || h == 0 || bpp == 0) {
+        if (err) *err = "truncated or incomplete image data";
+        return false;
+      }
+      const uint64_t row_stride = ((w * bpp + 31ull) / 32ull) * 4ull;
+      if (row_stride == 0 || h > (uint64_t)avail_px / row_stride) {
+        if (err) *err = "truncated or incomplete image data";
+        return false;
+      }
+    } else if (dib_size >= 40) {
+      const int64_t w = (int64_t)(int32_t)read_le32(bytes + 18);
+      const int64_t hs = (int64_t)(int32_t)read_le32(bytes + 22);
+      const int64_t h = hs < 0 ? -hs : hs;
+      const uint64_t bpp = read_le16(bytes + 28);
+      const uint32_t comp = read_le32(bytes + 30);
+      const uint32_t img_size = read_le32(bytes + 34);
+      if (w <= 0 || h <= 0 || (img_size > 0 && (size_t)img_size > avail_px)) {
+        if (err) *err = "truncated or incomplete image data";
+        return false;
+      }
+      if ((comp == 0 || comp == 3) && bpp > 0) {
+        const uint64_t row_stride = (((uint64_t)w * bpp + 31ull) / 32ull) * 4ull;
+        if (row_stride == 0 || (uint64_t)h > (uint64_t)avail_px / row_stride) {
+          if (err) *err = "truncated or incomplete image data";
+          return false;
+        }
+      }
+    }
+    return true;
   }
   return true;
 }
@@ -384,8 +539,10 @@ void resize_rgb_bicubic(const uint8_t* src, int in_w, int in_h, uint8_t* dst, in
 
 VisionLimits VisionLimits::from_env() {
   VisionLimits l;
-  l.max_images_per_request = (int)std::max<int64_t>(1, env_int("MACSEEK_VISION_MAX_IMAGES", l.max_images_per_request));
-  l.max_image_edge = (int)std::max<int64_t>(64, env_int("MACSEEK_VISION_MAX_EDGE", l.max_image_edge));
+  l.max_images_per_request = (int)std::clamp<int64_t>(
+      env_int("MACSEEK_VISION_MAX_IMAGES", l.max_images_per_request), 1, INT_MAX);
+  l.max_image_edge = (int)std::clamp<int64_t>(
+      env_int("MACSEEK_VISION_MAX_EDGE", l.max_image_edge), 64, INT_MAX);
   l.max_image_pixels = (uint64_t)std::max<int64_t>(4096, env_int("MACSEEK_VISION_MAX_IMAGE_PIXELS", (int64_t)l.max_image_pixels));
   l.max_request_pixels = (uint64_t)std::max<int64_t>(4096, env_int("MACSEEK_VISION_MAX_REQUEST_PIXELS", (int64_t)l.max_request_pixels));
   l.max_image_bytes = (size_t)std::max<int64_t>(4096, env_int("MACSEEK_VISION_MAX_IMAGE_BYTES", (int64_t)l.max_image_bytes));
@@ -721,16 +878,78 @@ bool VisionEncoder::inspect_image_header_and_open(const uint8_t* bytes, size_t l
     }
     return true;
   };
-  // Fast raw container header pre-check (catches extreme PNG IHDR / GIF LSD decompression bombs before ImageIO opens them).
+  // Fast raw container header pre-check (catches extreme PNG/GIF/JPEG/WebP/BMP decompression bombs before ImageIO opens them).
   if (len >= 24 && memcmp(bytes, "\x89PNG\r\n\x1a\n", 8) == 0 && memcmp(bytes + 12, "IHDR", 4) == 0) {
-    auto be32 = [](const uint8_t* p) -> uint32_t {
-      return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
-    };
-    if (!check_dims((int64_t)be32(bytes + 16), (int64_t)be32(bytes + 20))) return false;
+    if (!check_dims((int64_t)read_be32(bytes + 16), (int64_t)read_be32(bytes + 20))) return false;
   } else if (len >= 10 && (memcmp(bytes, "GIF87a", 6) == 0 || memcmp(bytes, "GIF89a", 6) == 0)) {
-    const int64_t gw = (int64_t)(bytes[6] | ((uint32_t)bytes[7] << 8));
-    const int64_t gh = (int64_t)(bytes[8] | ((uint32_t)bytes[9] << 8));
-    if (!check_dims(gw, gh)) return false;
+    if (!check_dims((int64_t)read_le16(bytes + 6), (int64_t)read_le16(bytes + 8))) return false;
+  } else if (len >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8) {
+    size_t pos = 2;
+    while (pos < len) {
+      if (bytes[pos] != 0xFF) break;
+      while (pos < len && bytes[pos] == 0xFF) pos++;
+      if (pos >= len) break;
+      const uint8_t marker = bytes[pos++];
+      if (marker == 0xD9 || marker == 0xDA) break;
+      if (marker == 0x00 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) continue;
+      if (pos + 2 > len) break;
+      const size_t seg_len = (size_t)read_be16(bytes + pos);
+      if (seg_len < 2 || seg_len > len - pos) break;
+      const bool is_sof =
+          (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC);
+      if (is_sof && seg_len >= 7) {
+        const int64_t jh = (int64_t)read_be16(bytes + pos + 3);
+        const int64_t jw = (int64_t)read_be16(bytes + pos + 5);
+        if (!check_dims(jw, jh)) return false;
+        break;
+      }
+      pos += seg_len;
+    }
+  } else if (len >= 12 && memcmp(bytes, "RIFF", 4) == 0 && memcmp(bytes + 8, "WEBP", 4) == 0) {
+    size_t pos = 12;
+    while (pos + 8 <= len) {
+      const uint8_t* fcc = bytes + pos;
+      const uint32_t csz = read_le32(bytes + pos + 4);
+      const uint8_t* payload = bytes + pos + 8;
+      const size_t avail = len - pos - 8;
+      if (memcmp(fcc, "VP8X", 4) == 0) {
+        if (csz >= 10 && avail >= 10) {
+          const int64_t ww = 1 + ((int64_t)payload[4] | ((int64_t)payload[5] << 8) | ((int64_t)payload[6] << 16));
+          const int64_t wh = 1 + ((int64_t)payload[7] | ((int64_t)payload[8] << 8) | ((int64_t)payload[9] << 16));
+          if (!check_dims(ww, wh)) return false;
+        }
+        break;
+      } else if (memcmp(fcc, "VP8 ", 4) == 0) {
+        if (csz >= 10 && avail >= 10 && (payload[0] & 1u) == 0 &&
+            payload[3] == 0x9D && payload[4] == 0x01 && payload[5] == 0x2A) {
+          const int64_t ww = (int64_t)(read_le16(payload + 6) & 0x3FFFu);
+          const int64_t wh = (int64_t)(read_le16(payload + 8) & 0x3FFFu);
+          if (!check_dims(ww, wh)) return false;
+        }
+        break;
+      } else if (memcmp(fcc, "VP8L", 4) == 0) {
+        if (csz >= 5 && avail >= 5 && payload[0] == 0x2F) {
+          const uint32_t bits = read_le32(payload + 1);
+          const int64_t ww = 1 + (int64_t)(bits & 0x3FFFu);
+          const int64_t wh = 1 + (int64_t)((bits >> 14) & 0x3FFFu);
+          if (!check_dims(ww, wh)) return false;
+        }
+        break;
+      }
+      if ((size_t)csz > avail) break;
+      pos += 8 + (size_t)csz;
+      if ((csz & 1u) && pos < len) pos++;
+    }
+  } else if (len >= 26 && bytes[0] == 'B' && bytes[1] == 'M') {
+    const uint32_t dib_size = read_le32(bytes + 14);
+    if (dib_size == 12) {
+      if (!check_dims((int64_t)read_le16(bytes + 18), (int64_t)read_le16(bytes + 20))) return false;
+    } else if (dib_size >= 40) {
+      const int64_t bw = (int64_t)(int32_t)read_le32(bytes + 18);
+      const int64_t bh_signed = (int64_t)(int32_t)read_le32(bytes + 22);
+      const int64_t bh = bh_signed < 0 ? -bh_signed : bh_signed;
+      if (!check_dims(bw, bh)) return false;
+    }
   }
   int64_t w64 = 0, h64 = 0;
   CGImageSourceRef src = nullptr;

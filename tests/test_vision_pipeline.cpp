@@ -15,7 +15,9 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -498,6 +500,82 @@ void test_deterministic_first_error_and_cancellation() {
   printf("test_vision_pipeline: deterministic first-error ordering & clean cancellation OK\n");
 }
 
+void test_producer_exception_safety() {
+  // Case A: Producer throws std::bad_alloc on index 1 of 4 -> returns false cleanly without std::terminate().
+  {
+    std::atomic<size_t> max_prepared{0};
+    std::vector<size_t> consumed;
+    std::string err;
+    bool over = true;
+    const bool ok = run_vision_pipeline<int>(
+        4, 2,
+        [&](size_t idx, int& out, std::string&, bool&) {
+          max_prepared.store(idx, std::memory_order_relaxed);
+          if (idx == 1) throw std::bad_alloc();
+          out = (int)idx;
+          return true;
+        },
+        [&](size_t idx, int&& val, std::string&, bool&) {
+          CHECK(val == (int)idx);
+          consumed.push_back(idx);
+          return true;
+        },
+        &err, &over);
+    CHECK(!ok && !over && !err.empty());
+    CHECK(consumed.size() == 1 && consumed[0] == 0);
+    CHECK(max_prepared.load() == 1);
+  }
+
+  // Case B: Producer throws std::runtime_error on index 2 of 5 -> propagates error message cleanly.
+  {
+    std::atomic<size_t> max_prepared{0};
+    std::vector<size_t> consumed;
+    std::string err;
+    bool over = true;
+    const bool ok = run_vision_pipeline<int>(
+        5, 2,
+        [&](size_t idx, int& out, std::string&, bool&) {
+          max_prepared.store(idx, std::memory_order_relaxed);
+          if (idx == 2) throw std::runtime_error("producer boom");
+          out = (int)idx;
+          return true;
+        },
+        [&](size_t idx, int&& val, std::string&, bool&) {
+          CHECK(val == (int)idx);
+          consumed.push_back(idx);
+          return true;
+        },
+        &err, &over);
+    CHECK(!ok && !over && err.find("producer boom") != std::string::npos);
+    CHECK(consumed.size() == 2 && consumed[0] == 0 && consumed[1] == 1);
+    CHECK(max_prepared.load() == 2);
+  }
+
+  // Case C: Producer throws non-std::exception -> caught by catch(...) without terminating.
+  {
+    std::vector<size_t> consumed;
+    std::string err;
+    bool over = true;
+    const bool ok = run_vision_pipeline<int>(
+        3, 1,
+        [&](size_t idx, int& out, std::string&, bool&) {
+          if (idx == 1) throw 42;
+          out = (int)idx;
+          return true;
+        },
+        [&](size_t idx, int&& val, std::string&, bool&) {
+          CHECK(val == (int)idx);
+          consumed.push_back(idx);
+          return true;
+        },
+        &err, &over);
+    CHECK(!ok && !over && !err.empty());
+    CHECK(consumed.size() == 1 && consumed[0] == 0);
+  }
+
+  printf("test_vision_pipeline: producer thread exception safety (bad_alloc, runtime_error, unknown) OK\n");
+}
+
 void test_hash128_bytes() {
   // 1. Empty and null inputs: safe against nullptr, deterministic, and VisionHashKey zero-hash contract.
   {
@@ -625,5 +703,6 @@ int main() {
   test_pre_decode_cache_hits_and_eviction();
   test_pixel_budget_enforcement_and_cached_deduction();
   test_deterministic_first_error_and_cancellation();
+  test_producer_exception_safety();
   return 0;
 }
