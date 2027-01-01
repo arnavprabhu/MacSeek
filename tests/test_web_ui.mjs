@@ -530,6 +530,9 @@ function createHarness(initialMsgs = [], opts = {}) {
       if (sel === "#seg-format button") {
         return segFormatBtns;
       }
+      if (sel === "button.api") {
+        return [byId.get("api-base"), byId.get("api-curl")];
+      }
       return [];
     },
     addEventListener: (type, fn) => {
@@ -650,7 +653,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;const __initPropsInFlight = propsInFlight; globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeMeta, sanitizeNodeData, buildCleanTreeData, serializeTree, invalidateNodeBytes, stripAttachmentTextFromTreeData, deleteSubtree, markPathToRoot, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getServerProps: () => serverProps, getServerReachability: () => serverReachability, currentModel, isVisionLoaded, clearInitProps: () => { if (propsInFlight === __initPropsInFlight) { propsInFlight = null; propsSeq++; } }, applyVisionProps, getBudgetState: () => budgetState, computeDraftKey, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, renderFields, getBusy: () => busy, setBusy, findNextUserTurnIndex, trimOldestTurn, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback, exportTranscript, exportMarkdown, formatTranscriptMarkdown, parseAndValidateImportedTree, importTranscriptFile };`;
+  const instrumented = `${script}\n;const __initPropsInFlight = propsInFlight; globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeMeta, sanitizeNodeData, buildCleanTreeData, serializeTree, invalidateNodeBytes, stripAttachmentTextFromTreeData, deleteSubtree, markPathToRoot, buildBody, updateCurl, scheduleCurlUpdate, isCurlVisible, getCurlDirty: () => curlDirty, getCurlTimer: () => curlTimer, setSettingsOpen, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getServerProps: () => serverProps, getServerReachability: () => serverReachability, currentModel, isVisionLoaded, clearInitProps: () => { if (propsInFlight === __initPropsInFlight) { propsInFlight = null; propsSeq++; } }, applyVisionProps, getBudgetState: () => budgetState, computeDraftKey, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, renderFields, getBusy: () => busy, setBusy, findNextUserTurnIndex, trimOldestTurn, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback, exportTranscript, exportMarkdown, formatTranscriptMarkdown, parseAndValidateImportedTree, importTranscriptFile };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -5681,3 +5684,126 @@ test("mobile Escape closes the settings drawer and focuses #togglesettings while
   await genPromise;
   assert.equal(aborted, true, "Escape with no dialog/drawer open should abort generation");
 });
+
+test("hidden #api-curl defers serialization and timers across collapsed sidebar, Engine tab, and hidden document, then flushes on reveal", () => {
+  const h = createHarness([{ role: "user", content: "Initial message" }]);
+  const curlEl = h.byId.get("api-curl");
+  const codeEl = curlEl.querySelector("code");
+  const input = h.byId.get("input");
+
+  assert.equal(h.api.isCurlVisible(), true);
+  assert.equal(h.api.getCurlDirty(), false);
+  assert.ok(codeEl.textContent.includes("Initial message"));
+
+  let bodyStringifyCalls = 0;
+  const origStringify = h.vmJSON.stringify;
+  h.vmJSON.stringify = (val, ...rest) => {
+    if (val && typeof val === "object" && Array.isArray(val.messages)) bodyStringifyCalls++;
+    return origStringify(val, ...rest);
+  };
+
+  try {
+    // 1. Collapsed sidebar skips both scheduleCurlUpdate timers and direct updateCurl serialization.
+    h.byId.get("togglesettings").click();
+    assert.equal(h.api.isCurlVisible(), false);
+    bodyStringifyCalls = 0;
+    input.value = "Hidden sidebar draft";
+    h.api.scheduleCurlUpdate(200);
+    assert.equal(h.api.getCurlTimer(), null, "scheduleCurlUpdate must not schedule a timer when sidebar is collapsed");
+    assert.equal(h.api.getCurlDirty(), true);
+    h.api.updateCurl();
+    assert.equal(bodyStringifyCalls, 0, "updateCurl must skip JSON.stringify while sidebar is collapsed");
+    assert.ok(!codeEl.textContent.includes("Hidden sidebar draft"));
+
+    // Expanding sidebar flushes dirty curl immediately.
+    h.byId.get("togglesettings").click();
+    assert.equal(h.api.isCurlVisible(), true);
+    assert.equal(h.api.getCurlDirty(), false);
+    assert.equal(bodyStringifyCalls, 1, "Revealing sidebar must serialize once");
+    assert.ok(codeEl.textContent.includes("Hidden sidebar draft"));
+
+    // 2. Switching to Engine tab cancels any pending curl timer and defers subsequent updates.
+    bodyStringifyCalls = 0;
+    input.value = "Pending before engine tab";
+    h.api.scheduleCurlUpdate(200);
+    assert.notEqual(h.api.getCurlTimer(), null);
+    h.byId.get("tab-btn-engine").click();
+    assert.equal(h.api.isCurlVisible(), false);
+    assert.equal(h.api.getCurlTimer(), null, "Switching to Engine tab must cancel pending curl timer");
+    assert.equal(h.api.getCurlDirty(), true);
+
+    input.value = "Engine tab draft";
+    h.api.scheduleCurlUpdate(200);
+    h.api.updateCurl();
+    assert.equal(h.api.getCurlTimer(), null);
+    assert.equal(bodyStringifyCalls, 0, "Updates on Engine tab must not call JSON.stringify");
+    assert.ok(!codeEl.textContent.includes("Engine tab draft"));
+
+    // Switching back to Settings tab flushes immediately.
+    h.byId.get("tab-btn-settings").click();
+    assert.equal(h.api.isCurlVisible(), true);
+    assert.equal(h.api.getCurlDirty(), false);
+    assert.equal(bodyStringifyCalls, 1, "Returning to Settings tab must serialize once");
+    assert.ok(codeEl.textContent.includes("Engine tab draft"));
+
+    // 3. Hidden document defers updates and flushes on visibilitychange when Settings is visible.
+    bodyStringifyCalls = 0;
+    h.setHidden(true);
+    assert.equal(h.api.isCurlVisible(), false);
+    input.value = "Background tab draft";
+    h.api.scheduleCurlUpdate(200);
+    h.api.updateCurl();
+    assert.equal(h.api.getCurlTimer(), null);
+    assert.equal(h.api.getCurlDirty(), true);
+    assert.equal(bodyStringifyCalls, 0, "Updates while document.hidden is true must not call JSON.stringify");
+    assert.ok(!codeEl.textContent.includes("Background tab draft"));
+
+    h.setHidden(false);
+    assert.equal(h.api.isCurlVisible(), true);
+    assert.equal(h.api.getCurlDirty(), false);
+    assert.equal(bodyStringifyCalls, 1, "Returning document to visible must flush dirty curl once");
+    assert.ok(codeEl.textContent.includes("Background tab draft"));
+
+    // 4. Returning document to visible while Engine tab is active keeps curl deferred.
+    bodyStringifyCalls = 0;
+    h.byId.get("tab-btn-engine").click();
+    h.setHidden(true);
+    input.value = "Still hidden on engine";
+    h.api.updateCurl();
+    h.setHidden(false);
+    assert.equal(h.api.getCurlDirty(), true);
+    assert.equal(bodyStringifyCalls, 0, "Visibility reveal while Engine tab is active must not serialize");
+  } finally {
+    h.vmJSON.stringify = origStringify;
+  }
+});
+
+test("clicking #api-curl forces fresh serialization when dirty even if hidden (mobile/collapsed)", async () => {
+  const h = createHarness([{ role: "user", content: "Mobile start" }], { mobile: true });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  const curlEl = h.byId.get("api-curl");
+  const codeEl = curlEl.querySelector("code");
+  const input = h.byId.get("input");
+
+  // On mobile startup, sidebar drawer is closed so #api-curl stays unrendered and dirty.
+  assert.equal(h.api.isCurlVisible(), false);
+  assert.equal(h.api.getCurlDirty(), true);
+  assert.equal(codeEl.textContent, "");
+
+  input.value = "Programmatic copy payload";
+  h.api.updateCurl();
+  assert.equal(codeEl.textContent, "", "Hidden updateCurl must remain deferred before click");
+
+  // Programmatic click on #api-curl while hidden forces updateCurl(true) and copies fresh output.
+  curlEl.click();
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(h.api.getCurlDirty(), false);
+  assert.ok(curlEl.dataset.copy.includes("Programmatic copy payload"));
+  assert.equal(codeEl.textContent, curlEl.dataset.copy);
+  assert.equal(h.copied.length, 1);
+  assert.equal(h.copied[0], curlEl.dataset.copy);
+  assert.ok(h.copied[0].includes("Mobile start"));
+});
+
