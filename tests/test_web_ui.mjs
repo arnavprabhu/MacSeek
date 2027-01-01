@@ -5611,3 +5611,245 @@ test("mobile Escape closes the settings drawer and focuses #togglesettings while
   await genPromise;
   assert.equal(aborted, true, "Escape with no dialog/drawer open should abort generation");
 });
+
+function totalInnerHTMLWrites(node) {
+  let sum = node.innerHTMLWrites || 0;
+  for (const c of node.children || []) sum += totalInnerHTMLWrites(c);
+  return sum;
+}
+
+test("render() reconciles unchanged <article> nodes across Edit, Cancel Edit, Escape, Dismiss Error, Branch Switch, Tool Save, and Continue/Regen/Retry", async () => {
+  const h = createHarness([
+    { role: "user", content: "Turn 1 user" },
+    { role: "assistant", content: "Turn 1 **assistant**", reasoning: "Thought 1" },
+    { role: "user", content: "Turn 2 user" },
+    { role: "assistant", content: "Turn 2 **assistant**", error: "Temporary failure" },
+  ]);
+  const clickAct = (act, id, extra = {}) => {
+    const btn = {
+      dataset: { act, id, ...extra },
+      disabled: false,
+      closest: (sel) => (sel === "button[data-act]" ? btn : null),
+    };
+    h.log.dispatchEvent({ type: "click", target: btn });
+  };
+
+  let nodes = [...h.log.children];
+  assert.equal(nodes.length, 4);
+  const path0 = h.api.getMsgs();
+  const baseWrites = nodes.map(totalInnerHTMLWrites);
+
+  // 1. Edit message 2 (Turn 2 user) -> only node 2 is rebuilt; nodes 0, 1, 3 keep identity and 0 extra innerHTMLWrites.
+  clickAct("edit", path0[2].id);
+  let after = [...h.log.children];
+  assert.equal(after.length, 4);
+  assert.equal(after[0], nodes[0]);
+  assert.equal(after[1], nodes[1]);
+  assert.notEqual(after[2], nodes[2], "Edited node must be rebuilt with inline editor");
+  assert.ok(after[2].querySelector(".inline-edit"), "Edited node should contain inline textarea");
+  assert.equal(after[3], nodes[3]);
+  assert.equal(totalInnerHTMLWrites(after[0]), baseWrites[0]);
+  assert.equal(totalInnerHTMLWrites(after[1]), baseWrites[1]);
+  assert.equal(totalInnerHTMLWrites(after[3]), baseWrites[3]);
+
+  // 2. Cancel Edit -> only node 2 is rebuilt back to display mode; nodes 0, 1, 3 untouched.
+  const editingNode2 = after[2];
+  clickAct("cancel-edit", path0[2].id);
+  after = [...h.log.children];
+  assert.equal(after[0], nodes[0]);
+  assert.equal(after[1], nodes[1]);
+  assert.notEqual(after[2], editingNode2);
+  assert.equal(after[2].querySelector(".inline-edit"), null);
+  assert.equal(after[3], nodes[3]);
+  assert.equal(totalInnerHTMLWrites(after[0]), baseWrites[0]);
+  assert.equal(totalInnerHTMLWrites(after[1]), baseWrites[1]);
+  assert.equal(totalInnerHTMLWrites(after[3]), baseWrites[3]);
+
+  // 3. Edit + Escape -> only node 2 is rebuilt; nodes 0, 1, 3 untouched.
+  const restoredNode2 = after[2];
+  const writesRestored2 = totalInnerHTMLWrites(restoredNode2);
+  clickAct("edit", path0[2].id);
+  const inlineTa = after[2] !== h.log.children[2] ? h.log.children[2].querySelector(".inline-edit") : null;
+  assert.ok(inlineTa);
+  h.document.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  after = [...h.log.children];
+  assert.equal(after[0], nodes[0]);
+  assert.equal(after[1], nodes[1]);
+  assert.equal(after[2].querySelector(".inline-edit"), null);
+  assert.equal(after[3], nodes[3]);
+  assert.equal(totalInnerHTMLWrites(after[0]), baseWrites[0]);
+  assert.equal(totalInnerHTMLWrites(after[1]), baseWrites[1]);
+  assert.equal(totalInnerHTMLWrites(after[3]), baseWrites[3]);
+  assert.ok(writesRestored2 > 0);
+
+  // 4. Dismiss Error on message 3 (in-place delete node.error) -> only node 3 is rebuilt; nodes 0, 1, 2 untouched.
+  const preDismiss = [...h.log.children];
+  const preDismissWrites = preDismiss.map(totalInnerHTMLWrites);
+  clickAct("dismiss", path0[3].id);
+  after = [...h.log.children];
+  assert.equal(after[0], preDismiss[0]);
+  assert.equal(after[1], preDismiss[1]);
+  assert.equal(after[2], preDismiss[2]);
+  assert.notEqual(after[3], preDismiss[3], "Dismissed error node must rebuild to remove .err");
+  assert.equal(after[3].querySelector(".slot-err").innerHTML, "");
+  assert.equal(totalInnerHTMLWrites(after[0]), preDismissWrites[0]);
+  assert.equal(totalInnerHTMLWrites(after[1]), preDismissWrites[1]);
+  assert.equal(totalInnerHTMLWrites(after[2]), preDismissWrites[2]);
+
+  // 5. Branch Switch on message 3 -> shared prefix (nodes 0, 1, 2) keeps identity and 0 extra writes.
+  const siblingAsst = h.api.addNode(path0[2].id, { role: "assistant", content: "Turn 2 alt branch", meta: { finish: "length" } });
+  h.api.render();
+  const preSwitch = [...h.log.children];
+  const preSwitchWrites = preSwitch.map(totalInnerHTMLWrites);
+  assert.equal(preSwitch[0], preDismiss[0]);
+  assert.equal(preSwitch[1], preDismiss[1]);
+  assert.equal(preSwitch[2], preDismiss[2]);
+  assert.equal(preSwitch[3].dataset.id, siblingAsst.id);
+  assert.ok(preSwitch[3].querySelector(".slot-tools").innerHTML.includes("2 / 2"));
+
+  clickAct("prev", siblingAsst.id);
+  after = [...h.log.children];
+  assert.equal(after[0], preSwitch[0]);
+  assert.equal(after[1], preSwitch[1]);
+  assert.equal(after[2], preSwitch[2]);
+  assert.equal(after[3].dataset.id, path0[3].id);
+  assert.ok(after[3].querySelector(".slot-tools").innerHTML.includes("1 / 2"));
+  assert.equal(totalInnerHTMLWrites(after[0]), preSwitchWrites[0]);
+  assert.equal(totalInnerHTMLWrites(after[1]), preSwitchWrites[1]);
+  assert.equal(totalInnerHTMLWrites(after[2]), preSwitchWrites[2]);
+
+  // Switch back to siblingAsst (finish: "length") and test Continue, Regen, and Retry.
+  clickAct("next", path0[3].id);
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: " continued" }, finish_reason: "stop" }] })}\n\n`,
+        `data: [DONE]\n\n`,
+      ]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "m", context_used: 0, context_max: 4096, requests: 1, last: {} }) };
+  });
+
+  // 6. Continue -> prefix nodes 0, 1, 2 keep identity and 0 extra writes; finalized node 3 is reused on subsequent render().
+  const preGen = [...h.log.children];
+  const preGenWrites = preGen.map(totalInnerHTMLWrites);
+  clickAct("continue", siblingAsst.id);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  h.flushRaf();
+  await new Promise((r) => setImmediate(r));
+  after = [...h.log.children];
+  assert.equal(after[0], preGen[0]);
+  assert.equal(after[1], preGen[1]);
+  assert.equal(after[2], preGen[2]);
+  assert.equal(totalInnerHTMLWrites(after[0]), preGenWrites[0]);
+  assert.equal(totalInnerHTMLWrites(after[1]), preGenWrites[1]);
+  assert.equal(totalInnerHTMLWrites(after[2]), preGenWrites[2]);
+
+  // Subsequent render() after finalizeActiveMessage() must reuse the finalized assistant node too.
+  const finalizedNode3 = after[3];
+  const finalizedWrites3 = totalInnerHTMLWrites(finalizedNode3);
+  h.api.render();
+  assert.equal(h.log.children[3], finalizedNode3, "finalizeActiveMessage() must refresh render metadata so render() reuses node");
+  assert.equal(totalInnerHTMLWrites(h.log.children[3]), finalizedWrites3);
+
+  // 7. Regen -> prefix nodes 0, 1, 2 keep identity and 0 extra writes.
+  clickAct("regen", siblingAsst.id);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  h.flushRaf();
+  await new Promise((r) => setImmediate(r));
+  after = [...h.log.children];
+  assert.equal(after[0], preGen[0]);
+  assert.equal(after[1], preGen[1]);
+  assert.equal(after[2], preGen[2]);
+  assert.equal(totalInnerHTMLWrites(after[0]), preGenWrites[0]);
+  assert.equal(totalInnerHTMLWrites(after[1]), preGenWrites[1]);
+  assert.equal(totalInnerHTMLWrites(after[2]), preGenWrites[2]);
+
+  // 8. Retry on a failed node -> prefix nodes 0, 1, 2 keep identity and 0 extra writes.
+  const latestId = after[3].dataset.id;
+  h.api.getTree().nodes[latestId].error = "Network glitch";
+  h.api.render();
+  assert.equal(h.log.children[0], preGen[0]);
+  assert.equal(h.log.children[1], preGen[1]);
+  assert.equal(h.log.children[2], preGen[2]);
+  clickAct("retry", latestId, { i: "3" });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  h.flushRaf();
+  await new Promise((r) => setImmediate(r));
+  after = [...h.log.children];
+  assert.equal(after[0], preGen[0]);
+  assert.equal(after[1], preGen[1]);
+  assert.equal(after[2], preGen[2]);
+  assert.equal(totalInnerHTMLWrites(after[0]), preGenWrites[0]);
+  assert.equal(totalInnerHTMLWrites(after[1]), preGenWrites[1]);
+  assert.equal(totalInnerHTMLWrites(after[2]), preGenWrites[2]);
+});
+
+test("render() invalidates only affected nodes when tool calls resolve or branch counts change", () => {
+  const h = createHarness([
+    { role: "user", content: "Earlier turn" },
+    { role: "assistant", content: "Earlier answer" },
+    { role: "user", content: "Check weather" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [
+        { id: "call_a", type: "function", function: { name: "get_weather", arguments: '{"city":"SF"}' } },
+        { id: "call_b", type: "function", function: { name: "get_time", arguments: '{"tz":"PST"}' } },
+      ],
+    },
+  ]);
+
+  const initial = [...h.log.children];
+  const initialWrites = initial.map(totalInnerHTMLWrites);
+  const path = h.api.getMsgs();
+  const asstId = path[3].id;
+
+  // Save tool result for call_a -> nodes 0, 1, 2 keep identity and 0 extra writes; node 3 rebuilds with RESULT SUBMITTED for call_a; node 4 added.
+  h.api.toolDrafts[`${asstId}:call_a`] = '{"temp":72}';
+  const saveBtn = {
+    dataset: { act: "tool-save", id: asstId, i: "3", callId: "call_a" },
+    disabled: false,
+    closest: (sel) => (sel === "button[data-act]" ? saveBtn : null),
+  };
+  h.log.dispatchEvent({ type: "click", target: saveBtn });
+
+  const afterTool = [...h.log.children];
+  assert.equal(afterTool.length, 5);
+  assert.equal(afterTool[0], initial[0]);
+  assert.equal(afterTool[1], initial[1]);
+  assert.equal(afterTool[2], initial[2]);
+  assert.equal(totalInnerHTMLWrites(afterTool[0]), initialWrites[0]);
+  assert.equal(totalInnerHTMLWrites(afterTool[1]), initialWrites[1]);
+  assert.equal(totalInnerHTMLWrites(afterTool[2]), initialWrites[2]);
+  assert.notEqual(afterTool[3], initial[3], "Assistant node with newly resolved tool call must rebuild");
+  assert.ok(afterTool[3].querySelector(".slot-tool-calls").innerHTML.includes("RESULT SUBMITTED"));
+  assert.equal(afterTool[4].dataset.i, "4");
+  assert.ok(afterTool[4].innerHTML.includes("get_weather"));
+
+  // Adding a sibling to node 1 changes only node 1's branch count; nodes 0, 2, 3, 4 stay mounted.
+  const preBranch = [...h.log.children];
+  const preBranchWrites = preBranch.map(totalInnerHTMLWrites);
+  const activeLeafBefore = h.api.getTree().activeLeafId;
+  const altNode = h.api.addNode(path[0].id, { role: "assistant", content: "Alt earlier answer" });
+  h.api.getTree().activeLeafId = activeLeafBefore;
+  h.api.markPathToRoot(activeLeafBefore);
+  h.api.render();
+
+  const afterBranch = [...h.log.children];
+  assert.equal(afterBranch.length, 5);
+  assert.equal(afterBranch[0], preBranch[0]);
+  assert.notEqual(afterBranch[1], preBranch[1], "Node whose sibling count changed must rebuild");
+  assert.ok(afterBranch[1].querySelector(".slot-tools").innerHTML.includes("1 / 2"));
+  assert.equal(afterBranch[2], preBranch[2]);
+  assert.equal(afterBranch[3], preBranch[3]);
+  assert.equal(afterBranch[4], preBranch[4]);
+  assert.equal(totalInnerHTMLWrites(afterBranch[0]), preBranchWrites[0]);
+  assert.equal(totalInnerHTMLWrites(afterBranch[2]), preBranchWrites[2]);
+  assert.equal(totalInnerHTMLWrites(afterBranch[3]), preBranchWrites[3]);
+  assert.equal(totalInnerHTMLWrites(afterBranch[4]), preBranchWrites[4]);
+  assert.ok(altNode.id);
+});
