@@ -3765,12 +3765,10 @@ async function commitInlineEdit(nodeId, sendAfter) {
   renderTray();
   updateCurl();
   if (sendAfter && node.role === "user") {
-    await withPreSendGuards(
-      { includeDraft: false, includeStaged: false },
-      () => generate(),
-      () => scheduleBudget(true)
-    );
-    restoreFocus(["#send", "#input"]);
+    await launchTranscriptGeneration({
+      guardOpts: { includeDraft: false, includeStaged: false },
+      onBlocked: () => scheduleBudget(true),
+    });
   } else {
     scheduleBudget(true);
     restoreFocus([() => findMsgControl(created.id, 'button[data-act="edit"]'), "#input"]);
@@ -3949,14 +3947,13 @@ $("#log").addEventListener("click", async (e) => {
     editingId = null;
     const sibling = addNode(node.parentId, { role: "assistant", content: "", reasoning: "" });
     save(); renderTray(); updateCurl(); scheduleBudget(true);
-    generate({ targetNode: sibling });
-    $("#send").focus();
+    launchTranscriptGeneration({ genOpts: { targetNode: sibling } });
     return;
   }
   if (act === "continue") {
     if (!ensureValidTools() || !validateBeforeSend()) return;
     editingId = null;
-    generate({ continueNode: node });
+    launchTranscriptGeneration({ genOpts: { continueNode: node } });
     return;
   }
   if (act === "retry") {
@@ -3966,7 +3963,7 @@ $("#log").addEventListener("click", async (e) => {
     deleteSubtree(id);
     const targetNode = addNode(parentId, { role: "assistant", content: "", reasoning: "" });
     save(); renderTray(); updateCurl(); scheduleBudget(true);
-    generate({ targetNode });
+    launchTranscriptGeneration({ genOpts: { targetNode } });
     return;
   }
   if (act === "trim-retry") {
@@ -3978,7 +3975,7 @@ $("#log").addEventListener("click", async (e) => {
     const targetNode = addNode(parentId, { role: "assistant", content: "", reasoning: "" });
     trimOldestTurn(true);
     save(); renderTray(); updateCurl(); scheduleBudget(true);
-    generate({ targetNode });
+    launchTranscriptGeneration({ genOpts: { targetNode } });
     return;
   }
   if (act === "dismiss") {
@@ -4009,12 +4006,10 @@ $("#log").addEventListener("click", async (e) => {
     delete toolDrafts[key];
     save(); render(); updateCurl();
     if (act === "tool-submit") {
-      await withPreSendGuards(
-        { includeDraft: false, includeStaged: false },
-        () => generate(),
-        () => scheduleBudget(true)
-      );
-      restoreFocus(["#send", "#input"]);
+      await launchTranscriptGeneration({
+        guardOpts: { includeDraft: false, includeStaged: false },
+        onBlocked: () => scheduleBudget(true),
+      });
     } else {
       scheduleBudget(true);
       restoreFocus([
@@ -4042,15 +4037,17 @@ $("#log").addEventListener("click", async (e) => {
       delete toolDrafts[key];
     }
     save(); render(); updateCurl();
-    await withPreSendGuards(
-      { includeDraft: false, includeStaged: false },
-      () => generate(),
-      () => scheduleBudget(true)
-    );
+    await launchTranscriptGeneration({
+      guardOpts: { includeDraft: false, includeStaged: false },
+      onBlocked: () => scheduleBudget(true),
+    });
     return;
   }
   if (act === "tool-continue") {
-    await withPreSendGuards({ includeDraft: false, includeStaged: false }, () => generate());
+    await launchTranscriptGeneration({
+      guardOpts: { includeDraft: false, includeStaged: false },
+      onBlocked: () => scheduleBudget(true),
+    });
   }
 });
 
@@ -5001,6 +4998,33 @@ function withPreSendGuards(opts, fn, onBlocked) {
     });
   }
   if (onBlocked) onBlocked();
+}
+function settleTranscriptFocus() {
+  if (busy) return;
+  const active = document.activeElement;
+  const sendBtn = $("#send");
+  const inputEl = $("#input");
+  const composerEmpty = (!inputEl || !inputEl.value.trim()) && !staged.length && !attachments.length;
+  const lost = !active || active === document.body || active === document.documentElement || !isFocusableControl(active);
+  if (lost) {
+    restoreFocus(composerEmpty ? ["#input", "#send"] : ["#send", "#input"]);
+  } else if (active === sendBtn && composerEmpty) {
+    restoreFocus(["#input", "#send"]);
+  }
+}
+function launchTranscriptGeneration({ genOpts, guardOpts = null, onBlocked = null } = {}) {
+  const start = () => {
+    const p = generate(genOpts);
+    restoreFocus(["#send", "#input"]);
+    return Promise.resolve(p).finally(settleTranscriptFocus);
+  };
+  if (guardOpts) {
+    return withPreSendGuards(guardOpts, start, () => {
+      if (typeof onBlocked === "function") onBlocked();
+      restoreFocus(["#send", "#input"]);
+    });
+  }
+  return start();
 }
 $("#composer").addEventListener("submit", (e) => {
   e.preventDefault();

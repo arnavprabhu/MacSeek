@@ -5611,3 +5611,293 @@ test("mobile Escape closes the settings drawer and focuses #togglesettings while
   await genPromise;
   assert.equal(aborted, true, "Escape with no dialog/drawer open should abort generation");
 });
+
+test("all eight transcript generation handlers hand focus to #send during streaming and settle to #input on completion or abort", async () => {
+  const flush = async (n = 4) => {
+    for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r));
+  };
+
+  async function runActionCase(name, setupAndTrigger, { abortMidStream = false } = {}) {
+    const h = createHarness([]);
+    const send = h.byId.get("send");
+    const input = h.byId.get("input");
+    let releaseStream = null;
+    let streamStarted = false;
+
+    h.setFetch(async (url, init) => {
+      if (String(url).endsWith("/props")) {
+        return { ok: true, json: async () => ({ model: "ds41", n_ctx: 4096, tokenize: true }) };
+      }
+      if (String(url).endsWith("/v1/tokenize")) {
+        return { ok: true, json: async () => ({ count: 10, context_max: 4096, remaining: 4086 }) };
+      }
+      if (String(url).endsWith("/v1/chat/completions")) {
+        streamStarted = true;
+        return new Promise((resolve, reject) => {
+          if (init && init.signal) {
+            init.signal.addEventListener("abort", () => {
+              const err = new Error("Aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          }
+          releaseStream = () => resolve(makeSseResponse([
+            `data: ${JSON.stringify({ choices: [{ delta: { content: "done" }, finish_reason: "stop" }] })}\n\n`,
+            `data: [DONE]\n\n`,
+          ]));
+        });
+      }
+      return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 0, last: {} }) };
+    });
+
+    await h.api.loadProps();
+    await flush();
+    input.value = "";
+    h.document.activeElement = h.document.body;
+
+    setupAndTrigger(h);
+    await flush(6);
+
+    assert.equal(streamStarted, true, `[${name}] expected /v1/chat/completions to start`);
+    assert.equal(h.api.getBusy(), true, `[${name}] expected busy=true while stream is in flight`);
+    assert.equal(h.document.activeElement, send, `[${name}] expected #send to receive focus immediately on generation launch`);
+
+    if (abortMidStream) {
+      h.byId.get("composer").requestSubmit();
+    } else {
+      releaseStream();
+    }
+    await flush(6);
+
+    assert.equal(h.api.getBusy(), false, `[${name}] expected busy=false after stream settles`);
+    assert.equal(h.document.activeElement, input, `[${name}] expected #input to receive focus after empty-composer stream settles`);
+  }
+
+  // 1. regen
+  await runActionCase("regen", (h) => {
+    h.api.setMsgs([{ role: "user", content: "hi" }, { role: "assistant", content: "hello" }]);
+    h.api.render();
+    const a = h.api.getMsgs()[1];
+    const btn = { dataset: { act: "regen", i: "1", id: a.id }, closest: () => btn };
+    h.log.dispatchEvent({ type: "click", target: btn });
+  });
+
+  // 2. continue (also test abort path)
+  await runActionCase("continue", (h) => {
+    h.api.setMsgs([{ role: "user", content: "hi" }, { role: "assistant", content: "partial", meta: { finish: "length" } }]);
+    h.api.render();
+    const a = h.api.getMsgs()[1];
+    const btn = { dataset: { act: "continue", i: "1", id: a.id }, closest: () => btn };
+    h.log.dispatchEvent({ type: "click", target: btn });
+  }, { abortMidStream: true });
+
+  // 3. retry
+  await runActionCase("retry", (h) => {
+    h.api.setMsgs([{ role: "user", content: "hi" }, { role: "assistant", content: "", error: "boom" }]);
+    h.api.render();
+    const a = h.api.getMsgs()[1];
+    const btn = { dataset: { act: "retry", i: "1", id: a.id }, closest: () => btn };
+    h.log.dispatchEvent({ type: "click", target: btn });
+  });
+
+  // 4. trim-retry
+  await runActionCase("trim-retry", (h) => {
+    h.api.setMsgs([
+      { role: "user", content: "turn 1" },
+      { role: "assistant", content: "reply 1" },
+      { role: "user", content: "turn 2" },
+      { role: "assistant", content: "", error: "overflow", errorOverflow: true },
+    ]);
+    h.api.render();
+    const a = h.api.getMsgs()[3];
+    const btn = { dataset: { act: "trim-retry", i: "3", id: a.id }, disabled: false, closest: () => btn };
+    h.log.dispatchEvent({ type: "click", target: btn });
+  });
+
+  // 5. save-send
+  await runActionCase("save-send", (h) => {
+    h.api.setMsgs([{ role: "user", content: "original" }]);
+    h.api.render();
+    const u = h.api.getMsgs()[0];
+    const editBtn = { dataset: { act: "edit", id: u.id }, closest: () => editBtn };
+    h.log.dispatchEvent({ type: "click", target: editBtn });
+    h.api.findInlineEditor(u.id).value = "edited prompt";
+    const saveSendBtn = { dataset: { act: "save-send", id: u.id }, closest: () => saveSendBtn };
+    h.log.dispatchEvent({ type: "click", target: saveSendBtn });
+  });
+
+  // 6. tool-submit
+  await runActionCase("tool-submit", (h) => {
+    h.api.setMsgs([
+      { role: "user", content: "call tool" },
+      { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "f1", arguments: "{}" } }] },
+    ]);
+    h.api.render();
+    const a = h.api.getMsgs()[1];
+    h.api.toolDrafts[`${a.id}:c1`] = "result 1";
+    const btn = { dataset: { act: "tool-submit", id: a.id, callId: "c1" }, closest: (s) => (s === "button[data-act]" ? btn : null) };
+    h.log.dispatchEvent({ type: "click", target: btn });
+  });
+
+  // 7. tool-continue-all
+  await runActionCase("tool-continue-all", (h) => {
+    h.api.setMsgs([
+      { role: "user", content: "call tools" },
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [
+          { id: "c1", type: "function", function: { name: "f1", arguments: "{}" } },
+          { id: "c2", type: "function", function: { name: "f2", arguments: "{}" } },
+        ],
+      },
+    ]);
+    h.api.render();
+    const a = h.api.getMsgs()[1];
+    h.api.toolDrafts[`${a.id}:c1`] = "r1";
+    h.api.toolDrafts[`${a.id}:c2`] = "r2";
+    const btn = { dataset: { act: "tool-continue-all", id: a.id }, closest: () => btn };
+    h.log.dispatchEvent({ type: "click", target: btn });
+  });
+
+  // 8. tool-continue
+  await runActionCase("tool-continue", (h) => {
+    h.api.setMsgs([
+      { role: "user", content: "call tool" },
+      { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "f1", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "c1", content: "r1" },
+    ]);
+    h.api.render();
+    const t = h.api.getMsgs()[2];
+    const btn = { dataset: { act: "tool-continue", id: t.id }, closest: () => btn };
+    h.log.dispatchEvent({ type: "click", target: btn });
+  });
+});
+
+test("blocked pre-send guards restore focus to #send or #input, and 401 or manual focus is preserved on settlement", async () => {
+  const flush = async (n = 6) => {
+    for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r));
+  };
+
+  // Part 1: Overflow-blocked pre-send guards across save-send, tool-submit, tool-continue-all, tool-continue.
+  const h = createHarness([{ role: "user", content: "hi" }]);
+  const input = h.byId.get("input");
+  const send = h.byId.get("send");
+  let chatCalls = 0;
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 50, tokenize: true }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      const body = JSON.parse(opts.body);
+      const total = (body.messages || []).reduce((s, m) => s + String(m.content || "").length, 0);
+      return { ok: true, json: async () => ({ count: total, context_max: 50, remaining: Math.max(0, 50 - total) }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 50, requests: 0, last: {} }) };
+  });
+  await h.api.loadProps();
+  await flush();
+
+  // Blocked save-send
+  h.document.activeElement = h.document.body;
+  const u0 = h.api.getMsgs()[0];
+  const editBtn = { dataset: { act: "edit", id: u0.id }, closest: () => editBtn };
+  h.log.dispatchEvent({ type: "click", target: editBtn });
+  h.api.findInlineEditor(u0.id).value = "x".repeat(80);
+  const saveSendBtn = { dataset: { act: "save-send", id: u0.id }, closest: () => saveSendBtn };
+  h.log.dispatchEvent({ type: "click", target: saveSendBtn });
+  await flush();
+  assert.equal(chatCalls, 0);
+  assert.ok(h.document.activeElement === send || h.document.activeElement === input, "Blocked save-send must focus #send or #input");
+
+  // Blocked tool-submit
+  h.api.setMsgs([
+    { role: "user", content: "hi" },
+    { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "f1", arguments: "{}" } }] },
+  ]);
+  h.api.render();
+  h.document.activeElement = h.document.body;
+  const a0 = h.api.getMsgs()[1];
+  h.api.toolDrafts[`${a0.id}:c1`] = "y".repeat(80);
+  const toolSubmitBtn = { dataset: { act: "tool-submit", id: a0.id, callId: "c1" }, closest: (s) => (s === "button[data-act]" ? toolSubmitBtn : null) };
+  h.log.dispatchEvent({ type: "click", target: toolSubmitBtn });
+  await flush();
+  assert.equal(chatCalls, 0);
+  assert.ok(h.document.activeElement === send || h.document.activeElement === input, "Blocked tool-submit must focus #send or #input");
+
+  // Blocked tool-continue
+  h.document.activeElement = h.document.body;
+  const toolContBtn = { dataset: { act: "tool-continue", id: a0.id }, closest: () => toolContBtn };
+  h.log.dispatchEvent({ type: "click", target: toolContBtn });
+  await flush();
+  assert.equal(chatCalls, 0);
+  assert.ok(h.document.activeElement === send || h.document.activeElement === input, "Blocked tool-continue must focus #send or #input");
+
+  // Blocked tool-continue-all
+  h.api.setMsgs([
+    { role: "user", content: "hi" },
+    {
+      role: "assistant",
+      content: "",
+      tool_calls: [
+        { id: "c1", type: "function", function: { name: "f1", arguments: "{}" } },
+        { id: "c2", type: "function", function: { name: "f2", arguments: "{}" } },
+      ],
+    },
+  ]);
+  h.api.render();
+  h.document.activeElement = h.document.body;
+  const a1 = h.api.getMsgs()[1];
+  h.api.toolDrafts[`${a1.id}:c1`] = "a".repeat(40);
+  h.api.toolDrafts[`${a1.id}:c2`] = "b".repeat(40);
+  const toolContAllBtn = { dataset: { act: "tool-continue-all", id: a1.id }, closest: () => toolContAllBtn };
+  h.log.dispatchEvent({ type: "click", target: toolContAllBtn });
+  await flush();
+  assert.equal(chatCalls, 0);
+  assert.ok(h.document.activeElement === send || h.document.activeElement === input, "Blocked tool-continue-all must focus #send or #input");
+
+  // Part 2: HTTP 401 preserves focus on #f-api-key.
+  const h401 = createHarness([{ role: "user", content: "hi" }, { role: "assistant", content: "old" }]);
+  h401.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions") || String(url).endsWith("/v1/stats")) {
+      return { ok: false, status: 401, text: async () => "unauthorized", json: async () => ({}) };
+    }
+    return { ok: true, status: 200, json: async () => ({ model: "ds41", n_ctx: 4096, count: 4, context_max: 4096, remaining: 4092 }) };
+  });
+  const a401 = h401.api.getMsgs()[1];
+  const regenBtn = { dataset: { act: "regen", i: "1", id: a401.id }, closest: () => regenBtn };
+  h401.log.dispatchEvent({ type: "click", target: regenBtn });
+  await flush(8);
+  assert.equal(h401.document.activeElement, h401.byId.get("f-api-key"), "401 response must keep focus on #f-api-key");
+
+  // Part 3: Manual focus change during streaming is not overwritten on settlement.
+  const hManual = createHarness([{ role: "user", content: "hi" }, { role: "assistant", content: "old" }]);
+  let releaseManual = null;
+  hManual.setFetch(async (url) => {
+    if (String(url).endsWith("/v1/chat/completions")) {
+      return new Promise((resolve) => {
+        releaseManual = () => resolve(makeSseResponse([
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\n`,
+          `data: [DONE]\n\n`,
+        ]));
+      });
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 0, last: {} }) };
+  });
+  const aManual = hManual.api.getMsgs()[1];
+  const regenManual = { dataset: { act: "regen", i: "1", id: aManual.id }, closest: () => regenManual };
+  hManual.log.dispatchEvent({ type: "click", target: regenManual });
+  await flush();
+  assert.equal(hManual.document.activeElement, hManual.byId.get("send"));
+  const toggleSettings = hManual.byId.get("togglesettings");
+  toggleSettings.focus();
+  assert.equal(hManual.document.activeElement, toggleSettings);
+  releaseManual();
+  await flush(8);
+  assert.equal(hManual.document.activeElement, toggleSettings, "Manual focus change during streaming must be preserved after settlement");
+});
+
