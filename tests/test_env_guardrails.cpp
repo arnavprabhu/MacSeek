@@ -218,9 +218,9 @@ void test_core_roofline_flags() {
     CHECK(ms::EngramOptions::from_env().mode == ms::EngramReadMode::Page16K, "MACSEEK_ENGRAM_MODE=16k");
   }
 
-  // MACSEEK_AUTO_ARENA (default 1, rollback 0), MACSEEK_PF_SLOT_AUTO (default 0, opt-in 1),
+  // MACSEEK_AUTO_ARENA (default 0, opt-in 1), MACSEEK_PF_SLOT_AUTO (default 0, opt-in 1),
   // MACSEEK_PF_COUNT_INFLIGHT (default 0, opt-in 1), MACSEEK_ARENA_REMAINDER (default 1, rollback 0),
-  // and explicit MACSEEK_ARENA_GB / MACSEEK_ARENA_CAP_GB / MACSEEK_GPU_BUDGET_GB / MACSEEK_GPU_MARGIN_GB overrides.
+  // and explicit MACSEEK_ARENA_GB / MACSEEK_ARENA_CAP_GB / MACSEEK_GPU_BUDGET_GB / MACSEEK_GPU_MARGIN_GB / --arena-gb overrides.
   {
     ScopedEnv g_auto("MACSEEK_AUTO_ARENA", nullptr);
     ScopedEnv g_gb("MACSEEK_ARENA_GB", nullptr);
@@ -261,21 +261,33 @@ void test_core_roofline_flags() {
     m128.available = 110ull << 30;
     m128.self_footprint = 9ull << 30;
 
-    // Default (MACSEEK_AUTO_ARENA unset -> 1) respects Metal working set on 64 GB and scales on 128 GB
+    // Default MACSEEK_AUTO_ARENA=0 preserves legacy 45.5 GiB cap and 60.0 GiB GPU budget
     {
+      auto req_def = ms::arena_budget_request_from_env(m128, 96ull << 30, mxfp4_ws);
+      CHECK(!req_def.auto_arena, "MACSEEK_AUTO_ARENA default must be false");
+      CHECK(req_def.explicit_cap == ms::kLegacyArenaCapBytes, "legacy default cap expected 45.5 GiB");
+      CHECK(req_def.explicit_gpu_budget == ms::kLegacyGpuBudgetBytes, "legacy default GPU budget expected 60.0 GiB");
+      auto res_def = ms::compute_arena_budget(req_def);
+      CHECK(res_def.arena_bytes == ms::kLegacyArenaCapBytes, "legacy default arena expected 45.5 GiB");
+      CHECK(res_def.gpu_budget == ms::kLegacyGpuBudgetBytes, "legacy default GPU budget expected 60.0 GiB");
+    }
+
+    // Opt-in MACSEEK_AUTO_ARENA=1 respects Metal working set on 64 GB and scales on 128 GB
+    {
+      ScopedEnv o_auto("MACSEEK_AUTO_ARENA", "1");
       auto req64 = ms::arena_budget_request_from_env(m64, 48ull << 30, mxfp4_ws);
-      CHECK(req64.auto_arena, "MACSEEK_AUTO_ARENA default must be true");
-      CHECK(req64.explicit_cap == 0 && req64.explicit_gpu_budget == 0, "default auto mode leaves cap/gpu_budget automatic");
+      CHECK(req64.auto_arena, "MACSEEK_AUTO_ARENA=1 opt-in must be true");
+      CHECK(req64.explicit_cap == 0 && req64.explicit_gpu_budget == 0, "auto mode leaves cap/gpu_budget automatic");
       auto res64 = ms::compute_arena_budget(req64);
-      CHECK(res64.arena_bytes == (36ull << 30), "stock 64 GB default auto arena expected 36 GiB, got %.2f GiB",
+      CHECK(res64.arena_bytes == (36ull << 30), "stock 64 GB auto arena expected 36 GiB, got %.2f GiB",
             res64.arena_bytes / 1073741824.0);
 
       auto req128 = ms::arena_budget_request_from_env(m128, 96ull << 30, mxfp4_ws);
       auto res128 = ms::compute_arena_budget(req128);
-      CHECK(res128.arena_bytes == (84ull << 30), "stock 128 GB default auto arena expected 84 GiB, got %.2f GiB",
+      CHECK(res128.arena_bytes == (84ull << 30), "stock 128 GB auto arena expected 84 GiB, got %.2f GiB",
             res128.arena_bytes / 1073741824.0);
 
-      // Explicit MACSEEK_GPU_BUDGET_GB override in default auto mode
+      // Explicit MACSEEK_GPU_BUDGET_GB override in opt-in auto mode
       {
         ScopedEnv o_gpu("MACSEEK_GPU_BUDGET_GB", "75.0");
         auto req_gpu = ms::arena_budget_request_from_env(m128, 96ull << 30, mxfp4_ws);
@@ -284,7 +296,7 @@ void test_core_roofline_flags() {
         CHECK(res_gpu.arena_bytes == (64ull << 30), "explicit GPU budget arena expected 64 GiB");
       }
 
-      // Explicit MACSEEK_ARENA_CAP_GB override in default auto mode
+      // Explicit MACSEEK_ARENA_CAP_GB override in opt-in auto mode
       {
         ScopedEnv o_cap("MACSEEK_ARENA_CAP_GB", "70.0");
         auto req_cap = ms::arena_budget_request_from_env(m128, 96ull << 30, mxfp4_ws);
@@ -292,7 +304,7 @@ void test_core_roofline_flags() {
         CHECK(res_cap.arena_bytes == (70ull << 30), "explicit arena cap override expected 70 GiB");
       }
 
-      // Explicit MACSEEK_GPU_MARGIN_GB override in default auto mode
+      // Explicit MACSEEK_GPU_MARGIN_GB override in opt-in auto mode
       {
         ScopedEnv o_gm("MACSEEK_GPU_MARGIN_GB", "2.5");
         auto req_gm = ms::arena_budget_request_from_env(m64, 48ull << 30, mxfp4_ws);
@@ -301,7 +313,7 @@ void test_core_roofline_flags() {
         CHECK(res_gm.arena_bytes == (uint64_t)(34.5 * 1073741824.0), "explicit GPU margin arena expected 34.5 GiB");
       }
 
-      // Explicit MACSEEK_ARENA_GB and CLI --arena-gb overrides in default auto mode
+      // Explicit MACSEEK_ARENA_GB and CLI --arena-gb overrides in opt-in auto mode
       {
         ScopedEnv o_gb("MACSEEK_ARENA_GB", "30.0");
         auto req_ov = ms::arena_budget_request_from_env(m64, 48ull << 30, mxfp4_ws);
@@ -316,18 +328,18 @@ void test_core_roofline_flags() {
       }
     }
 
-    // Legacy rollback MACSEEK_AUTO_ARENA=0 restores legacy 45.5 GiB cap and 60.0 GiB GPU budget
+    // Explicit MACSEEK_AUTO_ARENA=0 keeps legacy sizing and still allows MACSEEK_ARENA_GB override
     {
       ScopedEnv o_auto("MACSEEK_AUTO_ARENA", "0");
       auto req_leg = ms::arena_budget_request_from_env(m128, 96ull << 30, mxfp4_ws);
       CHECK(!req_leg.auto_arena, "MACSEEK_AUTO_ARENA=0 rollback must be false");
-      CHECK(req_leg.explicit_cap == ms::kLegacyArenaCapBytes, "legacy rollback cap expected 45.5 GiB");
-      CHECK(req_leg.explicit_gpu_budget == ms::kLegacyGpuBudgetBytes, "legacy rollback GPU budget expected 60.0 GiB");
+      CHECK(req_leg.explicit_cap == ms::kLegacyArenaCapBytes, "legacy cap expected 45.5 GiB");
+      CHECK(req_leg.explicit_gpu_budget == ms::kLegacyGpuBudgetBytes, "legacy GPU budget expected 60.0 GiB");
       auto res_leg = ms::compute_arena_budget(req_leg);
-      CHECK(res_leg.arena_bytes == ms::kLegacyArenaCapBytes, "legacy rollback arena expected 45.5 GiB");
-      CHECK(res_leg.gpu_budget == ms::kLegacyGpuBudgetBytes, "legacy rollback GPU budget expected 60.0 GiB");
+      CHECK(res_leg.arena_bytes == ms::kLegacyArenaCapBytes, "legacy arena expected 45.5 GiB");
+      CHECK(res_leg.gpu_budget == ms::kLegacyGpuBudgetBytes, "legacy GPU budget expected 60.0 GiB");
 
-      // Explicit MACSEEK_ARENA_GB override in legacy rollback mode
+      // Explicit MACSEEK_ARENA_GB override in legacy mode
       {
         ScopedEnv o_gb("MACSEEK_ARENA_GB", "30.0");
         auto req_ov = ms::arena_budget_request_from_env(m64, 48ull << 30, mxfp4_ws);

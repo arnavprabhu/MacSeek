@@ -229,7 +229,7 @@ ArenaBudgetResult compute_arena_budget(const ArenaBudgetRequest& req) {
 ArenaBudgetRequest arena_budget_request_from_env(const MemStatus& mem, uint64_t recommended_working_set,
                                                  uint64_t model_working_set, double cli_arena_gb) {
   auto gb_to_bytes = [](double gb) -> uint64_t { return gb > 0.0 ? (uint64_t)(gb * 1073741824.0) : 0ull; };
-  const bool auto_arena = env_int("MACSEEK_AUTO_ARENA", 1) != 0;
+  const bool auto_arena = env_int("MACSEEK_AUTO_ARENA", 0) != 0;
   ArenaBudgetRequest req;
   req.mem = mem;
   req.recommended_working_set = recommended_working_set;

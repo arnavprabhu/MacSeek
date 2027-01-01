@@ -88,12 +88,12 @@ for `bench --verify-exact` and `--spec` runs.
 
 ## Memory at runtime (64GB+ Macs measured baseline; portable auto-sizing)
 
-- Default portable startup budgeting (`MACSEEK_AUTO_ARENA=1`, default) queries `Device::get().recommended_working_set()`,
-  reserves `MACSEEK_GPU_MARGIN_GB=1.0` GiB, clamps to host `MemStatus::available` minus headroom/planned and to the
-  model's 100% coalesced expert working set, and treats unset/zero `MACSEEK_ARENA_CAP_GB` and `MACSEEK_GPU_BUDGET_GB` as
-  automatic. Hardware verification across higher-RAM 64GB+ Macs is untested beyond the 64 GB baseline.
-- Legacy rollback (`MACSEEK_AUTO_ARENA=0`) restores the validated `45.5 GiB` cap and `60.0 GiB` GPU budget while
-  clamping `gpu_budget - self_footprint - planned` to `0` on underflow.
+- Default startup budgeting (`MACSEEK_AUTO_ARENA=0`, default) keeps the validated `45.5 GiB` cap and `60.0 GiB` GPU
+  budget while clamping `gpu_budget - self_footprint - planned` to `0` on underflow.
+- Portable startup budgeting (`MACSEEK_AUTO_ARENA=1`, opt-in) queries `Device::get().recommended_working_set()`, reserves
+  `MACSEEK_GPU_MARGIN_GB=1.0` GiB, clamps to host `MemStatus::available` minus headroom/planned and to the model's 100%
+  coalesced expert working set, and treats unset/zero `MACSEEK_ARENA_CAP_GB` and `MACSEEK_GPU_BUDGET_GB` as automatic.
+  Auto mode remains opt-in until hardware-verified end-to-end across tiers; 96/128/192 GB Macs are untested.
 - Measured 64GB+ Mac tuned baseline (`iogpu.wired_limit_mb=62259`, `MACSEEK_GPU_BUDGET_GB=60.0`): resident dense
   weights ~6.15 GiB (`mlock`-wired) + attention state ~0.77 GiB @ 200K + aliased prefill scratch (`P.pf_ws`, 1 GiB) +
   verify scratch (~8.5 MB) + expert arena **`45.40 GiB`** (`MACSEEK_ARENA_CAP_GB=45.5`, 6,440 slots = 41.9% of all

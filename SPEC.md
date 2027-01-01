@@ -212,17 +212,17 @@ state (f32); engram token history. Exact attention layouts, API and switches: do
 bit-exactly (enables the 1-minute loop: load 200K snapshot, decode 128, time a 2K prefill chunk).
 
 ## 5. Memory plan (64GB+ Macs)
-Startup arena sizing defaults to `MACSEEK_AUTO_ARENA=1` (default `1`, `src/store/memguard.cpp` / `src/model/ds41.mm`),
-which computes the unified GPU budget dynamically from Metal's `recommended_working_set()` minus `MACSEEK_GPU_MARGIN_GB`
-(default `1.0` GiB; never swap: check `sysctl vm.swapusage` before/after every run) and caps the arena at the model's
-coalesced working set via `compute_arena_budget()` (`MACSEEK_PLANNED_GB=2.0`, `MACSEEK_HEADROOM_GB=3.0`). Setting
-`MACSEEK_AUTO_ARENA=0` provides a full legacy rollback to the `45.5 GiB` arena cap (`MACSEEK_ARENA_CAP_GB=45.5`) and
-`60.0 GiB` unified GPU budget (`MACSEEK_GPU_BUDGET_GB=60.0` with `iogpu.wired_limit_mb=62259`, `45.40 GiB` actual =
-6,440 slots = 41.9% residency on 1214 `UD-IQ1_S`). Resident dense weights ~5.5–6.2 GiB (`5.46 GiB` on 1214 GSQ-RCO,
+Unified GPU budget up to `60.0 GiB` (`MACSEEK_GPU_BUDGET_GB=60.0` with `iogpu.wired_limit_mb=62259`; never swap: check
+`sysctl vm.swapusage` before/after every run). Resident dense weights ~5.5–6.2 GiB (`5.46 GiB` on 1214 GSQ-RCO,
 `6.15 GiB` on Unsloth 1214 / 1017 `UD-IQ1_S`); `token_embd` stays pread-on-demand. Prefill activations/scratch share a
 unified 1 GiB aliased workspace (`pf_ws`, `MACSEEK_SCRATCH_ALIAS=1`), verify scratch uses ~8.5 MB lazily, and `P.logits`
 allocates 1 row lazily (growing only for `macseek logits`). State at 200K < 1 GB. If an optional `mmproj` vision tower
-is loaded, it allocates ~1.1 GiB before expert arena sizing (`src/model/ds41.mm`) so `memguard` accounts for it. When
+is loaded, it allocates ~1.1 GiB before expert arena sizing (`src/model/ds41.mm`) so `memguard` accounts for it. Expert
+slot arena = remainder, auto-capped at `45.5 GiB` (`MACSEEK_ARENA_CAP_GB=45.5`, `45.40 GiB` actual = 6,440 slots = 41.9%
+residency on 1214 `UD-IQ1_S`) via `compute_arena_budget()` (`MACSEEK_PLANNED_GB=2.0`, `MACSEEK_HEADROOM_GB=3.0`). Opt-in
+`MACSEEK_AUTO_ARENA=1` (default `0`, `src/store/memguard.cpp` / `src/model/ds41.mm`) sizes the arena dynamically from Metal's
+`recommended_working_set()` minus `MACSEEK_GPU_MARGIN_GB` (default `1.0` GiB) and caps at the model's coalesced working
+set; auto mode remains opt-in until hardware-verified end-to-end across tiers (96/128/192 GB Macs are untested). When
 host RAM is clamped at startup (e.g. right after a prior process exits), `MACSEEK_SETTLE_ADAPTIVE=1` (default `1`,
 `src/model/ds41.mm`) enables adaptive memory-settle polling in `settle_memory()`. Engram row cache <= 0.5 GB.
 

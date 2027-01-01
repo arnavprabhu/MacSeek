@@ -219,23 +219,22 @@ void test_underflow_clamping() {
 }
 
 void test_legacy_mode() {
-  // Default ArenaBudgetRequest enables auto_arena (MACSEEK_AUTO_ARENA=1 default)
+  // Default ArenaBudgetRequest keeps auto_arena disabled (MACSEEK_AUTO_ARENA=0 default)
   {
     ArenaBudgetRequest def;
-    CHECK(def.auto_arena);
+    CHECK(!def.auto_arena);
     def.mem.total = gib(64.0);
     def.mem.available = gib(52.0);
     def.mem.self_footprint = gib(9.0);
     def.recommended_working_set = gib(48.0);
     def.model_working_set = kUdIq1SWorkingSet;
     auto res = compute_arena_budget(def);
-    CHECK(res.gpu_budget == gib(47.0));
-    CHECK(res.arena_bytes == gib(36.0));
-    CHECK(res.gpu_clamped);
+    CHECK(res.gpu_budget == kLegacyGpuBudgetBytes);
+    CHECK(res.arena_bytes == kLegacyArenaCapBytes);
+    CHECK(!res.gpu_clamped);
     CHECK(!res.model_clamped);
-    CHECK(def.mem.self_footprint + def.planned_other + res.arena_bytes <= def.recommended_working_set);
   }
-  // MACSEEK_AUTO_ARENA=0 restores legacy 45.5 GiB cap and 60.0 GiB GPU budget verbatim
+  // Legacy mode preserves the 45.5 GiB cap and 60.0 GiB GPU budget across all tiers
   for (double total_gb : {64.0, 96.0, 128.0, 192.0}) {
     auto req = make_profile(total_gb, total_gb - 10.0, 9.0, total_gb * 0.75, kUdIq1SWorkingSet);
     req.auto_arena = false;
@@ -426,35 +425,74 @@ void test_env_budget_request_defaults_and_rollback() {
   m192.available = gib(172.0);
   m192.self_footprint = gib(9.0);
 
-  // Default (MACSEEK_AUTO_ARENA unset -> 1): scales dynamically with Metal working set
+  // Default (MACSEEK_AUTO_ARENA unset -> 0): preserves legacy 45.5 GiB cap / 60.0 GiB GPU budget
   auto req_def = arena_budget_request_from_env(m128, gib(96.0), kMxfp4T4WorkingSet);
-  CHECK(req_def.auto_arena);
-  CHECK(req_def.explicit_cap == 0 && req_def.explicit_gpu_budget == 0);
+  CHECK(!req_def.auto_arena);
+  CHECK(req_def.explicit_cap == kLegacyArenaCapBytes);
+  CHECK(req_def.explicit_gpu_budget == kLegacyGpuBudgetBytes);
   auto res_def = compute_arena_budget(req_def);
-  CHECK(approx_gib(res_def.arena_bytes, 84.0));
+  CHECK(res_def.arena_bytes == kLegacyArenaCapBytes);
+  CHECK(res_def.gpu_budget == kLegacyGpuBudgetBytes);
 
-  // Default on stock 64 GB stays within recommendedMaxWorkingSetSize
+  // Opt-in (MACSEEK_AUTO_ARENA=1): scales dynamically with Metal working set
+  setenv("MACSEEK_AUTO_ARENA", "1", 1);
+  auto req_opt = arena_budget_request_from_env(m128, gib(96.0), kMxfp4T4WorkingSet);
+  CHECK(req_opt.auto_arena);
+  CHECK(req_opt.explicit_cap == 0 && req_opt.explicit_gpu_budget == 0);
+  auto res_opt = compute_arena_budget(req_opt);
+  CHECK(approx_gib(res_opt.arena_bytes, 84.0));
+
+  // Opt-in on stock 64 GB stays within recommendedMaxWorkingSetSize
   auto req_64 = arena_budget_request_from_env(m64, gib(48.0), kMxfp4T4WorkingSet);
   CHECK(req_64.auto_arena);
   auto res_64 = compute_arena_budget(req_64);
   CHECK(approx_gib(res_64.arena_bytes, 36.0));
   CHECK(req_64.mem.self_footprint + req_64.planned_other + res_64.arena_bytes <= req_64.recommended_working_set);
 
-  // Default on 192 GB clamps UD-IQ1_S at model_working_set (108.28 GiB)
+  // Opt-in on 192 GB clamps UD-IQ1_S at model_working_set (108.28 GiB)
   auto req_192 = arena_budget_request_from_env(m192, gib(144.0), kUdIq1SWorkingSet);
   auto res_192 = compute_arena_budget(req_192);
   CHECK(res_192.arena_bytes == kUdIq1SWorkingSet);
   CHECK(res_192.model_clamped);
 
-  // Rollback (MACSEEK_AUTO_ARENA=0): restores legacy 45.5 GiB cap / 60.0 GiB GPU budget
+  // Explicit overrides in opt-in auto mode
+  setenv("MACSEEK_GPU_BUDGET_GB", "75.0", 1);
+  auto req_gpu = arena_budget_request_from_env(m128, gib(96.0), kMxfp4T4WorkingSet);
+  auto res_gpu = compute_arena_budget(req_gpu);
+  CHECK(res_gpu.gpu_budget == gib(75.0));
+  CHECK(res_gpu.arena_bytes == gib(64.0));  // 75 - 9 - 2
+  unsetenv("MACSEEK_GPU_BUDGET_GB");
+
+  setenv("MACSEEK_ARENA_CAP_GB", "70.0", 1);
+  auto req_cap = arena_budget_request_from_env(m128, gib(96.0), kMxfp4T4WorkingSet);
+  auto res_cap = compute_arena_budget(req_cap);
+  CHECK(res_cap.arena_bytes == gib(70.0));
+  unsetenv("MACSEEK_ARENA_CAP_GB");
+
+  setenv("MACSEEK_GPU_MARGIN_GB", "2.5", 1);
+  auto req_gm = arena_budget_request_from_env(m64, gib(48.0), kMxfp4T4WorkingSet);
+  auto res_gm = compute_arena_budget(req_gm);
+  CHECK(approx_gib(res_gm.gpu_budget, 45.5));
+  CHECK(approx_gib(res_gm.arena_bytes, 34.5));
+  unsetenv("MACSEEK_GPU_MARGIN_GB");
+
+  setenv("MACSEEK_ARENA_GB", "30.0", 1);
+  auto req_gb = arena_budget_request_from_env(m64, gib(48.0), kMxfp4T4WorkingSet);
+  auto res_gb = compute_arena_budget(req_gb);
+  CHECK(res_gb.explicit_override);
+  CHECK(res_gb.arena_bytes == gib(30.0));
+  auto req_cli = arena_budget_request_from_env(m64, gib(48.0), kMxfp4T4WorkingSet, 24.0);
+  auto res_cli = compute_arena_budget(req_cli);
+  CHECK(res_cli.explicit_override);
+  CHECK(res_cli.arena_bytes == gib(24.0));
+  unsetenv("MACSEEK_ARENA_GB");
+
+  // MACSEEK_AUTO_ARENA=0 remains an explicit rollback even when set
   setenv("MACSEEK_AUTO_ARENA", "0", 1);
   auto req_leg = arena_budget_request_from_env(m128, gib(96.0), kMxfp4T4WorkingSet);
   CHECK(!req_leg.auto_arena);
   CHECK(req_leg.explicit_cap == kLegacyArenaCapBytes);
   CHECK(req_leg.explicit_gpu_budget == kLegacyGpuBudgetBytes);
-  auto res_leg = compute_arena_budget(req_leg);
-  CHECK(res_leg.arena_bytes == kLegacyArenaCapBytes);
-  CHECK(res_leg.gpu_budget == kLegacyGpuBudgetBytes);
   unsetenv("MACSEEK_AUTO_ARENA");
 }
 
