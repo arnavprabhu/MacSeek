@@ -563,6 +563,22 @@ void test_warmup_verify_pipelines() {
     CHECK(has_pipe(pipes, "q_moe_gu_t_r_2d_q1_0_r2"));
     CHECK(has_pipe(pipes, "q_moe_down_t_r_b_q1_0_r4"));
   }
+
+  // 4e. MACSEEK_MOE_GU_UM8 is opt-in: unset omits uM8 pipelines, =1 warms them.
+  {
+    const char* prev = std::getenv("MACSEEK_MOE_GU_UM8");
+    const bool had_prev = prev != nullptr;
+    const std::string saved = had_prev ? prev : "";
+    ExpertLayout layout = make_layout({{GType::IQ1_S, GType::IQ1_S, GType::IQ1_S}});
+    unsetenv("MACSEEK_MOE_GU_UM8");
+    auto off = warmup_verify_pipelines(layout, 8);
+    CHECK(!has_pipe(off, "q_moe_gu_t_r_uM8_iq1_s_r1"));
+    setenv("MACSEEK_MOE_GU_UM8", "1", 1);
+    auto on = warmup_verify_pipelines(layout, 8);
+    CHECK(has_pipe(on, "q_moe_gu_t_r_uM8_iq1_s_r1"));
+    if (had_prev) setenv("MACSEEK_MOE_GU_UM8", saved.c_str(), 1);
+    else unsetenv("MACSEEK_MOE_GU_UM8");
+  }
 }
 
 }  // namespace

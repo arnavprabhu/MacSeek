@@ -96,10 +96,14 @@ bool moe_verify_use_um8(int n, bool um8_enabled) {
   return um8_enabled && n >= 5;
 }
 
-std::string moe_verify_um_kernel_name(QType t, int n, bool um8_enabled) {
+bool moe_verify_use_um8_tile(int n, uint32_t nu, bool um8_enabled) {
+  return moe_verify_use_um8(n, um8_enabled) && nu >= 5u;
+}
+
+std::string moe_verify_um_kernel_name(QType t, bool mt8) {
   const char* r_gu = detail::moe_routed_name(t);
   if (!r_gu) return {};
-  return std::string(moe_verify_use_um8(n, um8_enabled) ? "q_moe_gu_t_r_uM8_" : "q_moe_gu_t_r_uM_") + r_gu + "_r1";
+  return std::string(mt8 ? "q_moe_gu_t_r_uM8_" : "q_moe_gu_t_r_uM_") + r_gu + "_r1";
 }
 
 }  // namespace ms::q

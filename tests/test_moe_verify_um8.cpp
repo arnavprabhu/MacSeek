@@ -1,6 +1,6 @@
-// Portable CPU tests for MACSEEK_MOE_GU_UM8 flag parsing, uM/uM8 kernel-name selection across n=2..8,
-// single-pass weight unpack counts for nu=5..8, and 0-ULP bit-exact equivalence between MT=8, MT=4,
-// and sequential single-token reference evaluation (including ksplit > 1 and SwiGLU clamp paths).
+// Portable CPU tests for MACSEEK_MOE_GU_UM8 opt-in flag parsing, uM/uM8 kernel-name and nu>=5 tile selection
+// across n=1..8, single-pass weight unpack counts for nu=5..8, and 0-ULP bit-exact equivalence between MT=8,
+// MT=4, and sequential single-token reference evaluation (including ksplit > 1 and SwiGLU clamp paths).
 #include "kernels/quant.hpp"
 
 #include <algorithm>
@@ -218,35 +218,36 @@ void test_layout_invariants() {
 }
 
 void test_env_parsing() {
-  // Unset defaults to true (1)
+  // Unset defaults to false (0, opt-in)
   {
     ScopedEnv g("MACSEEK_MOE_GU_UM8", nullptr);
-    CHECK(ms::q::moe_gu_um8_from_env() == true, "unset MACSEEK_MOE_GU_UM8 defaults to true");
-    CHECK(ms::q::moe_gu_um8_from_env(false) == false, "unset MACSEEK_MOE_GU_UM8 respects dflt=false");
+    CHECK(ms::q::moe_gu_um8_from_env() == false, "unset MACSEEK_MOE_GU_UM8 defaults to false (opt-in)");
+    CHECK(ms::q::moe_gu_um8_from_env(true) == true, "unset MACSEEK_MOE_GU_UM8 respects dflt=true");
   }
 
   // Empty string falls back to default
   {
     ScopedEnv g("MACSEEK_MOE_GU_UM8", "");
+    CHECK(ms::q::moe_gu_um8_from_env() == false, "empty MACSEEK_MOE_GU_UM8 -> dflt false");
     CHECK(ms::q::moe_gu_um8_from_env(true) == true, "empty MACSEEK_MOE_GU_UM8 -> dflt true");
-    CHECK(ms::q::moe_gu_um8_from_env(false) == false, "empty MACSEEK_MOE_GU_UM8 -> dflt false");
   }
 
-  // Explicit numeric values
+  // Explicit numeric values: 0 disables, non-zero explicitly enables the opt-in path
   {
     ScopedEnv g0("MACSEEK_MOE_GU_UM8", "0");
     CHECK(ms::q::moe_gu_um8_from_env() == false, "MACSEEK_MOE_GU_UM8=0 -> false");
+    CHECK(ms::q::moe_gu_um8_from_env(true) == false, "MACSEEK_MOE_GU_UM8=0 overrides dflt=true");
   }
   for (const char* truthy : {"1", "2", "-1", "42"}) {
     ScopedEnv g("MACSEEK_MOE_GU_UM8", truthy);
-    CHECK(ms::q::moe_gu_um8_from_env(false) == true, "MACSEEK_MOE_GU_UM8=%s -> true", truthy);
+    CHECK(ms::q::moe_gu_um8_from_env() == true, "MACSEEK_MOE_GU_UM8=%s explicitly enables um8", truthy);
   }
 
   // Malformed values fall back safely to default
   for (const char* bad : {"abc", "1abc", "true", "false", "   ", "999999999999999999999999"}) {
     ScopedEnv g("MACSEEK_MOE_GU_UM8", bad);
+    CHECK(ms::q::moe_gu_um8_from_env() == false, "malformed MACSEEK_MOE_GU_UM8='%s' -> dflt false", bad);
     CHECK(ms::q::moe_gu_um8_from_env(true) == true, "malformed MACSEEK_MOE_GU_UM8='%s' -> dflt true", bad);
-    CHECK(ms::q::moe_gu_um8_from_env(false) == false, "malformed MACSEEK_MOE_GU_UM8='%s' -> dflt false", bad);
   }
 }
 
@@ -274,17 +275,23 @@ void test_kernel_selection() {
     const bool expect_um8 = (n >= 5);
     CHECK(ms::q::moe_verify_use_um8(n, true) == expect_um8, "use_um8(n=%d, enabled=true) == %d", n, (int)expect_um8);
     CHECK(ms::q::moe_verify_use_um8(n, false) == false, "use_um8(n=%d, enabled=false) == false", n);
+    for (uint32_t nu = 2; nu <= 8; nu++) {
+      const bool expect_tile8 = expect_um8 && nu >= 5;
+      CHECK(ms::q::moe_verify_use_um8_tile(n, nu, true) == expect_tile8, "use_um8_tile(n=%d, nu=%u, enabled=true)",
+            n, nu);
+      CHECK(ms::q::moe_verify_use_um8_tile(n, nu, false) == false, "use_um8_tile(n=%d, nu=%u, enabled=false)", n,
+            nu);
+    }
 
     for (const auto& rc : routed) {
-      const std::string expect_on =
-          std::string(expect_um8 ? "q_moe_gu_t_r_uM8_" : "q_moe_gu_t_r_uM_") + rc.name + "_r1";
-      const std::string expect_off = std::string("q_moe_gu_t_r_uM_") + rc.name + "_r1";
-      const std::string got_on = ms::q::moe_verify_um_kernel_name(rc.t, n, true);
-      const std::string got_off = ms::q::moe_verify_um_kernel_name(rc.t, n, false);
-      CHECK(got_on == expect_on, "n=%d %s enabled=1: got '%s', expected '%s'", n, rc.name, got_on.c_str(),
-            expect_on.c_str());
-      CHECK(got_off == expect_off, "n=%d %s enabled=0: got '%s', expected '%s'", n, rc.name, got_off.c_str(),
-            expect_off.c_str());
+      const std::string expect_m4 = std::string("q_moe_gu_t_r_uM_") + rc.name + "_r1";
+      const std::string expect_m8 = std::string("q_moe_gu_t_r_uM8_") + rc.name + "_r1";
+      const std::string got_m4 = ms::q::moe_verify_um_kernel_name(rc.t, false);
+      const std::string got_m8 = ms::q::moe_verify_um_kernel_name(rc.t, true);
+      CHECK(got_m4 == expect_m4, "n=%d %s MT=4: got '%s', expected '%s'", n, rc.name, got_m4.c_str(),
+            expect_m4.c_str());
+      CHECK(got_m8 == expect_m8, "n=%d %s MT=8: got '%s', expected '%s'", n, rc.name, got_m8.c_str(),
+            expect_m8.c_str());
     }
   }
 
@@ -292,8 +299,10 @@ void test_kernel_selection() {
   for (ms::q::QType unsupported :
        {ms::q::QType::F32, ms::q::QType::F16, ms::q::QType::BF16, ms::q::QType::Q5_K, ms::q::QType::Q6_K,
         ms::q::QType::Q8_0}) {
-    CHECK(ms::q::moe_verify_um_kernel_name(unsupported, 8, true).empty(),
-          "unsupported type %s returns empty kernel name", ms::q::type_name(unsupported));
+    CHECK(ms::q::moe_verify_um_kernel_name(unsupported, false).empty(),
+          "unsupported type %s returns empty MT=4 kernel name", ms::q::type_name(unsupported));
+    CHECK(ms::q::moe_verify_um_kernel_name(unsupported, true).empty(),
+          "unsupported type %s returns empty MT=8 kernel name", ms::q::type_name(unsupported));
   }
 }
 

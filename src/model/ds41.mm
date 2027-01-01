@@ -139,8 +139,8 @@ struct Model::Impl {
     Buffer kv_stage;     // half [40][8][512]
     Buffer moe_scratch;  // float [8 * 7 * 2304]
     Buffer ptr_tbl;      // [40] x 4096 B (each: n*6 QDecPtr = 1152 B max)
-    Buffer uniq_tbl;     // [40] x 8192 B ([0..47] u1, [48..71] uM, [72..95] u2, [96..111] u3+)
-    Buffer ind_tbl;      // [40] x 64 B (four MTLDispatchThreadgroupsIndirectArguments: u1, uM, u2, u3+)
+    Buffer uniq_tbl;     // [40] x 8192 B ([0..47] u1, [48..71] uM, [72..95] u2, [96..111] u3+, [112..135] u5+)
+    Buffer ind_tbl;      // [40] x 64 B (five MTLDispatchThreadgroupsIndirectArguments: u1, uM, u2, u3+, u5+)
     Buffer logits;       // float [8][vocab]
     Buffer arg, arg_val; // uint32 [8], float [8]
     std::vector<char> cst_bak[4];
@@ -2541,7 +2541,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     }
     ExpertLease lease = cache_->ensure(l, uniq_ids, n_uniq, n_firm);
     uint64_t* ptbl = (uint64_t*)((char*)V.ptr_tbl.cpu() + (size_t)l * 4096);
-    static_assert(112 * sizeof(q::UniqueGuDesc) <= 8192, "uniq_tbl fits u1 + uM + u2 + u3");
+    static_assert(136 * sizeof(q::UniqueGuDesc) <= 8192, "uniq_tbl fits u1 + uM + u2 + u3 + u5");
     q::UniqueGuDesc tmp_u[48];
     for (int u = 0; u < n_uniq; u++) {
       tmp_u[u].g = lease.views[u].gpu[0];
@@ -2563,13 +2563,15 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     q::UniqueGuDesc* utblM = utbl1 + 48;
     q::UniqueGuDesc* utbl2 = utbl1 + 72;
     q::UniqueGuDesc* utbl3 = utbl1 + 96;
-    uint32_t n_u1 = 0, n_uM = 0, n_u2 = 0, n_u3 = 0;
+    q::UniqueGuDesc* utbl5 = utbl1 + 112;
+    uint32_t n_u1 = 0, n_uM = 0, n_u2 = 0, n_u3 = 0, n_u5 = 0;
     for (int u = 0; u < n_uniq; u++) {
       if (tmp_u[u].n_uses == 1u) utbl1[n_u1++] = tmp_u[u];
       else if (tmp_u[u].n_uses >= 2u) {
         utblM[n_uM++] = tmp_u[u];
         if (tmp_u[u].n_uses == 2u) utbl2[n_u2++] = tmp_u[u];
         else utbl3[n_u3++] = tmp_u[u];
+        if (tmp_u[u].n_uses >= 5u) utbl5[n_u5++] = tmp_u[u];
       }
     }
     uint32_t* ind = (uint32_t*)((char*)V.ind_tbl.cpu() + (size_t)l * 64);
@@ -2578,6 +2580,7 @@ int Model::verify_step(const int32_t* toks, int n, int32_t* out_toks, float* out
     ind[3] = kGuTiles * n_uM; ind[4] = 1u; ind[5] = 1u;
     ind[6] = kGuTiles * n_u2; ind[7] = 1u; ind[8] = 1u;
     ind[9] = kGuTiles * n_u3; ind[10] = 1u; ind[11] = 1u;
+    ind[12] = kGuTiles * n_u5; ind[13] = 1u; ind[14] = 1u;
     auto post_layer = [&]() {
       if (l == 0 && l0_pred_on) {
         for (int t = 0; t < n; t++) {

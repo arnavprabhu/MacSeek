@@ -48,7 +48,9 @@ the exact per-(row, token) accumulation order of `n=1`:
   with zero barriers, matching `q_mv`'s exact `ks` reduction order; `QB_Q5K` uses `half4` unpack).
 - **Routed MoE gate+up (`q_moe_gu_t_r_{u1,u2,uM}`):** 0-ULP bit-exact `IQ1_S` / `IQ2_XXS` `dot_b` with **3-way
   GPU-indirect deduplication** (`u1` single-use, `u2_r2` 2-use with `#pragma clang loop unroll(disable)` + single-`Block`
-  unpack, `uM3+` 3+-use). Deduplicated experts are read and decoded once across tokens (`0/20480` bit-exact in `test_quant_moe`).
+  unpack, `uM3+` 3+-use on the `MT=4` tile, plus opt-in `MACSEEK_MOE_GU_UM8=1` routing `nu >= 5` experts to the
+  single-pass `uM8` `MT=8` tile). Deduplicated experts are read and decoded once across tokens (`0/20480` bit-exact in
+  `test_quant_moe`).
 - **Routed MoE down (`q_moe_down_t_r_b`):** 4-row `RawHdr` hoisting (`QB_IQ1S_T` / `QB_IQ2XXS_T`, 0 B TG mem), preserving
   exact per-token expert-slot accumulation order.
 - **Hyper-connections & router:** L2-co-scheduled `arch_hc_step_n` across all `n` tokens on the same chunk; exact BF16

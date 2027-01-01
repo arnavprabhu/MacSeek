@@ -16,6 +16,7 @@ struct QMoeArgs {
   uint tiles;        // threadgroups per expert (q_moe_gu)
   uint overwrite;    // 1: y[row] = acc[r] instead of y[row] += acc[r] (eliminates fill0(sub) before shared down)
   uint pad;
+  uint gu_filter;    // q_moe_gu_t_r_uM/uM8 nu filter: 0 = all nu>=2, 1 = only nu 2..4 (MT=4), 2 = only nu>=5 (MT=8)
 };
 
 template <typename T>
@@ -503,8 +504,8 @@ kernel void q_moe_gu_t_r_2d(device const float* x [[buffer(0)]], device float* h
 
 // Split unique-expert deduplicated routed gate+up+SwiGLU:
 //   u1  (NR=2, rsg=4): low-reg fast path for nu==1 experts (identical codegen/occupancy to n=1 q_moe_gu_t_r)
-//   uM  (NR=1, rsg=8, MT=4): low-reg dedup path for nu>=2 shared experts (n<=4 or MACSEEK_MOE_GU_UM8=0)
-//   uM8 (NR=1, rsg=8, MT=8): single-pass dedup path for nu in 2..8 shared experts (n>=5 with MACSEEK_MOE_GU_UM8=1)
+//   uM  (NR=1, rsg=8, MT=4): low-reg dedup path for nu>=2 shared experts (nu 2..4 when MACSEEK_MOE_GU_UM8=1)
+//   uM8 (NR=1, rsg=8, MT=8): single-pass dedup path for nu 5..8 shared experts (n>=5 with MACSEEK_MOE_GU_UM8=1)
 // All write disjoint (t, k) rows of h and run concurrently with zero barrier between them.
 template <typename QR, int NR>
 kernel void q_moe_gu_t_r_u1(device const float* x [[buffer(0)]], device float* h [[buffer(1)]],
@@ -585,6 +586,7 @@ kernel void q_moe_gu_t_r_uM(device const float* x [[buffer(0)]], device float* h
   const uint u = tg / a.tiles;
   const uint nu = utbl[u].n_uses;
   if (nu < 2u) return;
+  if ((a.gu_filter == 1u && nu > 4u) || (a.gu_filter == 2u && nu < 5u)) return;
   const ushort ks = a.ksplit, kk = sg % ks, rs = sg / ks, rsg = nsg / ks;
   const uint row0 = ((tg % a.tiles) * rsg + rs) * NR;
   device const uchar* g = utbl[u].g;

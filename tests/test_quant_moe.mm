@@ -214,16 +214,17 @@ int main() {
       dev.release(scr1); dev.release(scrn); dev.release(dummy);
     }
     // Routed MoE verify (with shared expert ids across tokens!)
-    // Exercise both N=4 (MT=4 path) and N=8 (nu in 5..8) under MACSEEK_MOE_GU_UM8=1 and MACSEEK_MOE_GU_UM8=0.
+    // Exercise N=4 (MT=4 path), N=5 (um8 dispatch threshold with nu 2..4 experts only), and N=8
+    // (nu in 5..8 MT=8 bucket + nu in 1..4 MT=4 buckets) under MACSEEK_MOE_GU_UM8=1 and =0.
     std::optional<std::string> prev_um8;
     if (const char* cur = std::getenv("MACSEEK_MOE_GU_UM8")) prev_um8 = std::string(cur);
-    for (int Nv : {4, 8}) {
+    for (int Nv : {4, 5, 8}) {
       for (int um8_mode : {1, 0}) {
         setenv("MACSEEK_MOE_GU_UM8", um8_mode ? "1" : "0", 1);
         for (mq::QType qt : {mq::QType::IQ1_S, mq::QType::IQ1_M, mq::QType::IQ2_XXS, mq::QType::IQ2_XS, mq::QType::IQ2_S,
                              mq::QType::IQ3_XXS, mq::QType::IQ3_S, mq::QType::Q1_0, mq::QType::Q2_K, mq::QType::Q3_K,
                              mq::QType::Q4_K, mq::QType::MXFP4}) {
-          const int NU = (Nv == 8) ? 12 : 9;
+          const int NU = (Nv >= 5) ? 12 : 9;
           std::vector<std::vector<uint8_t>> G(NU), U(NU), Dn(NU);
           size_t gsz = mq::row_bytes(qt, D) * (size_t)I, dsz = mq::row_bytes(qt, I) * (size_t)D;
           ms::Buffer arena = dev.alloc((size_t)NU * (gsz * 2 + dsz) + 65536);
@@ -266,14 +267,15 @@ int main() {
             tmp_u[u].tk[tmp_u[u].n_uses++] = (uint32_t)((t << 4) | k);
           }
           auto* ut1 = (mq::UniqueGuDesc*)utbl.cpu();
-          auto* utM = ut1 + 48; auto* ut2 = ut1 + 72; auto* ut3 = ut1 + 96;
-          uint32_t nu1 = 0, nuM = 0, nu2 = 0, nu3 = 0;
+          auto* utM = ut1 + 48; auto* ut2 = ut1 + 72; auto* ut3 = ut1 + 96; auto* ut5 = ut1 + 112;
+          uint32_t nu1 = 0, nuM = 0, nu2 = 0, nu3 = 0, nu5 = 0;
           for (int u = 0; u < NU; u++) {
             if (tmp_u[u].n_uses == 1u) ut1[nu1++] = tmp_u[u];
             else if (tmp_u[u].n_uses >= 2u) {
               utM[nuM++] = tmp_u[u];
               if (tmp_u[u].n_uses == 2u) ut2[nu2++] = tmp_u[u];
               else ut3[nu3++] = tmp_u[u];
+              if (tmp_u[u].n_uses >= 5u) ut5[nu5++] = tmp_u[u];
             }
           }
           auto* ind = (uint32_t*)indb.cpu();
@@ -282,6 +284,7 @@ int main() {
           ind[3] = kGuTiles * nuM; ind[4] = 1; ind[5] = 1;
           ind[6] = kGuTiles * nu2; ind[7] = 1; ind[8] = 1;
           ind[9] = kGuTiles * nu3; ind[10] = 1; ind[11] = 1;
+          ind[12] = kGuTiles * nu5; ind[13] = 1; ind[14] = 1;
           {
             ms::Enc e;
             e.use_resources({arena});
@@ -304,6 +307,29 @@ int main() {
           printf("  bitwise moe_verify %-7s (n=%d um8=%d): %d/%d differ max_ulp=%d max_abs=%.2e %s\n", mq::type_name(qt),
                  Nv, um8_mode, diff, Nv * D, maxu, maxd, diff ? "DIFF" : "BIT-EXACT");
           if (diff) fails++;
+          // Also cover the non-indirect flat uniq-table path (sync verify fallback) under um8=0/1.
+          if (qt == mq::QType::IQ1_S) {
+            ms::Buffer utbl_flat = dev.alloc(8192);
+            memset(utbl_flat.cpu(), 0, 8192);
+            auto* utf = (mq::UniqueGuDesc*)utbl_flat.cpu();
+            for (int u = 0; u < NU; u++) utf[u] = tmp_u[u];
+            memset(bYn.cpu(), 0, (size_t)Nv * D * 4);
+            {
+              ms::Enc e;
+              e.use_resources({arena});
+              mq::MoeDecodeArgs an; an.t_gate_up = qt; an.t_down = qt; an.n_routed = 6; an.has_shared = false;
+              an.weights = bW; an.x = bX; an.y = bYn; an.scratch = scrn;
+              mq::encode_moe_verify_routed(e, an, utbl_flat, ptbl, Nv);
+              e.wait();
+            }
+            int fdiff = 0;
+            const uint32_t* fu1 = (const uint32_t*)bY1.cpu(), *fun = (const uint32_t*)bYn.cpu();
+            for (int i = 0; i < Nv * D; i++) if (fu1[i] != fun[i]) fdiff++;
+            printf("  bitwise moe_verify_flat %-7s (n=%d um8=%d): %d/%d differ %s\n", mq::type_name(qt), Nv,
+                   um8_mode, fdiff, Nv * D, fdiff ? "DIFF" : "BIT-EXACT");
+            if (fdiff) fails++;
+            dev.release(utbl_flat);
+          }
           dev.release(arena); dev.release(bX); dev.release(bW); dev.release(bY1); dev.release(bYn);
           dev.release(scr1); dev.release(scrn); dev.release(ptbl); dev.release(utbl); dev.release(indb);
         }
