@@ -40,6 +40,7 @@ class SpecDrafter {
     size_t max_undo_tokens = 8192; // cap post-checkpoint undo log growth; disables rollback if exceeded
     bool raw_prob_cal = (ms::env_int("MACSEEK_SPEC_RAW_CAL", 1) != 0);  // accumulate raw_p in tier calibration
     bool reset_tier_on_sync = (ms::env_int("MACSEEK_SPEC_RESET_TIER_ON_SYNC", 1) != 0);  // reset tier priors on sync_prompt
+    bool split_t1_cal = (ms::env_int("MACSEEK_SPEC_T1_SPLIT_CAL", 0) != 0);  // opt-in split Tier 1 cal by L==4 vs L>=5 & entry vs tail
     bool true_obs_gates = (ms::env_int("MACSEEK_SPEC_TRUE_OBS_GATES", 0) != 0);  // opt-in: gate Tier 3/4/7 on true obs counts
   };
 
@@ -71,6 +72,8 @@ class SpecDrafter {
     for (int i = 0; i < 8; i++) {
       last_tier_of_[i] = 0;
       last_raw_p_[i] = 0.0f;
+      last_t1_bucket_[i] = -1;
+      last_t1_is_tail_[i] = 0;
     }
   }
 
@@ -228,6 +231,13 @@ class SpecDrafter {
       tier_pred_sum_[i] = p_sum[i];
       tier_hit_sum_[i] = h_sum[i];
     }
+    // Split Tier 1 (S4+) priors: bucket 0 = L==4, bucket 1 = L>=5; separate entry (j==1) and conditional tail (j>=2).
+    for (int b = 0; b < 2; b++) {
+      t1_entry_pred_sum_[b] = 6.f;
+      t1_entry_hit_sum_[b] = 6.f;
+      t1_tail_obs_sum_[b] = 5.f;
+      t1_tail_hit_sum_[b] = (b == 1) ? 4.4f : 4.0f;
+    }
   }
 
   void reset_stats() {
@@ -362,7 +372,11 @@ class SpecDrafter {
     tier_used = 0;
     last_prop_pos_ = -1;
     c2_cand_ = -1;
-    for (int i = 0; i < 8; i++) last_raw_p_[i] = 0.0f;
+    for (int i = 0; i < 8; i++) {
+      last_raw_p_[i] = 0.0f;
+      last_t1_bucket_[i] = -1;
+      last_t1_is_tail_[i] = 0;
+    }
     const int N = (int)hist_.size();
     if (N < 2) return 1;
     const bool has_cur = (hist_.back() == cur_tok);
@@ -373,6 +387,8 @@ class SpecDrafter {
     float cp[8];
     float raw_p[8];
     int tier_of[8] = {};
+    int8_t t1_bucket_of[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    uint8_t t1_is_tail_of[8] = {};
     cand[0] = cur_tok;
     cp[0] = 1.0f;
     raw_p[0] = 1.0f;
@@ -441,18 +457,33 @@ class SpecDrafter {
 
     if (best_pos >= 0 && best_L >= o_.min_suffix && best_p1 >= 0.44f) {
       const int t1 = (best_L >= 4) ? 1 : 2;
-      const float cal = cal_factor(t1);
-      float r_step = best_p1;
-      float p_step = std::clamp(best_p1 * cal, 0.05f, 0.98f);
-      const float decay = best_L >= 6 ? 0.99f : best_L >= 5 ? 0.94f : best_L >= 4 ? 0.88f : 0.76f;
-      const int cap_k = (best_L == 3) ? std::min(o_.max_k, 4) : o_.max_k;
-      for (int k = 1; k < cap_k && best_pos + (k - 1) < N; k++) {
-        cand[k] = hist_[best_pos + (k - 1)];
-        raw_p[k] = r_step;
-        cp[k] = p_step;
-        max_len = k + 1;
-        r_step *= decay;
-        p_step *= decay;
+      if (t1 == 1 && o_.split_t1_cal) {
+        const int8_t b = (best_L >= 5) ? 1 : 0;
+        const float p_entry = std::clamp(best_p1 * t1_entry_cal(b), 0.05f, 0.98f);
+        const float p_tail = t1_tail_prob(b);
+        const int cap_k = o_.max_k;
+        for (int k = 1; k < cap_k && best_pos + (k - 1) < N; k++) {
+          cand[k] = hist_[best_pos + (k - 1)];
+          raw_p[k] = (k == 1) ? best_p1 : p_tail;
+          cp[k] = (k == 1) ? p_entry : p_tail;
+          t1_bucket_of[k] = b;
+          t1_is_tail_of[k] = (k == 1) ? 0 : 1;
+          max_len = k + 1;
+        }
+      } else {
+        const float cal = cal_factor(t1);
+        float r_step = best_p1;
+        float p_step = std::clamp(best_p1 * cal, 0.05f, 0.98f);
+        const float decay = best_L >= 6 ? 0.99f : best_L >= 5 ? 0.94f : best_L >= 4 ? 0.88f : 0.76f;
+        const int cap_k = (best_L == 3) ? std::min(o_.max_k, 4) : o_.max_k;
+        for (int k = 1; k < cap_k && best_pos + (k - 1) < N; k++) {
+          cand[k] = hist_[best_pos + (k - 1)];
+          raw_p[k] = r_step;
+          cp[k] = p_step;
+          max_len = k + 1;
+          r_step *= decay;
+          p_step *= decay;
+        }
       }
       tier_used = t1;
       if (best_L >= 4 || best_walked >= 2) last_prop_pos_ = best_pos;
@@ -725,6 +756,8 @@ class SpecDrafter {
       if (out_p) out_p[i] = cp[i];
       last_tier_of_[i] = tier_of[i];
       last_raw_p_[i] = raw_p[i];
+      last_t1_bucket_[i] = t1_bucket_of[i];
+      last_t1_is_tail_[i] = t1_is_tail_of[i];
     }
     return best_k;
   }
@@ -793,8 +826,33 @@ class SpecDrafter {
         const float pj = (o_.raw_prob_cal && last_raw_p_[j] > 0.0f)
                              ? last_raw_p_[j]
                              : (pred_p ? pred_p[j] : 0.45f);
-        tier_pred_sum_[tr] = 0.92f * tier_pred_sum_[tr] + pj;
-        tier_hit_sum_[tr] = 0.92f * tier_hit_sum_[tr] + (j <= hits ? 1.0f : 0.0f);
+        const float hj = (j <= hits) ? 1.0f : 0.0f;
+        if (tr == 1 && o_.split_t1_cal) {
+          const int8_t b = (j < 8) ? last_t1_bucket_[j] : -1;
+          if (b == 0 || b == 1) {
+            if (last_t1_is_tail_[j] == 0) {
+              t1_entry_pred_sum_[b] = 0.92f * t1_entry_pred_sum_[b] + pj;
+              t1_entry_hit_sum_[b] = 0.92f * t1_entry_hit_sum_[b] + hj;
+            } else {
+              t1_tail_obs_sum_[b] = 0.92f * t1_tail_obs_sum_[b] + 1.0f;
+              t1_tail_hit_sum_[b] = 0.92f * t1_tail_hit_sum_[b] + hj;
+            }
+          } else {
+            // Safe fallback when record_step() is invoked directly without a prior propose().
+            for (int fb = 0; fb < 2; fb++) {
+              if (j == 1) {
+                t1_entry_pred_sum_[fb] = 0.92f * t1_entry_pred_sum_[fb] + pj;
+                t1_entry_hit_sum_[fb] = 0.92f * t1_entry_hit_sum_[fb] + hj;
+              } else {
+                t1_tail_obs_sum_[fb] = 0.92f * t1_tail_obs_sum_[fb] + 1.0f;
+                t1_tail_hit_sum_[fb] = 0.92f * t1_tail_hit_sum_[fb] + hj;
+              }
+            }
+          }
+        } else {
+          tier_pred_sum_[tr] = 0.92f * tier_pred_sum_[tr] + pj;
+          tier_hit_sum_[tr] = 0.92f * tier_hit_sum_[tr] + hj;
+        }
       }
     }
   }
@@ -807,6 +865,15 @@ class SpecDrafter {
 
   long tier_props(int t) const { return (t >= 1 && t < kNumTiers) ? tier_props_[t] : 0; }
   long tier_hits(int t) const { return (t >= 1 && t < kNumTiers) ? tier_hits_[t] : 0; }
+  float t1_entry_cal(int bucket) const {
+    if (!o_.adaptive || bucket < 0 || bucket > 1) return 1.0f;
+    return std::clamp(t1_entry_hit_sum_[bucket] / std::max(t1_entry_pred_sum_[bucket], 1.0f), 0.35f, 1.35f);
+  }
+  float t1_tail_prob(int bucket) const {
+    if (bucket < 0 || bucket > 1) return 0.85f;
+    if (!o_.adaptive) return (bucket == 1) ? 0.90f : 0.80f;
+    return std::clamp(t1_tail_hit_sum_[bucket] / std::max(t1_tail_obs_sum_[bucket], 1.0f), 0.05f, 0.98f);
+  }
   float cost_ms(int k) const { return (k >= 1 && k <= 8) ? cost_hit_[k] : 0.f; }
   float cost_miss_ms(int k) const { return (k >= 1 && k <= 8) ? cost_miss_[k] : 0.f; }
   bool norm_curve_enabled() const { return norm_curve_; }
@@ -1017,6 +1084,8 @@ class SpecDrafter {
   int32_t last_open_indent_tok_ = -1;
   mutable int last_tier_of_[8] = {};
   mutable float last_raw_p_[8] = {};
+  mutable int8_t last_t1_bucket_[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+  mutable uint8_t last_t1_is_tail_[8] = {};
   int prompt_end_ = 0;
   int prompt_byte_end_ = 0;
   int cursor_pos_ = -1;
@@ -1034,6 +1103,10 @@ class SpecDrafter {
   long tier_hits_[kNumTiers] = {};
   float tier_pred_sum_[kNumTiers] = {};
   float tier_hit_sum_[kNumTiers] = {};
+  float t1_entry_pred_sum_[2] = {};
+  float t1_entry_hit_sum_[2] = {};
+  float t1_tail_obs_sum_[2] = {};
+  float t1_tail_hit_sum_[2] = {};
   bool ckpt_valid_ = false;
   bool ckpt_overflowed_ = false;
   size_t ckpt_len_ = 0;

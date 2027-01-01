@@ -441,6 +441,26 @@ void test_core_roofline_flags() {
     CHECK(ms::env_int("MACSEEK_BATCH_LAYOUT_PROBES", 1) == 0, "MACSEEK_BATCH_LAYOUT_PROBES=0 rollback");
   }
 
+  // MACSEEK_SPEC_T1_SPLIT_CAL (spec_drafter.hpp: default 0 = legacy single-scalar Tier 1 calibration,
+  // 1 = opt-in split Tier 1 calibration by suffix length and entry vs tail)
+  {
+    ScopedEnv g("MACSEEK_SPEC_T1_SPLIT_CAL", nullptr);
+    {
+      ms::ds41::SpecDrafter::Options o;
+      CHECK(!o.split_t1_cal, "MACSEEK_SPEC_T1_SPLIT_CAL default 0");
+    }
+    {
+      ScopedEnv o1("MACSEEK_SPEC_T1_SPLIT_CAL", "1");
+      ms::ds41::SpecDrafter::Options o;
+      CHECK(o.split_t1_cal, "MACSEEK_SPEC_T1_SPLIT_CAL=1 opt-in");
+    }
+    {
+      ScopedEnv o0("MACSEEK_SPEC_T1_SPLIT_CAL", "0");
+      ms::ds41::SpecDrafter::Options o;
+      CHECK(!o.split_t1_cal, "MACSEEK_SPEC_T1_SPLIT_CAL=0 baseline");
+    }
+  }
+
   // MACSEEK_MOE_GU_UM8 (quant_support.cpp: default 0 opt-in, explicit 1 enables MT=8 tile for nu>=5)
   {
     ScopedEnv g("MACSEEK_MOE_GU_UM8", nullptr);

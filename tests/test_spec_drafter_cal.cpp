@@ -222,6 +222,23 @@ void test_env_flag() {
   }
   unsetenv("MACSEEK_SPEC_RESET_TIER_ON_SYNC");
 
+  unsetenv("MACSEEK_SPEC_T1_SPLIT_CAL");
+  {
+    SpecDrafter::Options o;
+    CHECK(o.split_t1_cal == false);
+  }
+  setenv("MACSEEK_SPEC_T1_SPLIT_CAL", "1", 1);
+  {
+    SpecDrafter::Options o;
+    CHECK(o.split_t1_cal == true);
+  }
+  setenv("MACSEEK_SPEC_T1_SPLIT_CAL", "0", 1);
+  {
+    SpecDrafter::Options o;
+    CHECK(o.split_t1_cal == false);
+  }
+  unsetenv("MACSEEK_SPEC_T1_SPLIT_CAL");
+
   unsetenv("MACSEEK_SPEC_TRUE_OBS_GATES");
   {
     SpecDrafter::Options o;
@@ -641,6 +658,356 @@ void test_multiturn_prose_to_structured_recovery() {
   }
 }
 
+void test_t1_bucket_isolation_and_sync_reset() {
+  // Construct history with two distinct Tier 1 contexts:
+  //   S4 (L==4): [3001, 3002, 3003, 3004] -> [3010..3016]
+  //   S6 (L==6): [4001, 4002, 4003, 4004, 4005, 4006] -> [4010..4016]
+  auto make_drafter = [](bool split_t1) {
+    SpecDrafter::Options o;
+    o.max_k = 8;
+    o.min_suffix = 3;
+    o.use_trigram = false;
+    o.use_bigram = false;
+    o.use_resync = false;
+    o.use_byte = false;
+    o.use_rare = false;
+    o.use_indent = false;
+    o.adaptive = true;
+    o.raw_prob_cal = true;
+    o.split_t1_cal = split_t1;
+    SpecDrafter d(o, nullptr);
+    const std::vector<int32_t> prompt = {
+        3001, 3002, 3003, 3004, 3010, 3011, 3012, 3013, 3014, 3015, 3016,
+        9001,
+        4001, 4002, 4003, 4004, 4005, 4006, 4010, 4011, 4012, 4013, 4014, 4015, 4016,
+        9002,
+    };
+    d.observe(prompt.data(), (int)prompt.size(), false);
+    d.mark_prompt_end();
+    return d;
+  };
+
+  auto drive_s4_misses_and_probe_s6 = [](SpecDrafter& d, int& out_k_s6_before, float& out_p1_s6_before,
+                                         int& out_k_s6_after, float& out_p1_s6_after) {
+    int32_t out_toks[8] = {};
+    float pred_p[8] = {};
+    int tier = 0;
+
+    // Probe S6 before any S4 misses.
+    const int32_t q6[] = {9100, 4001, 4002, 4003, 4004, 4005, 4006};
+    d.observe(q6, 7, true);
+    out_k_s6_before = d.propose(4006, out_toks, tier, pred_p);
+    out_p1_s6_before = pred_p[1];
+    CHECK(tier == 1);
+    CHECK(out_k_s6_before >= 4);
+    d.observe_one(4010, true, -1.0f);  // preserve S6 consensus before switching to S4 queries
+
+    // Feed 10 consecutive L==4 entry misses (keep == 1).
+    for (int i = 0; i < 10; i++) {
+      const int32_t q4[] = {9200 + i, 3001, 3002, 3003, 3004};
+      d.observe(q4, 5, true);
+      int k4 = d.propose(3004, out_toks, tier, pred_p);
+      if (k4 > 1) {
+        CHECK(tier == 1);
+        d.record_step(k4, 1, kWarmMissMs[k4], tier, pred_p);
+      }
+    }
+
+    // Re-probe S6 (L>=5) after the L==4 misses.
+    const int32_t q6b[] = {9300, 4001, 4002, 4003, 4004, 4005, 4006};
+    d.observe(q6b, 7, true);
+    out_k_s6_after = d.propose(4006, out_toks, tier, pred_p);
+    out_p1_s6_after = pred_p[1];
+    CHECK(tier == 1);
+  };
+
+  // Split Tier 1: L==4 misses must depress bucket 0 without depressing bucket 1 or S6 draft length.
+  {
+    SpecDrafter d = make_drafter(/*split_t1=*/true);
+    CHECK(std::fabs(d.t1_entry_cal(0) - 1.0f) < 1e-5f);
+    CHECK(std::fabs(d.t1_entry_cal(1) - 1.0f) < 1e-5f);
+    CHECK(std::fabs(d.t1_tail_prob(0) - 0.80f) < 1e-5f);
+    CHECK(std::fabs(d.t1_tail_prob(1) - 0.88f) < 1e-5f);
+
+    int k_before = 0, k_after = 0;
+    float p1_before = 0.f, p1_after = 0.f;
+    drive_s4_misses_and_probe_s6(d, k_before, p1_before, k_after, p1_after);
+
+    CHECK(d.t1_entry_cal(0) < 0.85f);
+    CHECK(std::fabs(d.t1_entry_cal(1) - 1.0f) < 1e-5f);
+    CHECK(std::fabs(d.t1_tail_prob(1) - 0.88f) < 1e-5f);
+    CHECK(k_after >= k_before);
+    CHECK(k_after >= 4);
+    CHECK(p1_after >= p1_before - 1e-5f);
+    CHECK(d.tier_props(1) > 0);
+    CHECK(d.tier_hits(1) == 0);
+
+    // sync_prompt() with reset_tier_on_sync=true must restore all split Tier 1 priors via reset_tier_calibration().
+    std::vector<int32_t> next_prompt = d.history();
+    next_prompt.push_back(9999);
+    auto mode = d.sync_prompt(next_prompt.data(), next_prompt.size(), next_prompt.size());
+    CHECK(mode == SpecDrafter::SyncMode::Incremental);
+    CHECK(std::fabs(d.t1_entry_cal(0) - 1.0f) < 1e-5f);
+    CHECK(std::fabs(d.t1_entry_cal(1) - 1.0f) < 1e-5f);
+    CHECK(std::fabs(d.t1_tail_prob(0) - 0.80f) < 1e-5f);
+    CHECK(std::fabs(d.t1_tail_prob(1) - 0.88f) < 1e-5f);
+    CHECK(d.tier_props(1) == 0);
+    CHECK(d.tier_hits(1) == 0);
+  }
+
+  // Legacy single-scalar Tier 1: confirm L==4 misses DO depress S6 entry probability.
+  {
+    SpecDrafter d_leg = make_drafter(/*split_t1=*/false);
+    int k_before = 0, k_after = 0;
+    float p1_before = 0.f, p1_after = 0.f;
+    drive_s4_misses_and_probe_s6(d_leg, k_before, p1_before, k_after, p1_after);
+    CHECK(p1_after < p1_before - 0.05f);
+  }
+}
+
+void test_t1_conditional_tail_synthetic() {
+  // Verify conditional tail EMA rises on high-continuation spans and adapts downward on divergent tails.
+  auto make_long_span_drafter = []() {
+    SpecDrafter::Options o;
+    o.max_k = 8;
+    o.min_suffix = 3;
+    o.use_trigram = false;
+    o.use_bigram = false;
+    o.use_resync = false;
+    o.use_byte = false;
+    o.use_rare = false;
+    o.use_indent = false;
+    o.adaptive = true;
+    o.raw_prob_cal = true;
+    o.split_t1_cal = true;
+    SpecDrafter d(o, nullptr);
+    const std::vector<int32_t> prompt = {
+        5001, 5002, 5003, 5004, 5005, 5006, 5010, 5011, 5012, 5013, 5014, 5015, 5016, 9500
+    };
+    d.observe(prompt.data(), (int)prompt.size(), false);
+    d.mark_prompt_end();
+    return d;
+  };
+
+  // 1) High-continuation copy span: all positions hit -> t1_tail_prob(1) climbs > 0.92 and keeps multi-token drafts.
+  {
+    SpecDrafter d = make_long_span_drafter();
+    int last_k = 0;
+    for (int i = 0; i < 8; i++) {
+      const int32_t q[] = {9600 + i, 5001, 5002, 5003, 5004, 5005, 5006};
+      d.observe(q, 7, true);
+      int32_t out_toks[8] = {};
+      float pred_p[8] = {};
+      int tier = 0;
+      int k = d.propose(5006, out_toks, tier, pred_p);
+      CHECK(k >= 4);
+      CHECK(tier == 1);
+      d.record_step(k, k, kWarmHitMs[k], tier, pred_p);
+      last_k = k;
+    }
+    CHECK(d.t1_tail_prob(1) > 0.92f);
+    CHECK(last_k >= 4);
+  }
+
+  // 2) Divergent tail: j==1 hits (keep==2) while j==2 always misses -> t1_tail_prob(1) drops and DP truncates to k==2.
+  {
+    SpecDrafter d = make_long_span_drafter();
+    int last_k = 0;
+    for (int i = 0; i < 15; i++) {
+      const int32_t q[] = {9700 + i, 5001, 5002, 5003, 5004, 5005, 5006};
+      d.observe(q, 7, true);
+      int32_t out_toks[8] = {};
+      float pred_p[8] = {};
+      int tier = 0;
+      int k = d.propose(5006, out_toks, tier, pred_p);
+      CHECK(k >= 2);
+      CHECK(tier == 1);
+      d.record_step(k, 2, (k == 2) ? kWarmHitMs[2] : kWarmMissMs[k], tier, pred_p);
+      last_k = k;
+    }
+    CHECK(d.t1_tail_prob(1) < 0.75f);
+    CHECK(last_k == 2);
+  }
+}
+
+void test_t1_split_cal_replays() {
+  struct ReplayCase {
+    const char* name;
+    const char* path;
+    int prompt_len;
+    bool structured;
+    bool novel_prose_or_chat;
+    bool divergent_math;
+  };
+  const ReplayCase cases[] = {
+      {"code_python", "tools/prompts/code_python.ids", 64, true, false, false},
+      {"json", "tools/prompts/json.ids", 64, true, false, false},
+      {"code_cpp", "tools/prompts/code_cpp.ids", 64, true, false, false},
+      {"long_needle_32k", "tools/prompts/long_needle_d50_32k.ids", 64, true, false, false},
+      {"en_prose", "tools/prompts/en_prose.ids", 32, false, true, false},
+      {"chat", "tools/prompts/chat.ids", 32, false, true, false},
+      {"math", "tools/prompts/math.ids", 64, false, false, true},
+  };
+
+  auto run_with_details = [](const std::vector<int32_t>& ids, int plen, SpecDrafter::Options opt,
+                             long& t1_hits_out, long& t1_props_out, float& tail_p0, float& tail_p1,
+                             std::vector<int32_t>* emitted, std::vector<float>* all_probs) -> ReplayStats {
+    SpecDrafter d(opt, nullptr);
+    const int N = (int)ids.size();
+    if (plen > 0) {
+      d.observe(ids.data(), plen, false);
+      d.mark_prompt_end();
+    }
+    ReplayStats st;
+    int pos = plen;
+    while (pos + 1 < N) {
+      int32_t cur = ids[pos];
+      d.observe_one(cur, true, -1.0f);
+      if (emitted) emitted->push_back(cur);
+      int32_t in_buf[8] = {};
+      float pred_p[8] = {};
+      int tier = 0;
+      int k = d.propose(cur, in_buf, tier, pred_p);
+      int rem = N - pos;
+      if (k > rem) k = rem;
+      if (all_probs) {
+        for (int j = 0; j < k; j++) all_probs->push_back(pred_p[j]);
+      }
+
+      int keep = 1;
+      if (k > 1) {
+        st.spec_steps++;
+        st.drafts_prop += (k - 1);
+        for (int j = 1; j < k; j++) {
+          if (pos + j < N && in_buf[j] == ids[pos + j]) keep++;
+          else break;
+        }
+        st.drafts_acc += (keep - 1);
+        if (keep == 1) {
+          st.miss_steps++;
+          st.wasted_miss_ms += (kWarmMissMs[k] - kWarmHitMs[1]);
+        }
+      } else {
+        st.k1_steps++;
+      }
+
+      double step_ms = (k == 1) ? kWarmHitMs[1] : ((keep == k) ? kWarmHitMs[k] : kWarmMissMs[k]);
+      st.total_ms += step_ms;
+      d.record_step(k, keep, step_ms, tier, pred_p);
+
+      for (int j = 1; j < keep && pos + j < N; j++) {
+        d.observe_one(ids[pos + j], true, -1.0f);
+        if (emitted) emitted->push_back(ids[pos + j]);
+      }
+      pos += keep;
+      st.steps++;
+    }
+    t1_hits_out = d.tier_hits(1);
+    t1_props_out = d.tier_props(1);
+    tail_p0 = d.t1_tail_prob(0);
+    tail_p1 = d.t1_tail_prob(1);
+    return st;
+  };
+
+  long total_struct_split_t1_hits = 0;
+  long total_struct_leg_t1_hits = 0;
+
+  for (const auto& c : cases) {
+    auto ids = load_ids(c.path);
+    CHECK(!ids.empty());
+    if (ids.empty()) continue;
+
+    int plen = c.prompt_len;
+    if ((int)ids.size() <= plen + 2) plen = (int)ids.size() / 4;
+
+    unsetenv("MACSEEK_SPEC_RAW_CAL");
+    unsetenv("MACSEEK_SPEC_T1_SPLIT_CAL");
+    SpecDrafter::Options opt_default;
+    CHECK(opt_default.split_t1_cal == false);
+    SpecDrafter::Options opt_split;
+    opt_split.split_t1_cal = true;
+
+    long split_t1_hits = 0, split_t1_props = 0;
+    float split_tail0 = 0.f, split_tail1 = 0.f;
+    std::vector<int32_t> emitted_split;
+    std::vector<float> probs_split;
+    ReplayStats st_split =
+        run_with_details(ids, plen, opt_split, split_t1_hits, split_t1_props, split_tail0, split_tail1, &emitted_split, &probs_split);
+
+    SpecDrafter::Options opt_leg;
+    opt_leg.split_t1_cal = false;
+    long leg_t1_hits = 0, leg_t1_props = 0;
+    float leg_tail0 = 0.f, leg_tail1 = 0.f;
+    std::vector<int32_t> emitted_leg;
+    std::vector<float> probs_leg;
+    ReplayStats st_leg =
+        run_with_details(ids, plen, opt_leg, leg_t1_hits, leg_t1_props, leg_tail0, leg_tail1, &emitted_leg, &probs_leg);
+
+    // Flag test: default (unset) and MACSEEK_SPEC_T1_SPLIT_CAL=0 must match legacy stats and output probabilities bit-for-bit.
+    setenv("MACSEEK_SPEC_T1_SPLIT_CAL", "0", 1);
+    SpecDrafter::Options opt_env0;
+    CHECK(opt_env0.split_t1_cal == false);
+    long env0_t1_hits = 0, env0_t1_props = 0;
+    float env0_tail0 = 0.f, env0_tail1 = 0.f;
+    std::vector<float> probs_env0;
+    ReplayStats st_env0 =
+        run_with_details(ids, plen, opt_env0, env0_t1_hits, env0_t1_props, env0_tail0, env0_tail1, nullptr, &probs_env0);
+    unsetenv("MACSEEK_SPEC_T1_SPLIT_CAL");
+
+    CHECK(st_env0 == st_leg);
+    CHECK(env0_t1_hits == leg_t1_hits);
+    CHECK(env0_t1_props == leg_t1_props);
+    CHECK(probs_env0 == probs_leg);
+
+    // Opt-in MACSEEK_SPEC_T1_SPLIT_CAL=1 must reproduce explicit split-mode stats and probabilities bit-for-bit.
+    setenv("MACSEEK_SPEC_T1_SPLIT_CAL", "1", 1);
+    SpecDrafter::Options opt_env1;
+    CHECK(opt_env1.split_t1_cal == true);
+    long env1_t1_hits = 0, env1_t1_props = 0;
+    float env1_tail0 = 0.f, env1_tail1 = 0.f;
+    std::vector<float> probs_env1;
+    ReplayStats st_env1 =
+        run_with_details(ids, plen, opt_env1, env1_t1_hits, env1_t1_props, env1_tail0, env1_tail1, nullptr, &probs_env1);
+    unsetenv("MACSEEK_SPEC_T1_SPLIT_CAL");
+
+    CHECK(st_env1 == st_split);
+    CHECK(env1_t1_hits == split_t1_hits);
+    CHECK(env1_t1_props == split_t1_props);
+    CHECK(probs_env1 == probs_split);
+
+    // Bit-exact greedy token sequence parity.
+    CHECK(emitted_split == emitted_leg);
+    for (size_t i = 0; i < emitted_split.size(); i++) {
+      CHECK(emitted_split[i] == ids[(size_t)plen + i]);
+    }
+
+    fprintf(stderr,
+            "  t1_split %-15s | split: t1=%ld/%ld acc=%ld/%ld miss=%d waste=%.1fms tot=%.0fms tail=[%.3f,%.3f] | "
+            "leg: t1=%ld/%ld acc=%ld/%ld miss=%d waste=%.1fms tot=%.0fms\n",
+            c.name, split_t1_hits, split_t1_props, st_split.drafts_acc, st_split.drafts_prop, st_split.miss_steps,
+            st_split.wasted_miss_ms, st_split.total_ms, split_tail0, split_tail1, leg_t1_hits, leg_t1_props,
+            st_leg.drafts_acc, st_leg.drafts_prop, st_leg.miss_steps, st_leg.wasted_miss_ms, st_leg.total_ms);
+
+    if (c.structured) {
+      // Structured fixtures must recover Tier 1 accepted hits while keeping conditional tail active.
+      CHECK(split_tail1 >= 0.55f);
+      CHECK(split_t1_hits > leg_t1_hits);
+      total_struct_split_t1_hits += split_t1_hits;
+      total_struct_leg_t1_hits += leg_t1_hits;
+    } else if (c.novel_prose_or_chat) {
+      // Zero S4+ matches -> exact K=1 fallback parity with zero new false positives.
+      CHECK(split_t1_props == 0);
+      CHECK(st_split == st_leg);
+    } else if (c.divergent_math) {
+      // Divergent math: conditional tail adapts downward and avoids wasted miss latency growth.
+      CHECK(split_tail1 < 0.88f);
+      CHECK(st_split.wasted_miss_ms <= st_leg.wasted_miss_ms + 1e-6);
+    }
+  }
+
+  CHECK(total_struct_split_t1_hits > total_struct_leg_t1_hits);
+}
+
 }  // namespace
 
 int main() {
@@ -650,6 +1017,9 @@ int main() {
   test_prompt_replays();
   test_sync_prompt_resets_tier_preserves_costs();
   test_multiturn_prose_to_structured_recovery();
+  test_t1_bucket_isolation_and_sync_reset();
+  test_t1_conditional_tail_synthetic();
+  test_t1_split_cal_replays();
   fprintf(stderr, "test_spec_drafter_cal: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
