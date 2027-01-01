@@ -528,15 +528,16 @@ void ExpertCache::record_weights(int layer, const int* counts, int n_exp) {
   }
 }
 
-int ExpertCache::prefetch(int layer, const int* ids, int n, int max_issue) {
+int ExpertCache::prefetch(int layer, const int* ids, int n, int max_issue, PrefetchMode mode) {
   static const PrefetchEnvConfig pf_env = PrefetchEnvConfig::from_env();
   const int cls = layer_class_[layer];
-  const int qdepth_cap = resolve_prefetch_policy(pf_env, classes_[cls].slot_bytes).qdepth_cap;
+  const PrefetchPolicy pol = resolve_prefetch_policy(pf_env, classes_[cls].slot_bytes);
+  const int qdepth_cap = effective_prefetch_qdepth_cap(pol, mode);
   const int pending_pf = qdepth_cap > 0
                              ? (int)(pf_env.count_inflight ? pool_->inflight_prefetch_requests()
                                                            : pool_->queued_prefetch_requests())
                              : 0;
-  const int admit_limit = prefetch_admit_limit(qdepth_cap, pending_pf, max_issue);
+  const int admit_limit = prefetch_admit_limit(pol, mode, pending_pf, max_issue);
   if (admit_limit == 0) return 0;
   std::unique_lock<std::mutex> lk(mu_);
   int issued = 0;

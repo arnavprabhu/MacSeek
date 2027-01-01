@@ -17,6 +17,7 @@
 // `encodeWaitForEvent:io_event value:lease.ticket` and be committed before the reads finish.
 #include "core/metal.hpp"
 #include "gguf/gguf.hpp"
+#include "store/prefetch_policy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -309,7 +310,9 @@ class ExpertCache {
   void record_weights(int layer, const int* counts, int n_exp);
   // Prefetch: low-priority loads for absent experts (skipped if no evictable slot). Returns number issued.
   // If max_issue > 0, stops after issuing at most max_issue new SSD reads (already-resident experts don't count).
-  int prefetch(int layer, const int* ids, int n, int max_issue = 0);
+  // Mode selects speculative decode/verify throttling (default) vs prefill bulk lookahead.
+  int prefetch(int layer, const int* ids, int n, int max_issue = 0,
+               PrefetchMode mode = PrefetchMode::Speculative);
   // Cancel still-loading speculative prefetches for `layer` that were NOT used by demand ensure(). Returns count.
   int cancel_unused_prefetches(int layer);
   // Adjust eviction policy's per-layer access weight (stall-weighted LFU).
