@@ -1,5 +1,4 @@
 // MoE router: scores = sqrt(softplus(logit)); top-6 of (scores + bias); weights = score / (sum + 1e-20) * route_scale.
-// Plus prefill routing lists (per-expert token lists for grouped GEMM), deterministic (no atomics).
 #include "arch_common.h"
 
 constant constexpr uint ARCH_NEXP = 384;
@@ -171,58 +170,3 @@ template [[host_name("arch_router_fused_f32_n")]] kernel void arch_router_fused_
 template [[host_name("arch_router_fused_bf16_n")]] kernel void arch_router_fused_impl<ushort, 8>(
     device const float*, device const ushort*, device const float*, coherent(device) device float*, device int*,
     device float*, device atomic_uint*, constant ArchRouterParams&, uint, ushort, ushort, ushort, ushort);
-
-// Prefill routing lists, pass 1: counts[e] = #entries (t,k) with ids[t*6+k] == e. grid: 48 x 256 (simdgroup/expert).
-kernel void arch_route_count(device const int* ids [[buffer(0)]],
-                             device uint* counts [[buffer(1)]],
-                             constant ArchRouterParams& p [[buffer(2)]],
-                             uint tg [[threadgroup_position_in_grid]],
-                             ushort sg [[simdgroup_index_in_threadgroup]],
-                             ushort lane [[thread_index_in_simdgroup]]) {
-  const int e = int(tg * 8 + sg);
-  const uint N = p.n_tokens * ARCH_TOPK;
-  uint c = 0;
-  for (uint i = lane; i < N; i += 32) c += (ids[i] == e) ? 1u : 0u;
-  c = simd_sum(c);
-  if (lane == 0) counts[e] = c;
-}
-
-// Pass 2: offsets[e] (exclusive scan, offsets[384] = total) and stable per-expert lists ordered by entry index:
-// list_entry[pos] = t*6+k, list_tok[pos] = t, list_w[pos] = weight, slot_of[t*6+k] = pos. grid: 48 x 256.
-kernel void arch_route_scatter(device const int* ids [[buffer(0)]],
-                               device const float* wts [[buffer(1)]],
-                               device const uint* counts [[buffer(2)]],
-                               device uint* offsets [[buffer(3)]],
-                               device uint* list_entry [[buffer(4)]],
-                               device uint* list_tok [[buffer(5)]],
-                               device float* list_w [[buffer(6)]],
-                               device uint* slot_of [[buffer(7)]],
-                               constant ArchRouterParams& p [[buffer(8)]],
-                               uint tg [[threadgroup_position_in_grid]],
-                               ushort sg [[simdgroup_index_in_threadgroup]],
-                               ushort lane [[thread_index_in_simdgroup]]) {
-  const int e = int(tg * 8 + sg);
-  const uint N = p.n_tokens * ARCH_TOPK;
-  uint off = 0;
-  for (uint i = lane; i < uint(e); i += 32) off += counts[i];
-  off = simd_sum(off);
-  if (lane == 0) {
-    offsets[e] = off;
-    if (e == int(ARCH_NEXP) - 1) offsets[ARCH_NEXP] = off + counts[e];
-  }
-  uint basepos = off;
-  const ulong below = (1ul << lane) - 1ul;
-  for (uint i0 = 0; i0 < N; i0 += 32) {
-    uint i = i0 + lane;
-    bool m = i < N && ids[i] == e;
-    ulong bits = ulong(simd_vote::vote_t(simd_ballot(m)));
-    if (m) {
-      uint pos = basepos + popcount(bits & below);
-      list_entry[pos] = i;
-      list_tok[pos] = i / ARCH_TOPK;
-      list_w[pos] = wts[i];
-      slot_of[i] = pos;
-    }
-    basepos += popcount(bits);
-  }
-}
