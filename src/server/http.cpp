@@ -27,6 +27,7 @@
 #include <string_view>
 #include <system_error>
 
+#include "core/base64.hpp"
 #include "model/ds41.hpp"
 #include "tok/chat.hpp"
 #include "tok/json.hpp"
@@ -415,6 +416,8 @@ bool read_headers(int fd, std::string& buf, HttpRequest& rq, size_t& content_len
   int cl_count = 0;
   int te_count = 0;
   int host_count = 0;
+  int origin_count = 0;
+  int auth_count = 0;
   std::string cl_val;
   std::string te_val;
   while (pos < head.size()) {
@@ -446,11 +449,31 @@ bool read_headers(int fd, std::string& buf, HttpRequest& rq, size_t& content_len
       te_val = val;
     } else if (name == "host") {
       host_count++;
+    } else if (name == "origin") {
+      origin_count++;
+    } else if (name == "authorization") {
+      auth_count++;
     }
-    rq.headers[std::move(name)] = std::move(val);
+    if (name == "connection") {
+      auto it = rq.headers.find(name);
+      if (it == rq.headers.end()) {
+        rq.headers.emplace(std::move(name), std::move(val));
+      } else if (!val.empty()) {
+        if (!it->second.empty()) it->second += ", ";
+        it->second += val;
+      }
+    } else {
+      rq.headers[std::move(name)] = std::move(val);
+    }
   }
   if (host_count > 1) {
     return fail(400, ReadError::BadRequest, "duplicate Host header");
+  }
+  if (origin_count > 1) {
+    return fail(400, ReadError::BadRequest, "duplicate Origin header");
+  }
+  if (auth_count > 1) {
+    return fail(400, ReadError::BadRequest, "duplicate Authorization header");
   }
   if (cl_count > 1) {
     return fail(400, ReadError::BadRequest, "duplicate Content-Length header");
@@ -493,6 +516,10 @@ bool read_headers(int fd, std::string& buf, HttpRequest& rq, size_t& content_len
   return true;
 }
 
+static bool is_valid_quoted_char(unsigned char c) {
+  return c == '\t' || (c >= 0x20 && c != 0x7F);
+}
+
 static bool parse_chunk_size_line(std::string_view line, size_t& size_out, bool& overflow_out) {
   overflow_out = false;
   if (line.empty() || has_cr_lf_nul(line)) return false;
@@ -515,8 +542,68 @@ static bool parse_chunk_size_line(std::string_view line, size_t& size_out, bool&
     i++;
   }
   if (i == 0) return false;
-  while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) i++;
-  if (i < line.size() && line[i] != ';') return false;
+
+  auto skip_bws = [&]() {
+    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) i++;
+  };
+
+  // RFC 9112 §7.1.1:
+  //   chunk-ext      = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
+  //   chunk-ext-name = token
+  //   chunk-ext-val  = token / quoted-string
+  // Bare trailing whitespace with no following ';' is not permitted.
+  while (i < line.size()) {
+    skip_bws();
+    if (i >= line.size() || line[i] != ';') return false;
+    i++;  // consume ';'
+    skip_bws();
+
+    const size_t name_start = i;
+    while (i < line.size() && is_tchar(static_cast<unsigned char>(line[i]))) i++;
+    if (i == name_start) return false;
+
+    const size_t after_name = i;
+    skip_bws();
+    if (i == line.size()) {
+      if (i > after_name) return false;
+      break;
+    }
+    if (line[i] == ';') continue;
+    if (line[i] != '=') return false;
+    i++;  // consume '='
+    skip_bws();
+    if (i >= line.size()) return false;
+
+    if (line[i] == '"') {
+      // RFC 9110 §5.6.4: quoted-string = DQUOTE *( qdtext / quoted-pair ) DQUOTE
+      i++;  // consume opening '"'
+      bool closed = false;
+      while (i < line.size()) {
+        const unsigned char c = static_cast<unsigned char>(line[i]);
+        if (c == '"') {
+          i++;  // consume closing '"'
+          closed = true;
+          break;
+        }
+        if (c == '\\') {
+          i++;
+          if (i >= line.size()) return false;
+          const unsigned char esc = static_cast<unsigned char>(line[i]);
+          if (!is_valid_quoted_char(esc)) return false;
+          i++;
+          continue;
+        }
+        if (!is_valid_quoted_char(c)) return false;
+        i++;
+      }
+      if (!closed) return false;
+    } else {
+      const size_t val_start = i;
+      while (i < line.size() && is_tchar(static_cast<unsigned char>(line[i]))) i++;
+      if (i == val_start) return false;
+    }
+  }
+
   size_out = val;
   return true;
 }
@@ -598,6 +685,8 @@ bool read_body(int fd, std::string& buf, HttpRequest& rq, size_t content_length,
 
     rq.body.clear();
     std::string line;
+    size_t chunk_overhead_bytes = 0;
+    size_t chunk_count = 0;
     for (;;) {
       if (!read_crlf_line(kMaxChunkLineBytes, 400, ReadError::BadRequest, "chunk header line too long", line)) {
         return false;
@@ -607,8 +696,15 @@ bool read_body(int fd, std::string& buf, HttpRequest& rq, size_t content_length,
       if (!parse_chunk_size_line(line, chunk_size, overflow)) {
         return fail(400, ReadError::BadRequest, "invalid chunk size");
       }
+      chunk_overhead_bytes += line.size() + 2;
+      if (chunk_overhead_bytes > kMaxChunkOverheadBytes) {
+        return fail(413, ReadError::TooLarge, "chunked framing overhead too large");
+      }
       if (chunk_size == 0 && !overflow) {
         break;
+      }
+      if (++chunk_count > kMaxChunkCount) {
+        return fail(413, ReadError::TooLarge, "too many chunks");
       }
       if (overflow || chunk_size > max_body || rq.body.size() > max_body - chunk_size ||
           chunk_size > rq.body.max_size() - rq.body.size()) {
@@ -642,6 +738,10 @@ bool read_body(int fd, std::string& buf, HttpRequest& rq, size_t content_length,
         return fail(400, ReadError::BadRequest, "malformed chunk terminator");
       }
       cursor += 2;
+      chunk_overhead_bytes += 2;
+      if (chunk_overhead_bytes > kMaxChunkOverheadBytes) {
+        return fail(413, ReadError::TooLarge, "chunked framing overhead too large");
+      }
       compact_if_needed();
     }
 
@@ -1376,6 +1476,10 @@ static UiReadResult read_ui_file(const std::string& path, size_t max_bytes, std:
 }
 
 bool Server::start(std::string* err) {
+  if (cfg_.port < 0 || cfg_.port > 65535) {
+    if (err) *err = "invalid port " + std::to_string(cfg_.port) + " (expected 0..65535)";
+    return false;
+  }
   std::string bind_host = cfg_.host == "localhost" ? "127.0.0.1" : cfg_.host;
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
@@ -1506,7 +1610,6 @@ void Server::stop() {
       int fd = pending_fds_.front();
       pending_fds_.pop_front();
       active_fds_.erase(fd);
-      active_--;
       ::close(fd);
     }
   }
@@ -1552,7 +1655,6 @@ void Server::close_client_fd(int fd) {
   {
     std::lock_guard<std::mutex> plk(pool_mu_);
     active_fds_.erase(fd);
-    active_--;
   }
   ::close(fd);
 }
@@ -1702,7 +1804,6 @@ void Server::accept_loop() {
         if (!stopping_.load(std::memory_order_relaxed) && (int)active_fds_.size() < max_conns_) {
           active_fds_.insert(fd);
           pending_fds_.push_back(fd);
-          active_++;
           accepted = true;
         }
       }
@@ -1749,6 +1850,32 @@ static RouteKind classify_route(std::string_view path) {
   return RouteKind::NotFound;
 }
 
+struct ConnectionTokens {
+  bool close = false;
+  bool keep_alive = false;
+};
+
+// RFC 9110 §7.6.1: Connection is a comma-separated list of case-insensitive tokens.
+static ConnectionTokens parse_connection_header(std::string_view value) {
+  ConnectionTokens out;
+  size_t pos = 0;
+  while (pos <= value.size()) {
+    size_t comma = value.find(',', pos);
+    std::string_view seg = (comma == std::string_view::npos) ? value.substr(pos) : value.substr(pos, comma - pos);
+    std::string_view tok = trim_ows(seg);
+    if (!tok.empty()) {
+      if (iequals_ascii(tok, "close")) {
+        out.close = true;
+      } else if (iequals_ascii(tok, "keep-alive")) {
+        out.keep_alive = true;
+      }
+    }
+    if (comma == std::string_view::npos) break;
+    pos = comma + 1;
+  }
+  return out;
+}
+
 void Server::serve_conn(int fd) {
   std::string buf;
   bool first_req = true;
@@ -1788,8 +1915,8 @@ void Server::serve_conn(int fd) {
       return;
     }
     first_req = false;
-    std::string conn = lower(rq.header("connection"));
-    bool keep_alive = rq.version == "HTTP/1.1" ? conn != "close" : conn == "keep-alive";
+    const ConnectionTokens conn = parse_connection_header(rq.header("connection"));
+    bool keep_alive = (rq.version == "HTTP/1.1") ? !conn.close : (conn.keep_alive && !conn.close);
     if (keep_alive) {
       std::lock_guard<std::mutex> lk(pool_mu_);
       if (!pending_fds_.empty()) keep_alive = false;
@@ -1913,7 +2040,23 @@ void Server::serve_conn(int fd) {
       continue;
     }
 
-    // Authenticated POST to a known body-accepting endpoint
+    // Authenticated POST to a known body-accepting endpoint: validate Origin and Content-Type
+    // before buffering any request body (check Origin first so cross-origin non-JSON gets 403).
+    if (!request_origin_allowed(rq, bound_host_, port_, cfg_.cors_origins)) {
+      const bool ka = keep_alive && !has_unread_body;
+      if (!send_response(fd, 403, error_json("origin not allowed"), ka, cors_hdrs, wto) || !ka) {
+        return;
+      }
+      continue;
+    }
+    if (!is_json_content_type(rq.header("content-type"))) {
+      const bool ka = keep_alive && !has_unread_body;
+      if (!send_response(fd, 415, error_json("Content-Type must be application/json"), ka, cors_hdrs, wto) || !ka) {
+        return;
+      }
+      continue;
+    }
+
     if (!read_body(fd, buf, rq, content_length, cfg_.max_body_bytes, &err, &status, rt, &err_kind)) {
       send_read_error(cors_hdrs);
       return;
@@ -2226,6 +2369,36 @@ bool parse_stop(const Value& body, std::vector<std::string>& stop, std::string* 
   return fail("stop must be a string or an array of strings");
 }
 
+bool parse_stream_options(const Value& body, bool& stream, bool& include_usage, std::string& err) {
+  stream = false;
+  include_usage = false;
+  if (const Value* sv = body.find("stream"); sv && !sv->is_null()) {
+    if (!sv->is_bool()) {
+      err = "stream must be a boolean";
+      return false;
+    }
+    stream = sv->as_bool();
+  }
+  if (const Value* so = body.find("stream_options"); so && !so->is_null()) {
+    if (!stream) {
+      err = "stream_options can only be set when stream is true";
+      return false;
+    }
+    if (!so->is_object()) {
+      err = "stream_options must be an object";
+      return false;
+    }
+    if (const Value* iu = so->find("include_usage"); iu && !iu->is_null()) {
+      if (!iu->is_bool()) {
+        err = "stream_options.include_usage must be a boolean";
+        return false;
+      }
+      include_usage = iu->as_bool();
+    }
+  }
+  return true;
+}
+
 Value timings_json(const GenStats& g) {
   Value t = Value::object();
   t.set("prompt_n", Value((long long)g.prompt_n));
@@ -2316,90 +2489,6 @@ struct TextStream {
   }
 };
 
-// Strict base64 decoder with upper byte bound (ignores ASCII whitespace; supports standard +/ and URL-safe -_).
-// Matches ds41::VisionEncoder's strict base64 rules: rejects invalid padding counts, mid-stream padding,
-// 1-char trailing remainders, and non-zero trailing padding bits.
-bool decode_base64_bounded(std::string_view src, std::vector<uint8_t>& out, size_t max_bytes, bool* over_budget) {
-  static const int8_t kLut[256] = {
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-2,-2,-1,-1,-2,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -2,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,62,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-3,-1,-1,
-      -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,63,
-      -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
-  if (over_budget) *over_budget = false;
-  out.clear();
-  out.reserve(std::min(max_bytes, (src.size() / 4) * 3 + 3));
-  uint32_t val = 0;
-  int quantum = 0;
-  int pad = 0;
-  for (unsigned char c : src) {
-    int8_t d = kLut[c];
-    if (d == -2) continue;  // whitespace
-    if (d == -3) {          // '=' padding
-      pad++;
-      if (pad > 2) {
-        out.clear();
-        return false;
-      }
-      continue;
-    }
-    if (d < 0 || pad > 0) {
-      out.clear();
-      return false;
-    }
-    val = (val << 6) | (uint32_t)d;
-    quantum++;
-    if (quantum == 4) {
-      if (out.size() + 3 > max_bytes) {
-        out.clear();
-        if (over_budget) *over_budget = true;
-        return false;
-      }
-      out.push_back((uint8_t)((val >> 16) & 0xFFu));
-      out.push_back((uint8_t)((val >> 8) & 0xFFu));
-      out.push_back((uint8_t)(val & 0xFFu));
-      val = 0;
-      quantum = 0;
-    }
-  }
-  if (quantum == 0) {
-    if (pad != 0) {
-      out.clear();
-      return false;
-    }
-  } else if (quantum == 1) {
-    out.clear();
-    return false;
-  } else if (quantum == 2) {
-    if ((pad != 0 && pad != 2) || (val & 0x0Fu) != 0) {
-      out.clear();
-      return false;
-    }
-    if (out.size() + 1 > max_bytes) {
-      out.clear();
-      if (over_budget) *over_budget = true;
-      return false;
-    }
-    out.push_back((uint8_t)((val >> 4) & 0xFFu));
-  } else if (quantum == 3) {
-    if ((pad != 0 && pad != 1) || (val & 0x03u) != 0) {
-      out.clear();
-      return false;
-    }
-    if (out.size() + 2 > max_bytes) {
-      out.clear();
-      if (over_budget) *over_budget = true;
-      return false;
-    }
-    out.push_back((uint8_t)((val >> 10) & 0xFFu));
-    out.push_back((uint8_t)((val >> 2) & 0xFFu));
-  }
-  return !out.empty();
-}
-
 // Extract explicit positive integer (width, height) metadata if present on an image block.
 // Returns 1 if valid dims found, 0 if no dim metadata present, -1 if dim metadata is present but invalid.
 int extract_explicit_image_dims(const Value& block, int& width, int& height, std::string* err) {
@@ -2447,7 +2536,7 @@ bool extract_inline_image_bytes(const Value& block, size_t max_bytes, std::vecto
         return false;
       }
       bool b64_over = false;
-      if (!decode_base64_bounded(url, out, max_bytes, &b64_over)) {
+      if (!ms::decode_base64_bounded(url, out, max_bytes, &b64_over)) {
         if (b64_over) {
           if (over_budget) *over_budget = true;
           if (err) *err = "base64 image payload exceeds compressed size limit";
@@ -2472,7 +2561,7 @@ bool extract_inline_image_bytes(const Value& block, size_t max_bytes, std::vecto
         return false;
       }
       bool b64_over = false;
-      if (!decode_base64_bounded(payload, out, max_bytes, &b64_over)) {
+      if (!ms::decode_base64_bounded(payload, out, max_bytes, &b64_over)) {
         if (b64_over) {
           if (over_budget) *over_budget = true;
           if (err) *err = "data: image URL exceeds compressed size limit";
@@ -2728,11 +2817,13 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
   std::string err;
   if (!json::parse(rq.body, body, &err, http_json_parse_options()) || !body.is_object())
     return send_response(fd, 400, error_json("invalid JSON body: " + err), keep_alive, cors_hdrs, wto);
-  const bool stream = body["stream"].as_bool(false);
-  const bool include_usage = body["stream_options"]["include_usage"].as_bool(false);
+  bool stream = false;
+  bool include_usage = false;
+  std::string stream_err;
+  const bool stream_ok = parse_stream_options(body, stream, include_usage, stream_err);
   GenParams gp;
   std::string params_err;
-  const bool params_ok = parse_params(body, cfg_.default_max_tokens, tok_.n_vocab(), gp, &params_err);
+  const bool params_ok = stream_ok && parse_params(body, cfg_.default_max_tokens, tok_.n_vocab(), gp, &params_err);
   std::vector<std::string> stops;
   std::string stop_err;
   const bool stop_ok = params_ok && parse_stop(body, stops, &stop_err);
@@ -2755,7 +2846,9 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
   const bool prompt_closed_think =
       last_assistant != std::string::npos &&
       prompt.find(chat::kThinkEnd, last_assistant + kAssistantMarker.size()) != std::string::npos;
-  const bool expect_think_end = thinking && !prompt_closed_think;
+  const bool expect_think_end = thinking && last_assistant != std::string::npos && !prompt_closed_think;
+  if (!stream_ok)
+    return send_response(fd, 400, error_json(stream_err), keep_alive, cors_hdrs, wto);
   if (!params_ok)
     return send_response(fd, 400, error_json(params_err), keep_alive, cors_hdrs, wto);
   if (!stop_ok)
@@ -2784,12 +2877,15 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
   const std::string req_suffix = next_request_suffix();
   const std::string id = "chatcmpl-" + req_suffix;
   const long long created = (long long)time(nullptr);
-  const int32_t think_end_id = tok_.find_token(chat::kThinkEnd);
+  const std::string think_start(chat::kThinkStart);
+  const std::string think_end(chat::kThinkEnd);
   const std::string tc_marker = std::string("\n\n<") + chat::kDsml + " calls>";
 
   TextStream ts(tok_, std::move(stops));
   // Streaming state: phase 0 = reasoning (thinking mode, until </think>), 1 = content, 2 = tool-call block.
   int phase = expect_think_end ? 0 : 1;
+  bool leading_think_checked = !expect_think_end;
+  size_t reason_start = 0;   // byte offset in ts.text where reasoning begins
   bool has_think_end = false;
   size_t think_end_pos = 0;  // byte offset in ts.text where </think> starts
   size_t content_start = 0;  // byte offset in ts.text where content begins
@@ -2821,12 +2917,39 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
   auto pump = [&](bool final) {
     size_t end = ts.safe_end(final);
     if (phase == 0) {
-      const size_t reason_end = has_think_end ? std::min(end, think_end_pos) : end;
-      if (reason_end > ts.emitted) {
-        send_delta("reasoning_content", ts.text.substr(ts.emitted, reason_end - ts.emitted));
-        ts.emitted = reason_end;
+      if (!leading_think_checked) {
+        if (ts.text.size() < think_start.size()) {
+          if (!final && think_start.compare(0, ts.text.size(), ts.text) == 0) return;
+          leading_think_checked = true;
+        } else if (ts.text.compare(0, think_start.size(), think_start) == 0) {
+          if (end < think_start.size() && !final) return;
+          reason_start = think_start.size();
+          ts.emitted = std::max(ts.emitted, reason_start);
+          leading_think_checked = true;
+        } else {
+          leading_think_checked = true;
+        }
       }
-      return;
+      const size_t scan_from =
+          std::max(reason_start, ts.emitted > think_end.size() ? ts.emitted - think_end.size() : size_t(0));
+      size_t m = ts.text.find(think_end, scan_from);
+      if (m != std::string::npos) {
+        has_think_end = true;
+        think_end_pos = m;
+        content_start = m + think_end.size();
+        phase = 1;
+      } else {
+        size_t reason_end = end;
+        if (!final) {
+          size_t k = TextStream::partial_suffix(ts.text, std::max(reason_start, ts.emitted), think_end);
+          reason_end = std::min(reason_end, TextStream::utf8_floor(ts.text, ts.text.size() - k, ts.emitted));
+        }
+        if (reason_end > ts.emitted) {
+          send_delta("reasoning_content", ts.text.substr(ts.emitted, reason_end - ts.emitted));
+          ts.emitted = reason_end;
+        }
+        return;
+      }
     }
     if (phase == 1) {
       if (has_think_end) {
@@ -2889,25 +3012,6 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
         if (stopping_.load(std::memory_order_relaxed)) return false;
         if (tok_.is_eog(tok)) return true;  // do not render EOS; backend returns Stop
         n_gen++;
-        if (expect_think_end && phase == 0 && tok == think_end_id) {
-          // close the reasoning part: everything before </think> is reasoning
-          ts.text += ts.dec.flush();
-          if (!ts.check()) {
-            if (stream) pump(true);
-            return false;
-          }
-          has_think_end = true;
-          think_end_pos = ts.text.size();
-          ts.text += chat::kThinkEnd;  // keep the full text parseable by chat::parse_reply
-          content_start = ts.text.size();
-          if (!ts.check()) {
-            if (stream) pump(true);
-            return false;
-          }
-          phase = 1;
-          if (stream) pump(false);
-          return !stream || sse.ok();
-        }
         bool go = ts.push(tok);
         if (stream) pump(false);
         if (stream && !sse.ok()) return false;
@@ -3076,6 +3180,10 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
   std::vector<std::string> stops;
   if (!parse_stop(body, stops, &err))
     return send_response(fd, 400, error_json(err), keep_alive, cors_hdrs, wto);
+  bool stream = false;
+  bool include_usage = false;
+  if (!parse_stream_options(body, stream, include_usage, err))
+    return send_response(fd, 400, error_json(err), keep_alive, cors_hdrs, wto);
   if (ids.empty())
     return send_response(fd, 400, error_json("prompt must not be empty"), keep_alive, cors_hdrs, wto);
   const int max_ctx = be_.max_context();
@@ -3085,7 +3193,6 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
                                     std::to_string(max_ctx) + ")",
                                     "invalid_request_error", "context_length_exceeded"),
                          keep_alive, cors_hdrs, wto);
-  const bool stream = body["stream"].as_bool(false);
   const std::string id = "cmpl-" + next_request_suffix();
   const long long created = (long long)time(nullptr);
   TextStream ts(tok_, std::move(stops));
@@ -3161,6 +3268,20 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
     if (!sse.ok()) return sse.end();
     pump(true);
     sse.event(chunk_json("", Value(finish_str(fin, false))).dump());
+    if (include_usage) {
+      Value u = Value::object();
+      u.set("prompt_tokens", Value((long long)ids.size()));
+      u.set("completion_tokens", Value(n_gen));
+      u.set("total_tokens", Value((long long)ids.size() + n_gen));
+      Value ch = Value::object();
+      ch.set("id", Value(id));
+      ch.set("object", Value("text_completion"));
+      ch.set("created", Value(created));
+      ch.set("model", Value(cfg_.model_name));
+      ch.set("choices", Value::array());
+      ch.set("usage", std::move(u));
+      sse.event(ch.dump());
+    }
     return sse.end();
   }
   Value r = chunk_json(ts.text, Value(finish_str(fin, false)));
