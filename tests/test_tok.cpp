@@ -730,6 +730,29 @@ static void test_chat_misc() {
     check_bad_req(R"({"messages":[{"role":"user","content_blocks":[123]}]})");
     check_bad_req(R"({"messages":[{"role":"user","content":[123]}]})");
     check_bad_req(R"({"messages":[{"role":"tool","content_blocks":"bad"}]})");
+
+    // Empty messages array must be rejected (alone, with tools, response_format, and add_bos=false)
+    check_bad_req(R"({"messages":[]})");
+    check_bad_req(R"({"messages":[],"tools":[{"type":"function","function":{"name":"f","parameters":{}}}]})");
+    check_bad_req(R"({"messages":[],"response_format":{"type":"json_object"}})");
+    {
+      json::Value empty_msgs = json::Value::array();
+      json::Value tools_arr;
+      CHECK(json::parse(R"([{"type":"function","function":{"name":"f","parameters":{}}}])", tools_arr));
+      json::Value rf_obj;
+      CHECK(json::parse(R"({"type":"json_object"})", rf_obj));
+      chat::Options opt_bos;
+      chat::Options opt_nobos;
+      opt_nobos.add_bos = false;
+      std::string rout, rerr;
+      CHECK(!chat::format(empty_msgs, json::Value(), json::Value(), opt_bos, rout, &rerr) && !rerr.empty());
+      rerr.clear();
+      CHECK(!chat::format(empty_msgs, json::Value(), json::Value(), opt_nobos, rout, &rerr) && !rerr.empty());
+      rerr.clear();
+      CHECK(!chat::format(empty_msgs, tools_arr, json::Value(), opt_bos, rout, &rerr) && !rerr.empty());
+      rerr.clear();
+      CHECK(!chat::format(empty_msgs, json::Value(), rf_obj, opt_bos, rout, &rerr) && !rerr.empty());
+    }
   }
 
   // Adversarial chat formatting tests: nested tool_result depth cap (> 32 rejected)

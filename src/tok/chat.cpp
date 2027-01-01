@@ -604,6 +604,7 @@ bool format(Value&& messages, Value&& tools, Value&& response_format, const Opti
             std::string& out, std::string* err, std::vector<Value>* images_out) {
   try {
     if (!messages.is_array()) throw Err("messages must be an array");
+    if (messages.arr().empty()) throw Err("messages must not be empty");
     if (!tools.is_null() && !tools.is_array()) throw Err("tools must be an array");
     if (!tools.is_null() && value_contains_token(tools, kImage))
       throw Err("tools contains image special token <｜deepseek_image｜>.");

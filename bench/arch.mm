@@ -140,12 +140,7 @@ int main(int argc, char** argv) {
   }
   arch::options().router_groups = 96;
   bench("router_topk n=1 (from logits)", [&](Enc& e) { arch::encode_router_topk(e, lg, bias, ids, wt, 1); });
-  {
-    double us = bench("router_topk n=2048", [&](Enc& e) { arch::encode_router_topk(e, lg, bias, ids, wt, 2048); }, 0, 20);
-    (void)us;
-    auto L = arch::RouteLists::create(2048);
-    bench("route_lists n=2048 (count + scatter)", [&](Enc& e) { arch::encode_route_lists(e, ids, wt, 2048, L); }, 0, 20);
-  }
+  bench("router_topk n=2048", [&](Enc& e) { arch::encode_router_topk(e, lg, bias, ids, wt, 2048); }, 0, 20);
 
   // ---- engram / embedding ----
   printf("engram / embedding:\n");
@@ -155,8 +150,8 @@ int main(int argc, char** argv) {
   Buffer raw = d.alloc(4200 * 64);
   { uint8_t* p = (uint8_t*)raw.cpu(); for (int i = 0; i < 4200 * 64; i++) p[i] = (uint8_t)(i * 37); }
   Buffer rows_out = d.alloc(24 * 256 * 4 * 64);
-  bench("iq4nl_rows 24 rows (one token)", [&](Enc& e) { arch::encode_iq4nl_rows(e, raw, 144, rows_out, 24); });
-  bench("embed_q6k n=1 -> 4 copies", [&](Enc& e) { arch::encode_embed_q6k(e, raw, 4200, hh, 1, 4); });
+  bench("iq4nl_rows 24 rows (one token)", [&](Enc& e) { arch::encode_engram_rows(e, 20, raw, 144, rows_out, 24); });
+  bench("embed_q6k n=1 -> 4 copies", [&](Enc& e) { arch::encode_embed(e, 14, raw, 4200, hh, 1, 4); });
 
   // ---- sampling ----
   printf("sampling / logits (V=129280):\n");
@@ -165,9 +160,6 @@ int main(int argc, char** argv) {
   bench("argmax + gumbel (temperature sampling)", [&](Enc& e) { arch::encode_argmax(e, logits, 1, arch::kVocab, oi, ov, s, 0.8f, 7); });
   bench("argmax 6 rows (verify block)", [&](Enc& e) { arch::encode_argmax(e, logits, 6, arch::kVocab, oi, ov, s); });
   bench("topk k=64 + lse", [&](Enc& e) { arch::encode_topk(e, logits, 1, arch::kVocab, 64, 0.8f, ov, oi, ol, s); });
-  Buffer lso = d.alloc((size_t)arch::kVocab * 16 * 4);
-  bench("log_softmax 1 row", [&](Enc& e) { arch::encode_log_softmax(e, logits, lso, 1, arch::kVocab); }, arch::kVocab * 8.0);
-  bench("log_softmax 16 rows", [&](Enc& e) { arch::encode_log_softmax(e, logits, lso, 16, arch::kVocab); }, arch::kVocab * 8.0 * 16, 50);
 
   printf("rmsnorm:\n");
   bench("rmsnorm 5120 x1", [&](Enc& e) { arch::encode_rmsnorm(e, xs, nw, xo, 1, 5120, 1e-6f); });

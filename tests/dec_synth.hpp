@@ -31,7 +31,7 @@ inline uint64_t sm64(uint64_t& s) {
 }
 inline float unif(uint64_t& s) { return (float)((sm64(s) >> 40) * (1.0 / 16777216.0)) * 2.f - 1.f; }  // [-1, 1)
 inline uint16_t f2h(float f) { return std::bit_cast<uint16_t>(static_cast<_Float16>(f)); }
-inline uint16_t f2bf(float f) { uint32_t u; memcpy(&u, &f, 4); return (uint16_t)(u >> 16); }
+inline uint16_t f2bf(float f) { return (uint16_t)(std::bit_cast<uint32_t>(f) >> 16); }
 
 // Fill `rows` rows of `cols` elements of type t (raw GGUF block layout) at dst. rms ~ scale for dense / quant values.
 inline void fill_rows(QType t, uint8_t* dst, int64_t rows, int64_t cols, uint64_t seed, float scale) {
