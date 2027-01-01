@@ -516,6 +516,10 @@ bool read_headers(int fd, std::string& buf, HttpRequest& rq, size_t& content_len
   return true;
 }
 
+static bool is_valid_quoted_char(unsigned char c) {
+  return c == '\t' || (c >= 0x20 && c != 0x7F);
+}
+
 static bool parse_chunk_size_line(std::string_view line, size_t& size_out, bool& overflow_out) {
   overflow_out = false;
   if (line.empty() || has_cr_lf_nul(line)) return false;
@@ -538,8 +542,68 @@ static bool parse_chunk_size_line(std::string_view line, size_t& size_out, bool&
     i++;
   }
   if (i == 0) return false;
-  while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) i++;
-  if (i < line.size() && line[i] != ';') return false;
+
+  auto skip_bws = [&]() {
+    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) i++;
+  };
+
+  // RFC 9112 §7.1.1:
+  //   chunk-ext      = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
+  //   chunk-ext-name = token
+  //   chunk-ext-val  = token / quoted-string
+  // Bare trailing whitespace with no following ';' is not permitted.
+  while (i < line.size()) {
+    skip_bws();
+    if (i >= line.size() || line[i] != ';') return false;
+    i++;  // consume ';'
+    skip_bws();
+
+    const size_t name_start = i;
+    while (i < line.size() && is_tchar(static_cast<unsigned char>(line[i]))) i++;
+    if (i == name_start) return false;
+
+    const size_t after_name = i;
+    skip_bws();
+    if (i == line.size()) {
+      if (i > after_name) return false;
+      break;
+    }
+    if (line[i] == ';') continue;
+    if (line[i] != '=') return false;
+    i++;  // consume '='
+    skip_bws();
+    if (i >= line.size()) return false;
+
+    if (line[i] == '"') {
+      // RFC 9110 §5.6.4: quoted-string = DQUOTE *( qdtext / quoted-pair ) DQUOTE
+      i++;  // consume opening '"'
+      bool closed = false;
+      while (i < line.size()) {
+        const unsigned char c = static_cast<unsigned char>(line[i]);
+        if (c == '"') {
+          i++;  // consume closing '"'
+          closed = true;
+          break;
+        }
+        if (c == '\\') {
+          i++;
+          if (i >= line.size()) return false;
+          const unsigned char esc = static_cast<unsigned char>(line[i]);
+          if (!is_valid_quoted_char(esc)) return false;
+          i++;
+          continue;
+        }
+        if (!is_valid_quoted_char(c)) return false;
+        i++;
+      }
+      if (!closed) return false;
+    } else {
+      const size_t val_start = i;
+      while (i < line.size() && is_tchar(static_cast<unsigned char>(line[i]))) i++;
+      if (i == val_start) return false;
+    }
+  }
+
   size_out = val;
   return true;
 }
@@ -621,6 +685,8 @@ bool read_body(int fd, std::string& buf, HttpRequest& rq, size_t content_length,
 
     rq.body.clear();
     std::string line;
+    size_t chunk_overhead_bytes = 0;
+    size_t chunk_count = 0;
     for (;;) {
       if (!read_crlf_line(kMaxChunkLineBytes, 400, ReadError::BadRequest, "chunk header line too long", line)) {
         return false;
@@ -630,8 +696,15 @@ bool read_body(int fd, std::string& buf, HttpRequest& rq, size_t content_length,
       if (!parse_chunk_size_line(line, chunk_size, overflow)) {
         return fail(400, ReadError::BadRequest, "invalid chunk size");
       }
+      chunk_overhead_bytes += line.size() + 2;
+      if (chunk_overhead_bytes > kMaxChunkOverheadBytes) {
+        return fail(413, ReadError::TooLarge, "chunked framing overhead too large");
+      }
       if (chunk_size == 0 && !overflow) {
         break;
+      }
+      if (++chunk_count > kMaxChunkCount) {
+        return fail(413, ReadError::TooLarge, "too many chunks");
       }
       if (overflow || chunk_size > max_body || rq.body.size() > max_body - chunk_size ||
           chunk_size > rq.body.max_size() - rq.body.size()) {
@@ -665,6 +738,10 @@ bool read_body(int fd, std::string& buf, HttpRequest& rq, size_t content_length,
         return fail(400, ReadError::BadRequest, "malformed chunk terminator");
       }
       cursor += 2;
+      chunk_overhead_bytes += 2;
+      if (chunk_overhead_bytes > kMaxChunkOverheadBytes) {
+        return fail(413, ReadError::TooLarge, "chunked framing overhead too large");
+      }
       compact_if_needed();
     }
 
