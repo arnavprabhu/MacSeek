@@ -1029,7 +1029,7 @@ class VisionTestBackend : public server::Backend {
     c.max_image_edge = 4096;
     c.max_image_pixels = 4000000ull;
     c.max_request_pixels = 6000000ull;
-    c.max_image_bytes = 1048576ull;
+    c.max_image_bytes = max_image_bytes_;
     return c;
   }
 
@@ -1090,6 +1090,11 @@ class VisionTestBackend : public server::Backend {
 
   bool count_image_tokens(int width, int height, int& out_tokens,
                           std::string* err, int* http_status = nullptr) const override {
+    if (fail_count_image_tokens_) {
+      if (http_status) *http_status = count_image_tokens_status_;
+      if (err) *err = count_image_tokens_err_;
+      return false;
+    }
     if (http_status) *http_status = 400;
     if (width <= 0 || height <= 0) {
       if (err) *err = "image dimensions must be positive";
@@ -1136,6 +1141,10 @@ class VisionTestBackend : public server::Backend {
 
   int prepare_calls_ = 0;
   int last_prompt_tokens_ = 0;
+  uint64_t max_image_bytes_ = 1048576ull;
+  bool fail_count_image_tokens_ = false;
+  int count_image_tokens_status_ = 400;
+  std::string count_image_tokens_err_ = "injected count_image_tokens failure";
 
  private:
   const tok::Tokenizer& tk_;
@@ -1279,6 +1288,285 @@ void test_tokenize_vision_and_schema(const tok::Tokenizer& tk) {
       CHECK_EQ(r_bad.status, 400);
     }
 
+    srv.stop();
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 8b: /v1/tokenize image URL security, block formats, size caps, and multimodal budget/error guards (CPU)
+// ---------------------------------------------------------------------------------------------------------------
+void test_tokenize_image_security_and_budgets(const tok::Tokenizer& tk) {
+  // Minimal valid 64x64 PNG header (24 bytes) in base64.
+  const std::string png64_b64 = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABA";
+  const std::string png64_data_url = "data:image/png;base64," + png64_b64;
+
+  auto wrap_user_block = [](const std::string& block_json) {
+    return std::string(R"({"messages":[{"role":"user","content":[)") + block_json +
+           R"(,{"type":"text","text":"describe"}]}],"chat_template_kwargs":{"thinking_mode":"chat"}})";
+  };
+
+  // 1. Default VisionTestBackend: URL security rejections, block format parsing, and multimodal budget guards.
+  {
+    VisionTestBackend vbe(tk);
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    server::Server srv(tk, vbe, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    const int port = srv.port();
+
+    // 1a. Remote http:// and https:// URLs -> 400 (SSRF protection).
+    {
+      Resp r_http = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image_url","image_url":{"url":"http://example.com/a.png"}})"), 2000);
+      CHECK_EQ(r_http.status, 400);
+      CHECK(r_http.body.find("remote http(s)") != std::string::npos);
+
+      Resp r_https = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image_url","image_url":{"url":"https://example.com/a.png"}})"), 2000);
+      CHECK_EQ(r_https.status, 400);
+      CHECK(r_https.body.find("remote http(s)") != std::string::npos);
+    }
+
+    // 1b. Local file path -> 400.
+    {
+      Resp r_path = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image_url","image_url":{"url":"/etc/hosts"}})"), 2000);
+      CHECK_EQ(r_path.status, 400);
+      CHECK(r_path.body.find("local file image paths") != std::string::npos);
+    }
+
+    // 1c. Non-;base64 data: URL and missing-comma data: URL -> 400.
+    {
+      Resp r_non_b64 = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image_url","image_url":{"url":"data:image/png,notbase64"}})"), 2000);
+      CHECK_EQ(r_non_b64.status, 400);
+      CHECK(r_non_b64.body.find("unsupported data: image URL") != std::string::npos);
+
+      Resp r_no_comma = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image_url","image_url":{"url":"data:image/png;base64"}})"), 2000);
+      CHECK_EQ(r_no_comma.status, 400);
+      CHECK(r_no_comma.body.find("unsupported data: image URL") != std::string::npos);
+    }
+
+    // 1d. Invalid raw base64 in block["data"] -> 400.
+    {
+      Resp r_bad_raw = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image","data":"!!!invalid!!!"})"), 2000);
+      CHECK_EQ(r_bad_raw.status, 400);
+      CHECK(r_bad_raw.body.find("invalid base64 image data") != std::string::npos);
+    }
+
+    // 1e. Empty Anthropic source object -> 400.
+    {
+      Resp r_empty_src = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image","source":{}})"), 2000);
+      CHECK_EQ(r_empty_src.status, 400);
+      CHECK(r_empty_src.body.find("image.source missing data or url") != std::string::npos);
+    }
+
+    // 1f. Unrecognized image block format -> 400.
+    {
+      Resp r_unrec = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image"})"), 2000);
+      CHECK_EQ(r_unrec.status, 400);
+      CHECK(r_unrec.body.find("unrecognized image block format") != std::string::npos);
+    }
+
+    // 1g. All supported inline image block formats -> 200 with 184 image tokens.
+    const std::vector<std::string> valid_blocks = {
+        std::string(R"({"type":"image","data":")") + png64_b64 + R"("})",
+        std::string(R"({"type":"image","source":{"type":"base64","media_type":"image/png","data":")") +
+            png64_b64 + R"("}})",
+        std::string(R"({"type":"image","source":{"type":"url","url":")") + png64_data_url + R"("}})",
+        std::string(R"({"type":"image_url","image_url":")") + png64_data_url + R"("})",
+        std::string(R"({"type":"image","url":")") + png64_data_url + R"("})",
+    };
+    for (const auto& blk : valid_blocks) {
+      Resp r_ok = http_req(port, "POST", "/v1/tokenize", wrap_user_block(blk), 2000);
+      CHECK_EQ(r_ok.status, 200);
+      json::Value j_ok;
+      CHECK(json::parse(r_ok.body, j_ok));
+      CHECK_EQ(j_ok["image_tokens"].as_int(), 184);
+    }
+
+    // 1h. Exceeding max_images_per_request (5 > 4) -> 413.
+    {
+      const std::string five_imgs =
+          R"({"messages":[{"role":"user","content":[)"
+          R"({"type":"image_url","image_url":{"width":64,"height":64}},)"
+          R"({"type":"image_url","image_url":{"width":64,"height":64}},)"
+          R"({"type":"image_url","image_url":{"width":64,"height":64}},)"
+          R"({"type":"image_url","image_url":{"width":64,"height":64}},)"
+          R"({"type":"image_url","image_url":{"width":64,"height":64}})"
+          R"(]}]})";
+      Resp r_many = http_req(port, "POST", "/v1/tokenize", five_imgs, 2000);
+      CHECK_EQ(r_many.status, 413);
+      CHECK(r_many.body.find("too many images in request") != std::string::npos);
+    }
+
+    // 1i. Image placeholder count mismatch -> 400.
+    // Literal <｜deepseek_image｜> in user text alongside an image block is rejected with 400.
+    {
+      const std::string lit_ph =
+          R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"width":64,"height":64}},{"type":"text","text":"extra <｜deepseek_image｜>"}]}]})";
+      Resp r_lit = http_req(port, "POST", "/v1/tokenize", lit_ph, 2000);
+      CHECK_EQ(r_lit.status, 400);
+    }
+    // System message with string content + content_blocks image passes chat formatting with 0 placeholders
+    // vs 1 image block, directly exercising Server::handle_tokenize's placeholder count mismatch guard.
+    {
+      const std::string mismatch_req =
+          R"({"messages":[{"role":"system","content":"sys","content_blocks":[{"type":"image_url","image_url":{"width":64,"height":64}}]},{"role":"user","content":"hi"}]})";
+      Resp r_mm = http_req(port, "POST", "/v1/tokenize", mismatch_req, 2000);
+      CHECK_EQ(r_mm.status, 400);
+      CHECK(r_mm.body.find("image placeholder count mismatch") != std::string::npos);
+    }
+
+    // 1j. inspect_image_header failure propagation (valid base64 non-PNG bytes "hello" -> 400).
+    {
+      Resp r_hdr = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image","data":"aGVsbG8="})"), 2000);
+      CHECK_EQ(r_hdr.status, 400);
+      CHECK(r_hdr.body.find("unsupported or corrupted image header") != std::string::npos);
+    }
+
+    // 1k. Single-image max_image_pixels cap (2001x2000 = 4,002,000 > 4,000,000) -> 413.
+    {
+      Resp r_px = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(R"({"type":"image_url","image_url":{"width":2001,"height":2000}})"), 2000);
+      CHECK_EQ(r_px.status, 413);
+      CHECK(r_px.body.find("exceed vision budget") != std::string::npos);
+    }
+
+    // 1l. Aggregate max_request_pixels cap across multiple valid images (2 x 2000x2000 = 8M > 6M) -> 413.
+    {
+      const std::string agg_px =
+          R"({"messages":[{"role":"user","content":[)"
+          R"({"type":"image_url","image_url":{"width":2000,"height":2000}},)"
+          R"({"type":"image_url","image_url":{"width":2000,"height":2000}})"
+          R"(]}]})";
+      Resp r_agg = http_req(port, "POST", "/v1/tokenize", agg_px, 2000);
+      CHECK_EQ(r_agg.status, 413);
+      CHECK(r_agg.body.find("total image pixels in request exceed vision budget") != std::string::npos);
+    }
+
+    CHECK_EQ(vbe.prepare_calls_, 0);
+    srv.stop();
+  }
+
+  // 2. Small max_image_bytes_ (32 bytes): verify both streaming decode cap (b64_over) and
+  //    pre-decode char-length cap (max_b64_chars = (32/3 + 2)*4 + 4096 = 4144) for raw base64 and data: URLs.
+  {
+    VisionTestBackend vbe(tk);
+    vbe.max_image_bytes_ = 32ull;
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    server::Server srv(tk, vbe, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    const int port = srv.port();
+
+    // 24-byte PNG header still succeeds under 32-byte limit.
+    {
+      Resp r_ok = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(std::string(R"({"type":"image","data":")") + png64_b64 + R"("})"), 2000);
+      CHECK_EQ(r_ok.status, 200);
+    }
+
+    const std::string b64_stream_over(48, 'A');  // 48 chars <= 4144, decodes to 36 bytes > 32 -> b64_over
+    const std::string b64_char_over(4200, 'A');  // 4200 chars > 4144 -> pre-decode char-length cap
+
+    // Raw base64 streaming decode cap -> 413.
+    {
+      Resp r = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(std::string(R"({"type":"image","data":")") + b64_stream_over + R"("})"), 2000);
+      CHECK_EQ(r.status, 413);
+      CHECK(r.body.find("exceeds compressed size limit") != std::string::npos);
+    }
+
+    // Raw base64 pre-decode char-length cap -> 413.
+    {
+      Resp r = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(std::string(R"({"type":"image","data":")") + b64_char_over + R"("})"), 2000);
+      CHECK_EQ(r.status, 413);
+      CHECK(r.body.find("exceeds compressed size limit") != std::string::npos);
+    }
+
+    // data: URL streaming decode cap -> 413.
+    {
+      Resp r = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(std::string(R"({"type":"image_url","image_url":{"url":"data:image/png;base64,)") +
+                          b64_stream_over + R"("}})"),
+          2000);
+      CHECK_EQ(r.status, 413);
+      CHECK(r.body.find("exceeds compressed size limit") != std::string::npos);
+    }
+
+    // data: URL pre-decode char-length cap -> 413.
+    {
+      Resp r = http_req(
+          port, "POST", "/v1/tokenize",
+          wrap_user_block(std::string(R"({"type":"image_url","image_url":{"url":"data:image/png;base64,)") +
+                          b64_char_over + R"("}})"),
+          2000);
+      CHECK_EQ(r.status, 413);
+      CHECK(r.body.find("exceeds compressed size limit") != std::string::npos);
+    }
+
+    CHECK_EQ(vbe.prepare_calls_, 0);
+    srv.stop();
+  }
+
+  // 3. count_image_tokens error status propagation: 4xx preserved (422), non-4xx clamped to 400 (500 -> 400).
+  {
+    VisionTestBackend vbe(tk);
+    vbe.fail_count_image_tokens_ = true;
+    vbe.count_image_tokens_status_ = 422;
+    vbe.count_image_tokens_err_ = "unprocessable image grid";
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    server::Server srv(tk, vbe, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    Resp r_422 = http_req(
+        srv.port(), "POST", "/v1/tokenize",
+        wrap_user_block(R"({"type":"image_url","image_url":{"width":64,"height":64}})"), 2000);
+    CHECK_EQ(r_422.status, 422);
+    CHECK(r_422.body.find("unprocessable image grid") != std::string::npos);
+    CHECK_EQ(vbe.prepare_calls_, 0);
+    srv.stop();
+  }
+  {
+    VisionTestBackend vbe(tk);
+    vbe.fail_count_image_tokens_ = true;
+    vbe.count_image_tokens_status_ = 500;
+    vbe.count_image_tokens_err_ = "internal token counter error";
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    server::Server srv(tk, vbe, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    Resp r_500 = http_req(
+        srv.port(), "POST", "/v1/tokenize",
+        wrap_user_block(R"({"type":"image_url","image_url":{"width":64,"height":64}})"), 2000);
+    CHECK_EQ(r_500.status, 400);
+    CHECK(r_500.body.find("internal token counter error") != std::string::npos);
+    CHECK_EQ(vbe.prepare_calls_, 0);
     srv.stop();
   }
 }
@@ -2226,6 +2514,7 @@ int main() {
   test_healthy_latency(*tk);
   test_keep_alive_no_starvation(*tk);
   test_tokenize_vision_and_schema(*tk);
+  test_tokenize_image_security_and_budgets(*tk);
   test_skip_prefill_on_shutdown(*tk);
   test_skip_prefill_on_sse_disconnect(*tk);
   test_nonblocking_503_stalled_peers(*tk);

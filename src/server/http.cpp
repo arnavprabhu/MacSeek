@@ -27,6 +27,7 @@
 #include <string_view>
 #include <system_error>
 
+#include "core/base64.hpp"
 #include "model/ds41.hpp"
 #include "tok/chat.hpp"
 #include "tok/json.hpp"
@@ -1506,7 +1507,6 @@ void Server::stop() {
       int fd = pending_fds_.front();
       pending_fds_.pop_front();
       active_fds_.erase(fd);
-      active_--;
       ::close(fd);
     }
   }
@@ -1552,7 +1552,6 @@ void Server::close_client_fd(int fd) {
   {
     std::lock_guard<std::mutex> plk(pool_mu_);
     active_fds_.erase(fd);
-    active_--;
   }
   ::close(fd);
 }
@@ -1702,7 +1701,6 @@ void Server::accept_loop() {
         if (!stopping_.load(std::memory_order_relaxed) && (int)active_fds_.size() < max_conns_) {
           active_fds_.insert(fd);
           pending_fds_.push_back(fd);
-          active_++;
           accepted = true;
         }
       }
@@ -2316,90 +2314,6 @@ struct TextStream {
   }
 };
 
-// Strict base64 decoder with upper byte bound (ignores ASCII whitespace; supports standard +/ and URL-safe -_).
-// Matches ds41::VisionEncoder's strict base64 rules: rejects invalid padding counts, mid-stream padding,
-// 1-char trailing remainders, and non-zero trailing padding bits.
-bool decode_base64_bounded(std::string_view src, std::vector<uint8_t>& out, size_t max_bytes, bool* over_budget) {
-  static const int8_t kLut[256] = {
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-2,-2,-1,-1,-2,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -2,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,62,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-3,-1,-1,
-      -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,63,
-      -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
-  if (over_budget) *over_budget = false;
-  out.clear();
-  out.reserve(std::min(max_bytes, (src.size() / 4) * 3 + 3));
-  uint32_t val = 0;
-  int quantum = 0;
-  int pad = 0;
-  for (unsigned char c : src) {
-    int8_t d = kLut[c];
-    if (d == -2) continue;  // whitespace
-    if (d == -3) {          // '=' padding
-      pad++;
-      if (pad > 2) {
-        out.clear();
-        return false;
-      }
-      continue;
-    }
-    if (d < 0 || pad > 0) {
-      out.clear();
-      return false;
-    }
-    val = (val << 6) | (uint32_t)d;
-    quantum++;
-    if (quantum == 4) {
-      if (out.size() + 3 > max_bytes) {
-        out.clear();
-        if (over_budget) *over_budget = true;
-        return false;
-      }
-      out.push_back((uint8_t)((val >> 16) & 0xFFu));
-      out.push_back((uint8_t)((val >> 8) & 0xFFu));
-      out.push_back((uint8_t)(val & 0xFFu));
-      val = 0;
-      quantum = 0;
-    }
-  }
-  if (quantum == 0) {
-    if (pad != 0) {
-      out.clear();
-      return false;
-    }
-  } else if (quantum == 1) {
-    out.clear();
-    return false;
-  } else if (quantum == 2) {
-    if ((pad != 0 && pad != 2) || (val & 0x0Fu) != 0) {
-      out.clear();
-      return false;
-    }
-    if (out.size() + 1 > max_bytes) {
-      out.clear();
-      if (over_budget) *over_budget = true;
-      return false;
-    }
-    out.push_back((uint8_t)((val >> 4) & 0xFFu));
-  } else if (quantum == 3) {
-    if ((pad != 0 && pad != 1) || (val & 0x03u) != 0) {
-      out.clear();
-      return false;
-    }
-    if (out.size() + 2 > max_bytes) {
-      out.clear();
-      if (over_budget) *over_budget = true;
-      return false;
-    }
-    out.push_back((uint8_t)((val >> 10) & 0xFFu));
-    out.push_back((uint8_t)((val >> 2) & 0xFFu));
-  }
-  return !out.empty();
-}
-
 // Extract explicit positive integer (width, height) metadata if present on an image block.
 // Returns 1 if valid dims found, 0 if no dim metadata present, -1 if dim metadata is present but invalid.
 int extract_explicit_image_dims(const Value& block, int& width, int& height, std::string* err) {
@@ -2447,7 +2361,7 @@ bool extract_inline_image_bytes(const Value& block, size_t max_bytes, std::vecto
         return false;
       }
       bool b64_over = false;
-      if (!decode_base64_bounded(url, out, max_bytes, &b64_over)) {
+      if (!ms::decode_base64_bounded(url, out, max_bytes, &b64_over)) {
         if (b64_over) {
           if (over_budget) *over_budget = true;
           if (err) *err = "base64 image payload exceeds compressed size limit";
@@ -2472,7 +2386,7 @@ bool extract_inline_image_bytes(const Value& block, size_t max_bytes, std::vecto
         return false;
       }
       bool b64_over = false;
-      if (!decode_base64_bounded(payload, out, max_bytes, &b64_over)) {
+      if (!ms::decode_base64_bounded(payload, out, max_bytes, &b64_over)) {
         if (b64_over) {
           if (over_budget) *over_budget = true;
           if (err) *err = "data: image URL exceeds compressed size limit";
