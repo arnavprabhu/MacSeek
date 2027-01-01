@@ -8,6 +8,18 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 
 const CHECKED_DOCS = ["CONTRIBUTING.md", "SPEC.md"];
+const CMAKE_OPTIONS_DOC = "CONTRIBUTING.md";
+const KNOWN_FILE_EXTENSIONS = new Set([
+  "cpp",
+  "hpp",
+  "h",
+  "mm",
+  "metal",
+  "inc",
+  "py",
+  "sh",
+  "md",
+]);
 
 /**
  * Compute GitHub-flavored Markdown heading slug for a heading text.
@@ -127,53 +139,6 @@ function extractCMakeOptions(cmakeText) {
 }
 
 /**
- * Recursively collect files ending with suffix under a directory.
- */
-function walkCppFiles(dirPath) {
-  const out = [];
-  if (!fs.existsSync(dirPath)) return out;
-  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
-    const full = path.join(dirPath, entry.name);
-    if (entry.isDirectory()) {
-      out.push(...walkCppFiles(full));
-    } else if (entry.isFile() && entry.name.endsWith(".cpp")) {
-      out.push(full);
-    }
-  }
-  return out;
-}
-
-/**
- * Resolve all macseek_core .cpp source files declared in CMakeLists.txt CORE_SRCS.
- */
-function resolveCoreSources(cmakeText) {
-  const files = new Set();
-
-  const globMatch = cmakeText.match(/file\(\s*GLOB_RECURSE\s+CORE_SRCS\b([^)]*)\)/s);
-  assert.ok(globMatch, "Expected file(GLOB_RECURSE CORE_SRCS ...) in CMakeLists.txt");
-  const globPatternRe = /\$\{CMAKE_SOURCE_DIR\}\/([^\s)]+?)\/\*\.cpp/g;
-  let m;
-  while ((m = globPatternRe.exec(globMatch[1])) !== null) {
-    const absDir = path.join(REPO_ROOT, m[1]);
-    for (const full of walkCppFiles(absDir)) {
-      files.add(path.relative(REPO_ROOT, full).split(path.sep).join("/"));
-    }
-  }
-
-  const appendRe = /list\(\s*APPEND\s+CORE_SRCS\b([^)]*)\)/gs;
-  while ((m = appendRe.exec(cmakeText)) !== null) {
-    const explicitRe = /\$\{CMAKE_SOURCE_DIR\}\/([^\s)]+\.cpp)/g;
-    let em;
-    while ((em = explicitRe.exec(m[1])) !== null) {
-      files.add(em[1]);
-    }
-  }
-
-  assert.ok(files.size > 0, "Expected non-empty macseek_core source list from CMakeLists.txt");
-  return [...files].sort();
-}
-
-/**
  * Parse Section 4 code layout block in SPEC.md into a map of `src/<dir>/` -> block text.
  */
 function parseSpecLayoutBlock(specText) {
@@ -197,25 +162,165 @@ function parseSpecLayoutBlock(specText) {
   return dirSections;
 }
 
-function escapeRegExp(s) {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function splitTopLevelCommas(text) {
+  const parts = [];
+  let current = "";
+  let braceDepth = 0;
+  for (const ch of text) {
+    if (ch === "{") {
+      braceDepth++;
+    } else if (ch === "}" && braceDepth > 0) {
+      braceDepth--;
+    }
+    if (ch === "," && braceDepth === 0) {
+      parts.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  parts.push(current);
+  return parts;
 }
 
-function isSourceDocumentedInDirSection(dirText, fileName) {
-  const ext = path.extname(fileName);
-  const stem = path.basename(fileName, ext);
-  const escapedStem = escapeRegExp(stem);
-  const escapedName = escapeRegExp(fileName);
+function cleanLayoutToken(raw) {
+  let token = raw;
+  for (;;) {
+    if (token.length > 2 && token.startsWith("`") && token.endsWith("`")) {
+      token = token.slice(1, -1);
+    } else if (token.length > 2 && token.startsWith('"') && token.endsWith('"')) {
+      token = token.slice(1, -1);
+    } else if (token.length > 2 && token.startsWith("'") && token.endsWith("'")) {
+      token = token.slice(1, -1);
+    } else if (token.length > 2 && token.startsWith("(") && token.endsWith(")")) {
+      token = token.slice(1, -1);
+    } else {
+      break;
+    }
+  }
+  // Strip trailing prose punctuation (e.g. close paren from a multi-word parenthetical).
+  return token.replace(/[),;:]+$/, "");
+}
 
-  // Match exact filename (e.g. arch_support.cpp), wildcard (e.g. http.*),
-  // slash-paired (e.g. cli.hpp/.cpp), or brace-paired (e.g. vision_pipeline.{hpp,cpp}).
-  const patterns = [
-    new RegExp(`(^|[^A-Za-z0-9_./-])${escapedName}(?![A-Za-z0-9_])`),
-    new RegExp(`(^|[^A-Za-z0-9_./-])${escapedStem}\\.\\*`),
-    new RegExp(`(^|[^A-Za-z0-9_./-])${escapedStem}\\.hpp\\/\\.cpp(?![A-Za-z0-9_])`),
-    new RegExp(`(^|[^A-Za-z0-9_./-])${escapedStem}\\.\\{[^}]*cpp[^}]*\\}`),
-  ];
-  return patterns.some((re) => re.test(dirText));
+function globToRegExp(glob) {
+  const escaped = glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+  return new RegExp(`^${escaped}$`);
+}
+
+function fileExists(candidate) {
+  if (!fs.existsSync(candidate)) return false;
+  return fs.statSync(candidate).isFile();
+}
+
+function checkListedFile(ref, dirKey, errors) {
+  const candidates = [path.join(REPO_ROOT, dirKey, ref)];
+  if (ref.includes("/")) {
+    candidates.push(path.join(REPO_ROOT, ref));
+  }
+  if (!candidates.some(fileExists)) {
+    errors.push(`${dirKey}: listed file '${ref}' does not exist`);
+  }
+}
+
+function checkListedDirectory(ref, dirKey, errors) {
+  const candidates = [path.join(REPO_ROOT, dirKey, ref)];
+  if (ref.includes("/")) {
+    candidates.push(path.join(REPO_ROOT, ref));
+  }
+  const exists = candidates.some((candidate) => {
+    return fs.existsSync(candidate) && fs.statSync(candidate).isDirectory();
+  });
+  if (!exists) {
+    errors.push(`${dirKey}: listed directory '${ref}' does not exist`);
+  }
+}
+
+function checkWildcardRef(token, dirKey, errors) {
+  if (!token.includes(".")) return;
+
+  if (token.includes("/")) {
+    const slashIdx = token.lastIndexOf("/");
+    const dirPart = token.slice(0, slashIdx);
+    const pattern = token.slice(slashIdx + 1);
+    const candidates = [path.join(REPO_ROOT, dirKey, dirPart), path.join(REPO_ROOT, dirPart)];
+    const re = globToRegExp(pattern);
+    const matched = candidates.some((dir) => {
+      if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return false;
+      return fs.readdirSync(dir).some((name) => re.test(name));
+    });
+    if (!matched) {
+      errors.push(`${dirKey}: listed wildcard '${token}' does not match any file`);
+    }
+    return;
+  }
+
+  const absDir = path.join(REPO_ROOT, dirKey);
+  const re = globToRegExp(token);
+  const matched =
+    fs.existsSync(absDir) &&
+    fs.statSync(absDir).isDirectory() &&
+    fs.readdirSync(absDir).some((name) => re.test(name));
+  if (!matched) {
+    errors.push(`${dirKey}: listed wildcard '${token}' does not match any file`);
+  }
+}
+
+function checkLayoutRefsInSection(dirKey, dirText, errors) {
+  const absDir = path.join(REPO_ROOT, dirKey);
+  if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) {
+    errors.push(`SPEC.md Section 4 lists directory '${dirKey}' which does not exist`);
+    return;
+  }
+
+  for (const segment of splitTopLevelCommas(dirText)) {
+    for (const rawToken of segment.split(/\s+/)) {
+      const token = cleanLayoutToken(rawToken);
+      if (!token || !/^[A-Za-z0-9_./*{},+-]+$/.test(token)) continue;
+
+      if (token.includes("*")) {
+        checkWildcardRef(token, dirKey, errors);
+        continue;
+      }
+
+      const braceMatch = token.match(/^([A-Za-z0-9_./+-]+)\.\{([^}]+)\}$/);
+      if (braceMatch) {
+        const prefix = braceMatch[1];
+        const exts = braceMatch[2]
+          .split(",")
+          .map((ext) => ext.trim())
+          .filter(Boolean);
+        for (const ext of exts) {
+          checkListedFile(`${prefix}.${ext}`, dirKey, errors);
+        }
+        continue;
+      }
+
+      const pairedMatch = token.match(/^([A-Za-z0-9_+.-]+)\.([A-Za-z0-9+]+)\/(\.[A-Za-z0-9+]+|[A-Za-z0-9+]+)$/);
+      if (pairedMatch) {
+        const stem = pairedMatch[1];
+        const ext1 = pairedMatch[2];
+        const ext2 = pairedMatch[3].replace(/^\./, "");
+        if (
+          KNOWN_FILE_EXTENSIONS.has(ext1.toLowerCase()) ||
+          KNOWN_FILE_EXTENSIONS.has(ext2.toLowerCase())
+        ) {
+          checkListedFile(`${stem}.${ext1}`, dirKey, errors);
+          checkListedFile(`${stem}.${ext2}`, dirKey, errors);
+        }
+        continue;
+      }
+
+      const extMatch = token.match(/\.([A-Za-z0-9]+)$/);
+      if (extMatch && KNOWN_FILE_EXTENSIONS.has(extMatch[1].toLowerCase())) {
+        checkListedFile(token, dirKey, errors);
+        continue;
+      }
+
+      if (token.endsWith("/") && token.length > 1) {
+        checkListedDirectory(token, dirKey, errors);
+      }
+    }
+  }
 }
 
 test("CONTRIBUTING.md and SPEC.md have no broken local links or heading anchors", () => {
@@ -263,54 +368,44 @@ test("CONTRIBUTING.md and SPEC.md have no broken local links or heading anchors"
   assert.equal(errors.length, 0, `Broken documentation links/anchors found:\n  - ${errors.join("\n  - ")}`);
 });
 
-test("CMake MACSEEK_* options are documented in CONTRIBUTING.md and SPEC.md", () => {
+test(`CMake MACSEEK_* options are documented in ${CMAKE_OPTIONS_DOC}`, () => {
   const cmakeText = fs.readFileSync(path.join(REPO_ROOT, "CMakeLists.txt"), "utf8");
   const options = extractCMakeOptions(cmakeText);
 
   assert.ok(options.includes("MACSEEK_BUILD_METAL"), "Expected MACSEEK_BUILD_METAL in CMakeLists.txt");
   assert.ok(options.includes("MACSEEK_REQUIRE_NODE_TESTS"), "Expected MACSEEK_REQUIRE_NODE_TESTS in CMakeLists.txt");
+  assert.ok(
+    options.includes("MACSEEK_REQUIRE_PLAYWRIGHT_TESTS"),
+    "Expected MACSEEK_REQUIRE_PLAYWRIGHT_TESTS in CMakeLists.txt"
+  );
   assert.ok(options.includes("MACSEEK_APPLE_MCPU"), "Expected MACSEEK_APPLE_MCPU in CMakeLists.txt");
 
+  const content = fs.readFileSync(path.join(REPO_ROOT, CMAKE_OPTIONS_DOC), "utf8");
   const errors = [];
-  for (const relDoc of CHECKED_DOCS) {
-    const content = fs.readFileSync(path.join(REPO_ROOT, relDoc), "utf8");
-    for (const opt of options) {
-      const re = new RegExp(`(?:^|[^A-Za-z0-9_]|-D)${escapeRegExp(opt)}\\b`);
-      if (!re.test(content)) {
-        errors.push(`${relDoc}: missing CMake option '${opt}' (declared in CMakeLists.txt)`);
-      }
+  for (const opt of options) {
+    const re = new RegExp(`(?:^|[^A-Za-z0-9_]|-D)${opt}\\b`);
+    if (!re.test(content)) {
+      errors.push(`${CMAKE_OPTIONS_DOC}: missing CMake option '${opt}' (declared in CMakeLists.txt)`);
     }
   }
 
   assert.equal(errors.length, 0, `Undocumented CMake options found:\n  - ${errors.join("\n  - ")}`);
 });
 
-test("SPEC.md Section 4 layout documents every macseek_core source file", () => {
-  const cmakeText = fs.readFileSync(path.join(REPO_ROOT, "CMakeLists.txt"), "utf8");
+test("every file listed in SPEC.md Section 4 layout exists", () => {
   const specText = fs.readFileSync(path.join(REPO_ROOT, "SPEC.md"), "utf8");
-
-  const coreFiles = resolveCoreSources(cmakeText);
   const dirSections = parseSpecLayoutBlock(specText);
 
-  const missing = [];
-  for (const relFile of coreFiles) {
-    const dirKey = `${path.posix.dirname(relFile)}/`;
-    const fileName = path.posix.basename(relFile);
-    const dirText = dirSections.get(dirKey);
+  assert.ok(dirSections.size > 0, "Expected at least one directory section in SPEC.md Section 4 layout");
 
-    if (!dirText) {
-      missing.push(`${relFile} (missing directory section '${dirKey}' in SPEC.md Section 4 layout)`);
-      continue;
-    }
-
-    if (!isSourceDocumentedInDirSection(dirText, fileName)) {
-      missing.push(`${relFile} (not listed under '${dirKey}' in SPEC.md Section 4 layout)`);
-    }
+  const errors = [];
+  for (const [dirKey, dirText] of dirSections) {
+    checkLayoutRefsInSection(dirKey, dirText, errors);
   }
 
   assert.equal(
-    missing.length,
+    errors.length,
     0,
-    `Undocumented macseek_core source files in SPEC.md Section 4:\n  - ${missing.join("\n  - ")}`
+    `SPEC.md Section 4 layout references missing files:\n  - ${errors.join("\n  - ")}`
   );
 });

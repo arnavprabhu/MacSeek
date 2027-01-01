@@ -9,7 +9,7 @@ Build and test on 64GB+ Macs (macOS 26+, Metal 4, CMake ≥ 3.26, Ninja, Xcode C
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 ninja -C build
-(cd build && ctest)          # all tests: cpu (incl. Node web UI when `node` is installed) + metal_gpu
+(cd build && ctest)          # all tests: cpu (incl. Node/Playwright web UI and docs parity when installed) + metal_gpu
 ```
 
 To run the Node test suites directly (no build or GPU required):
@@ -20,7 +20,7 @@ node --test tests/test_web_ui.mjs
 node --test tests/test_docs_parity.mjs
 ```
 
-To verify the responsive mobile header layout in `web/index.html` (standalone Playwright check outside CTest; requires Python 3, `playwright`, and Chromium):
+To verify the responsive mobile header layout in `web/index.html` with Playwright (registered in CTest as `test_web_header_responsive` when Python 3, `playwright`, and Chromium are available; can also be run directly):
 
 ```sh
 python3 tests/test_web_header_responsive.py
@@ -35,7 +35,7 @@ ctest --test-dir build-cpu -L cpu --output-on-failure
 ```
 
 - **Preflight & releases:** Before building or downloading the model on macOS, run `tools/preflight.sh` (add `--build-only` to check OS and toolchain without requiring model splits). Portable macOS arm64 builds override the default `-DMACSEEK_APPLE_MCPU=native` cache variable to `apple-m1` via `tools/package_release.sh` (which builds and packages a relocatable tarball + `.sha256`). GitHub releases are automated by [`.github/workflows/release.yml`](.github/workflows/release.yml) (publishes verified source archives on `v*` tags and optionally builds/attaches a relocatable macOS arm64 binary via `workflow_dispatch` with `include_macos_binary=true`).
-- **Test labels & CI:** CTest splits tests into `cpu` (34 portable C++ `macseek_core` tests plus 3 Node tests for web UI and docs parity when `node` is installed, 37 targets total) and `metal_gpu` (Metal kernel/engine tests linking `macseek_lib`). GitHub Actions runs the `MACSEEK_BUILD_METAL=OFF -DMACSEEK_REQUIRE_NODE_TESTS=ON` / `ctest -L cpu` guardrail suite on `ubuntu-latest` in [`.github/workflows/cpu-tests.yml`](.github/workflows/cpu-tests.yml). `metal_gpu` tests can be run locally with `tools/metal_gate.sh` (add `--model-gate` for Gate C model checks) or on a self-hosted 64GB+ Mac runner via [`.github/workflows/metal-gpu-gates.yml`](.github/workflows/metal-gpu-gates.yml) (manual `workflow_dispatch` or the `run-metal-gpu` PR label).
+- **Test labels & CI:** CTest splits tests into `cpu` (portable C++ `macseek_core` tests, plus Node web UI/docs-parity tests when `node` is installed and the Playwright responsive header test when Python 3 with `playwright` is installed) and `metal_gpu` (Metal kernel/engine tests linking `macseek_lib`). `MACSEEK_REQUIRE_NODE_TESTS=ON` fails configure if `node` is unavailable; `MACSEEK_REQUIRE_PLAYWRIGHT_TESTS=ON` fails configure if Python 3 with `playwright.sync_api` is unavailable. GitHub Actions runs the `MACSEEK_BUILD_METAL=OFF -DMACSEEK_REQUIRE_NODE_TESTS=ON -DMACSEEK_REQUIRE_PLAYWRIGHT_TESTS=ON` / `ctest -L cpu` guardrail suite on `ubuntu-latest` in [`.github/workflows/cpu-tests.yml`](.github/workflows/cpu-tests.yml). `metal_gpu` tests can be run locally with `tools/metal_gate.sh` (add `--model-gate` for Gate C model checks) or on a self-hosted 64GB+ Mac runner via [`.github/workflows/metal-gpu-gates.yml`](.github/workflows/metal-gpu-gates.yml) (manual `workflow_dispatch` or the `run-metal-gpu` PR label).
 
 - Only one process may load the model at a time. Wrap model runs with `tools/modellock.sh`.
 - Model-level checks and quality gates are described in [docs/modules/oracle.md](docs/modules/oracle.md) and [SPEC.md](SPEC.md#6-correctness-gates).

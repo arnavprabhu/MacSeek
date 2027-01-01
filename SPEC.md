@@ -111,9 +111,9 @@ engram_kv -> key [4][5120] + value [5120]; gate_j = sigmoid(signed_sqrt(clamp|do
 ## 4. Code layout and interfaces
 
 Language: C++20 + Objective-C++ (Metal host code in `.mm`), Metal Shading Language 4 kernels.
-Build targets are split by `MACSEEK_BUILD_METAL` (defaults to `ON` on Apple, `OFF` on non-Apple); `MACSEEK_REQUIRE_NODE_TESTS` (defaults to `OFF`) fails configure if `node` is unavailable in `PATH`:
-- `macseek_core` (portable C++20 static library, zero Metal/ObjC++ dependencies) + `cpu`-labeled ctests build everywhere,
-  including Linux CI (`.github/workflows/cpu-tests.yml` via `cmake -S . -B build-cpu -DMACSEEK_BUILD_METAL=OFF -DMACSEEK_REQUIRE_NODE_TESTS=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build-cpu --parallel && ctest --test-dir build-cpu -L cpu --output-on-failure`).
+Build targets are split by `MACSEEK_BUILD_METAL` (defaults to `ON` on Apple, `OFF` on non-Apple); `MACSEEK_REQUIRE_NODE_TESTS` (defaults to `OFF`) fails configure if `node` is unavailable in `PATH`, and `MACSEEK_REQUIRE_PLAYWRIGHT_TESTS` (defaults to `OFF`) fails configure if Python 3 with `playwright.sync_api` is unavailable:
+- `macseek_core` (portable C++20 static library, zero Metal/ObjC++ dependencies) + `cpu`-labeled ctests (C++ unit tests plus Node web UI/docs-parity tests and the Playwright responsive header test when their runtimes are available) build everywhere,
+  including Linux CI (`.github/workflows/cpu-tests.yml` via `cmake -S . -B build-cpu -DMACSEEK_BUILD_METAL=OFF -DMACSEEK_REQUIRE_NODE_TESTS=ON -DMACSEEK_REQUIRE_PLAYWRIGHT_TESTS=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build-cpu --parallel && ctest --test-dir build-cpu -L cpu --output-on-failure`).
 - `macseek_lib` (links `macseek_core`), `macseek` CLI, `metal_gpu`-labeled ctests, and `bench_*` require `MACSEEK_BUILD_METAL=ON`
   on 64GB+ Macs (untested on Linux runners until local macOS verification).
 
@@ -134,6 +134,7 @@ archives in `.github/workflows/release.yml`. Run builds under `taskpolicy -b` wh
 src/core/      metal.hpp/.mm   Device/queue/library/pipeline cache, Buffer (MTLBuffer + offset + size), Encoder helper
                cli.hpp/.cpp    shared declarative CLI command/flag table, parser, help formatter, env forwarding
                startup.hpp/.cpp  metallib path/fallback resolution, parallel router transforms, warmup_verify selection
+               base64.hpp/.cpp  strict bounded Base64 decoder shared by HTTP and vision
                timer.hpp, env.hpp (MACSEEK_* env flags), model_path.hpp (GGUF + external Engram discovery)
 src/gguf/      gguf.hpp/.cpp   mmap-free parser of all splits: metadata map, tensor table {name,type,dims,file,offset,nbytes}
 src/store/     weights.*       loads resident (dense) tensors into arena buffers, optional repack per kernel layout;
