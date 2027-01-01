@@ -14,7 +14,7 @@ namespace ms {
 
 IoPool::IoPool(int threads, size_t scratch_bytes) : scratch_(scratch_bytes) {
   if (threads < 1) threads = 1;
-  batch_scope_ = env_bool("MACSEEK_IOPOOL_BATCH_SCOPE", false);
+  batch_scope_ = env_bool("MACSEEK_IOPOOL_BATCH_SCOPE", true);
   for (int i = 0; i < threads; i++) workers_.emplace_back([this, i] { run(i); });
 }
 

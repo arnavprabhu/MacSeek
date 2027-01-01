@@ -75,7 +75,7 @@ class IoPool {
   bool stop_ = false;
   int idle_ = 0;
   std::atomic<uint64_t> next_batch_{0};
-  bool batch_scope_ = false;
+  bool batch_scope_ = true;
   size_t scratch_;
   std::vector<std::thread> workers_;
   std::atomic<uint64_t> reads_{0}, bytes_{0};

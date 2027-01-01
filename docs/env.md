@@ -92,7 +92,7 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_IO_ALIGN` | `16384` | `src/store/experts.mm` | Byte alignment for SSD read ranges (power of 2 `<= 16384`, `1` = exact). |
 | `MACSEEK_IO_BOUNCE` | `0` | `src/store/io_pool.cpp` | Read into a bounce buffer before copying to the GPU slot (`1` = enabled). |
 | `MACSEEK_IO_PF_GU2` | `0` | `src/store/io_pool.cpp` | Enable two-phase gate+up I/O splitting during prefill reads (`1` = enabled). |
-| `MACSEEK_IOPOOL_BATCH_SCOPE` | `0` | `src/store/io_pool.cpp` | Restrict demand-queue gate+up-first chunk reordering in `IoPool` to requests sharing the head request's `batch_id` (`1` = batch-scoped). |
+| `MACSEEK_IOPOOL_BATCH_SCOPE` | `1` | `src/store/io_pool.cpp` | Restrict demand-queue gate+up-first chunk reordering in `IoPool` to requests sharing the head request's `batch_id` (`1` = batch-scoped, `0` = legacy cross-batch global lookahead). |
 | `MACSEEK_PF_COLD` | `1` | `src/store/experts.mm` | Insert prefetched experts as cold candidates so unused prefetches evict first. |
 | `MACSEEK_PF_QDEPTH_CAP` | `0` (uncapped; `4` when `MACSEEK_PF_SLOT_AUTO=1` on large slots) | `src/store/prefetch_policy.hpp` | Maximum in-flight prefetch queue depth (`0` = no cap). |
 | `MACSEEK_PF_SLOT_AUTO` | `0` | `src/store/prefetch_policy.hpp` | Opt-in slot-size-aware decode/verify prefetch caps when slot size exceeds `MACSEEK_PF_LARGE_SLOT_MB` (`0` = legacy defaults; `1` = enable). |

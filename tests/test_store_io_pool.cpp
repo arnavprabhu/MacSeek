@@ -558,10 +558,10 @@ bool test_scratch_on_chunk_and_errors(const TempFile& tf) {
   return ok;
 }
 
-// MACSEEK_IOPOOL_BATCH_SCOPE=1 finishes all Group 0 tag==1 chunks before popping Group 1 tag==0 chunks.
-bool test_batch_scoped_two_groups(const TempFile& tf) {
+// MACSEEK_IOPOOL_BATCH_SCOPE=1 (and unset default) finishes all Group 0 tag==1 chunks before popping Group 1 tag==0 chunks.
+bool test_batch_scoped_two_groups(const TempFile& tf, bool unset_env) {
   bool ok = true;
-  ScopedEnv env("MACSEEK_IOPOOL_BATCH_SCOPE", "1");
+  ScopedEnv env("MACSEEK_IOPOOL_BATCH_SCOPE", unset_env ? nullptr : "1");
   IoPool pool(1);
 
   Gate gate;
@@ -606,7 +606,7 @@ bool test_batch_scoped_two_groups(const TempFile& tf) {
   ok &= last_g0_tag1 < first_g1_tag0;
   ok &= last_g1_tag0 < first_g1_tag1;
 
-  printf("batch_scoped_two_groups: %s\n", ok ? "ok" : "FAIL");
+  printf("batch_scoped_two_groups(%s): %s\n", unset_env ? "unset" : "1", ok ? "ok" : "FAIL");
   return ok;
 }
 
@@ -821,10 +821,10 @@ bool test_mixed_promote_and_submit_shared_batch(const TempFile& tf) {
   return ok;
 }
 
-// MACSEEK_IOPOOL_BATCH_SCOPE=0 (and unset) preserves legacy global tag==0 lookahead.
-bool test_legacy_global_scan(const TempFile& tf, bool unset_env) {
+// MACSEEK_IOPOOL_BATCH_SCOPE=0 preserves legacy cross-batch global tag==0 lookahead.
+bool test_legacy_global_scan(const TempFile& tf) {
   bool ok = true;
-  ScopedEnv env("MACSEEK_IOPOOL_BATCH_SCOPE", unset_env ? nullptr : "0");
+  ScopedEnv env("MACSEEK_IOPOOL_BATCH_SCOPE", "0");
   IoPool pool(1);
 
   Gate gate;
@@ -857,7 +857,7 @@ bool test_legacy_global_scan(const TempFile& tf, bool unset_env) {
   }
   ok &= last_g1_tag0 < first_g0_tag1;
 
-  printf("legacy_global_scan(%s): %s\n", unset_env ? "unset" : "0", ok ? "ok" : "FAIL");
+  printf("legacy_global_scan(0): %s\n", ok ? "ok" : "FAIL");
   return ok;
 }
 
@@ -1233,12 +1233,12 @@ int main() {
   ok &= test_promote_and_queued_prefetch(tf);
   ok &= test_global_tag0_priority(tf);
   ok &= test_scratch_on_chunk_and_errors(tf);
-  ok &= test_batch_scoped_two_groups(tf);
+  ok &= test_batch_scoped_two_groups(tf, false);
+  ok &= test_batch_scoped_two_groups(tf, true);
   ok &= test_single_decode_batch_gu_parity(tf);
   ok &= test_promoted_prefetch_distinct_batch_ids(tf);
   ok &= test_mixed_promote_and_submit_shared_batch(tf);
-  ok &= test_legacy_global_scan(tf, false);
-  ok &= test_legacy_global_scan(tf, true);
+  ok &= test_legacy_global_scan(tf);
   ok &= test_multithreaded_batch_scoped_integrity(tf);
   ok &= test_multi_chunk_single_request_wakeup(tf);
   ok &= test_inflight_prefetch_tracking(tf);
