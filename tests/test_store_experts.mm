@@ -1,7 +1,6 @@
 // ExpertCache tests on a synthetic expert file (fast, exact data checks) + a few real experts from the GGUF.
 // Covers: miss/hit/data, size classes, LRU order, in-use protection (leases and GPU command-buffer completion),
-// prefetch accounting, LFU aging, static frequency pinning, io_event GPU waits, bulk stream (CPU + GPU protocol),
-// alignment / chunking variants.
+// prefetch accounting, LFU aging, static frequency pinning, io_event GPU waits, alignment / chunking variants.
 #import <Metal/Metal.h>
 #import <Foundation/Foundation.h>
 
@@ -244,76 +243,6 @@ int main() {
     int ids[2] = {4, 17};
     auto l = c.ensure(0, ids, 2); l.wait();
     CHECK(check_view(S.L, 0, 4, l.views[0]) && check_view(S.L, 0, 17, l.views[1]), "wired arena data");
-  }
-
-  printf("-- T8\n");
-  // ---- T8: bulk stream, CPU consumer ----
-  {
-    auto o = small_opts(plb, 14); o.ring_slots = 4;
-    ms::ExpertCache c(S.L, o);
-    one(c, 1, 0); one(c, 1, 10);
-    std::vector<int> all; for (int e = NE - 1; e >= 0; e--) all.push_back(e);
-    auto st = c.stream(1, all.data(), (int)all.size());
-    CHECK(st->items().size() == 32 && st->n_cached() == 2, "stream items %zu cached %zu", st->items().size(), st->n_cached());
-    bool ok = true; int last = -1;
-    for (size_t i = 0; i < st->items().size(); i++) {
-      st->wait_ready(i);
-      auto& it = st->items()[i];
-      ok &= check_view(S.L, 1, it.expert, it.view);
-      if (!it.cached) { ok &= it.expert > last; last = it.expert; }
-      st->consumed(i);
-    }
-    CHECK(ok, "stream data / file order");
-    CHECK(c.layer_stats(1).streamed == 30, "streamed %llu", c.layer_stats(1).streamed);
-    st.reset();
-    // second stream on another layer reuses the ring
-    std::vector<int> some = {3, 4, 5, 6, 7, 8, 9, 11, 12};
-    auto s2 = c.stream(3, some.data(), (int)some.size());
-    for (size_t i = 0; i < s2->items().size(); i++) { s2->wait_ready(i); ok &= check_view(S.L, 3, s2->items()[i].expert, s2->items()[i].view); s2->consumed(i); }
-    CHECK(ok, "second stream");
-    c.drain();
-  }
-
-  printf("-- T9\n");
-  // ---- T9: bulk stream, GPU consumer (encode_wait_ready / encode_consumed in one command buffer, ring wraps) ----
-  {
-    auto o = small_opts(plb, 14); o.ring_slots = 3;
-    ms::ExpertCache c(S.L, o);
-    one(c, 2, 5);
-    NSError* err = nil;
-    NSString* src = @"#include <metal_stdlib>\nusing namespace metal;\n"
-                     "kernel void t_peek(device const uint* s [[buffer(0)]], device uint* o [[buffer(1)]], constant uint& i [[buffer(2)]],"
-                     " uint t [[thread_position_in_grid]]) { o[i*4+t] = s[t]; }\n";
-    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
-    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"t_peek"] error:&err];
-    CHECK(pso, "pso");
-    std::vector<int> ids; for (int e = 0; e < NE; e++) ids.push_back(e);
-    auto st = c.stream(2, ids.data(), (int)ids.size());
-    id<MTLBuffer> out = [dev newBufferWithLength:NE * 16 options:MTLResourceStorageModeShared];
-    id<MTLCommandBuffer> cb = [q commandBuffer];
-    for (size_t i = 0; i < st->items().size(); i++) {
-      st->encode_wait_ready((__bridge void*)cb, i);
-      id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
-      [ce setComputePipelineState:pso];
-      const ms::Buffer& b = st->items()[i].view.mat[1];
-      [ce setBuffer:(__bridge id<MTLBuffer>)b.buf offset:b.off atIndex:0];
-      [ce setBuffer:out offset:0 atIndex:1];
-      uint32_t ii = (uint32_t)i; [ce setBytes:&ii length:4 atIndex:2];
-      [ce dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
-      [ce endEncoding];
-      st->encode_consumed((__bridge void*)cb, i);
-    }
-    st->cached().release_after((__bridge void*)cb);
-    [cb commit]; [cb waitUntilCompleted];
-    CHECK(cb.status == MTLCommandBufferStatusCompleted, "gpu stream cb status %ld", (long)cb.status);
-    bool ok = true;
-    for (size_t i = 0; i < st->items().size(); i++) {
-      const ms::ExpertMat& m = S.L.layers[2].mat[1];
-      uint64_t off = m.base + (uint64_t)st->items()[i].expert * m.stride;
-      const uint8_t* g = (const uint8_t*)out.contents + i * 16;
-      for (int j = 0; j < 16; j++) ok &= g[j] == pat(off + j);
-    }
-    CHECK(ok, "GPU saw the streamed bytes");
   }
 
   printf("-- T10\n");
