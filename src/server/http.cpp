@@ -1476,6 +1476,10 @@ static UiReadResult read_ui_file(const std::string& path, size_t max_bytes, std:
 }
 
 bool Server::start(std::string* err) {
+  if (cfg_.port < 0 || cfg_.port > 65535) {
+    if (err) *err = "invalid port " + std::to_string(cfg_.port) + " (expected 0..65535)";
+    return false;
+  }
   std::string bind_host = cfg_.host == "localhost" ? "127.0.0.1" : cfg_.host;
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
@@ -2842,7 +2846,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
   const bool prompt_closed_think =
       last_assistant != std::string::npos &&
       prompt.find(chat::kThinkEnd, last_assistant + kAssistantMarker.size()) != std::string::npos;
-  const bool expect_think_end = thinking && !prompt_closed_think;
+  const bool expect_think_end = thinking && last_assistant != std::string::npos && !prompt_closed_think;
   if (!stream_ok)
     return send_response(fd, 400, error_json(stream_err), keep_alive, cors_hdrs, wto);
   if (!params_ok)
@@ -2873,12 +2877,15 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
   const std::string req_suffix = next_request_suffix();
   const std::string id = "chatcmpl-" + req_suffix;
   const long long created = (long long)time(nullptr);
-  const int32_t think_end_id = tok_.find_token(chat::kThinkEnd);
+  const std::string think_start(chat::kThinkStart);
+  const std::string think_end(chat::kThinkEnd);
   const std::string tc_marker = std::string("\n\n<") + chat::kDsml + " calls>";
 
   TextStream ts(tok_, std::move(stops));
   // Streaming state: phase 0 = reasoning (thinking mode, until </think>), 1 = content, 2 = tool-call block.
   int phase = expect_think_end ? 0 : 1;
+  bool leading_think_checked = !expect_think_end;
+  size_t reason_start = 0;   // byte offset in ts.text where reasoning begins
   bool has_think_end = false;
   size_t think_end_pos = 0;  // byte offset in ts.text where </think> starts
   size_t content_start = 0;  // byte offset in ts.text where content begins
@@ -2910,12 +2917,39 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
   auto pump = [&](bool final) {
     size_t end = ts.safe_end(final);
     if (phase == 0) {
-      const size_t reason_end = has_think_end ? std::min(end, think_end_pos) : end;
-      if (reason_end > ts.emitted) {
-        send_delta("reasoning_content", ts.text.substr(ts.emitted, reason_end - ts.emitted));
-        ts.emitted = reason_end;
+      if (!leading_think_checked) {
+        if (ts.text.size() < think_start.size()) {
+          if (!final && think_start.compare(0, ts.text.size(), ts.text) == 0) return;
+          leading_think_checked = true;
+        } else if (ts.text.compare(0, think_start.size(), think_start) == 0) {
+          if (end < think_start.size() && !final) return;
+          reason_start = think_start.size();
+          ts.emitted = std::max(ts.emitted, reason_start);
+          leading_think_checked = true;
+        } else {
+          leading_think_checked = true;
+        }
       }
-      return;
+      const size_t scan_from =
+          std::max(reason_start, ts.emitted > think_end.size() ? ts.emitted - think_end.size() : size_t(0));
+      size_t m = ts.text.find(think_end, scan_from);
+      if (m != std::string::npos) {
+        has_think_end = true;
+        think_end_pos = m;
+        content_start = m + think_end.size();
+        phase = 1;
+      } else {
+        size_t reason_end = end;
+        if (!final) {
+          size_t k = TextStream::partial_suffix(ts.text, std::max(reason_start, ts.emitted), think_end);
+          reason_end = std::min(reason_end, TextStream::utf8_floor(ts.text, ts.text.size() - k, ts.emitted));
+        }
+        if (reason_end > ts.emitted) {
+          send_delta("reasoning_content", ts.text.substr(ts.emitted, reason_end - ts.emitted));
+          ts.emitted = reason_end;
+        }
+        return;
+      }
     }
     if (phase == 1) {
       if (has_think_end) {
@@ -2978,25 +3012,6 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
         if (stopping_.load(std::memory_order_relaxed)) return false;
         if (tok_.is_eog(tok)) return true;  // do not render EOS; backend returns Stop
         n_gen++;
-        if (expect_think_end && phase == 0 && tok == think_end_id) {
-          // close the reasoning part: everything before </think> is reasoning
-          ts.text += ts.dec.flush();
-          if (!ts.check()) {
-            if (stream) pump(true);
-            return false;
-          }
-          has_think_end = true;
-          think_end_pos = ts.text.size();
-          ts.text += chat::kThinkEnd;  // keep the full text parseable by chat::parse_reply
-          content_start = ts.text.size();
-          if (!ts.check()) {
-            if (stream) pump(true);
-            return false;
-          }
-          phase = 1;
-          if (stream) pump(false);
-          return !stream || sse.ok();
-        }
         bool go = ts.push(tok);
         if (stream) pump(false);
         if (stream && !sse.ok()) return false;
