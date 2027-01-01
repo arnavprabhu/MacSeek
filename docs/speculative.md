@@ -104,6 +104,7 @@ All runs `swap_grew=false`, 100% bit-exact vs `n=1`:
 - `MACSEEK_SPEC_WARMUP_STEPS=4` (default; minimum `K=1` steps before locking per-`K` cost EMA entries and enabling >25% `K=1` drift rescaling; set `0` for immediate lock)
 - `MACSEEK_SPEC_RESET_TIER_ON_SYNC=1` (default; reset per-tier acceptance calibration priors on `SpecDrafter::sync_prompt`; set `0` to retain prior-turn calibration)
 - `MACSEEK_SPEC_T1_SPLIT_CAL=0` (default; legacy single-scalar Tier 1 calibration; set `1` to opt into splitting Tier 1 calibration into `L == 4` and `L >= 5` buckets with independent entry and conditional tail estimators)
+- `MACSEEK_SPEC_TRUE_OBS_GATES=0` (default opt-in pending live model benchmarks; set `1` to gate Tier 3 trigrams, Tier 4 bigrams, Tier 7b identifier completions, and Tier 7 Rare-IDF bigrams on raw observation counts `Top4Entry::obs` instead of recency-weighted counts; `0` = legacy weighted-count gates)
 - `MACSEEK_SPEC_ADAPT=0` (default, opt-in; set `1` to enable per-request adaptive gating: a rolling window of the last 8 spec verify steps, >=6 samples, disables speculation for the rest of the request when >20% slower in ms/token than the measured `K=1` decode baseline)
 - `MACSEEK_SPEC_ADAPT_WARM=2` (default when `MACSEEK_SPEC_ADAPT=1`; number of timed `K=1` baseline samples after the cold first decode step, clamped `0..8`; `0` disables gating)
 - `MACSEEK_VERIFY_2CB=1` (2-CB progressive verify encoding)

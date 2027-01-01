@@ -12,7 +12,8 @@ bool parse_mm_tile(std::string_view sv, MmTile& out);
 
 // MoE prefill register-path shape from MACSEEK_MOEP_{RGU,RD}* ("TMxTNkTKsNSG").
 struct MoeRKern {
-  int tm, tn, tk, nsg;
+  int tm = 0, tn = 0, tk = 0, nsg = 0;
+  bool operator==(const MoeRKern&) const = default;
 };
 bool parse_moe_rk(std::string_view sv, MoeRKern& out);
 

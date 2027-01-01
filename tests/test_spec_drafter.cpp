@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -510,18 +511,21 @@ static void test_token_only_tiers() {
     CHECK_EQ(tier, 7);
     CHECK_EQ(out[1], 802);
 
-    // Rare-IDF bigram: tok == nullptr -> plen = 4; needs u1 in [1..4], cnt == total >= 2, ambig == 0, cnt < 4
+    // Rare-IDF bigram: tok == nullptr -> plen = 4; needs u1 in [1..4], cnt == total, obs >= 2, ambig == 0, cnt < 4
     SpecDrafter::Options o2;
     o2.min_suffix = 4;
     o2.use_trigram = false;
     o2.use_resync = false;
     SpecDrafter d_bi(o2, nullptr);
 
-    d_bi.observe_one(10, true, -1.f);
-    d_bi.observe_one(900, true, -1.f);
-    d_bi.observe_one(901, true, -1.f);  // online neutral -> w=2, total=2, cnt=2 (< 4 so Tier 4 won't fire)
-    d_bi.observe_one(11, true, -1.f);
-    d_bi.observe_one(900, true, -1.f);  // u1(900) == 2 <= 4
+    d_bi.observe_one(10, false, -1.f);
+    d_bi.observe_one(900, false, -1.f);
+    d_bi.observe_one(901, false, -1.f);  // offline w=1 -> obs=1, cnt=1, total=1
+    d_bi.observe_one(11, false, -1.f);
+    d_bi.observe_one(900, false, -1.f);
+    d_bi.observe_one(901, false, -1.f);  // 2nd sighting -> obs=2, cnt=2, total=2 (< 4 so Tier 4 won't fire)
+    d_bi.observe_one(12, false, -1.f);
+    d_bi.observe_one(900, false, -1.f);  // u1(900) == 3 <= 4
 
     int k2 = d_bi.propose(900, out, tier);
     CHECK(k2 >= 2);
@@ -911,13 +915,17 @@ static void test_overflow_dp_and_calibration() {
     o_hi.use_rare = false;
     SpecDrafter d_hi(o_hi, nullptr);
 
-    d_hi.observe_one(1, true, -1.f);
-    d_hi.observe_one(200, true, -1.f);
-    d_hi.observe_one(201, true, -1.f);
-    d_hi.observe_one(202, true, -1.f);  // online neutral: cnt=2, total=2 -> p_raw = 2/3
-    d_hi.observe_one(2, true, -1.f);
-    d_hi.observe_one(200, true, -1.f);
-    d_hi.observe_one(201, true, -1.f);
+    d_hi.observe_one(1, false, -1.f);
+    d_hi.observe_one(200, false, -1.f);
+    d_hi.observe_one(201, false, -1.f);
+    d_hi.observe_one(202, false, -1.f);  // offline w=1: obs=1, cnt=1, total=1
+    d_hi.observe_one(2, false, -1.f);
+    d_hi.observe_one(200, false, -1.f);
+    d_hi.observe_one(201, false, -1.f);
+    d_hi.observe_one(202, false, -1.f);  // 2nd sighting: obs=2, cnt=2, total=2 -> p_raw = 2/3
+    d_hi.observe_one(3, false, -1.f);
+    d_hi.observe_one(200, false, -1.f);
+    d_hi.observe_one(201, false, -1.f);
 
     // Drive 150 consecutive Tier 3 hits with low predicted p=0.10 so ratio -> 10.0, clamped at 1.35f
     const float low_p[2] = {1.0f, 0.10f};
@@ -927,6 +935,248 @@ static void test_overflow_dp_and_calibration() {
     CHECK(k_hi >= 2);
     CHECK_EQ(tier, 3);
     CHECK_NEAR(probs[1], (2.0f / 3.0f) * 1.35f, 1e-3f);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 6. True observation count gates (MACSEEK_SPEC_TRUE_OBS_GATES) for Tier 3, Tier 4, Tier 7b, Tier 7 Rare-IDF
+// ---------------------------------------------------------------------------------------------------------------
+static void test_true_obs_gates(const SynthTok& st) {
+  // 1) Env flag parsing: unset -> false (opt-in default 0), "1" -> true, "0" -> false
+  {
+    unsetenv("MACSEEK_SPEC_TRUE_OBS_GATES");
+    {
+      SpecDrafter::Options o;
+      CHECK(o.true_obs_gates == false);
+    }
+    setenv("MACSEEK_SPEC_TRUE_OBS_GATES", "1", 1);
+    {
+      SpecDrafter::Options o;
+      CHECK(o.true_obs_gates == true);
+    }
+    setenv("MACSEEK_SPEC_TRUE_OBS_GATES", "0", 1);
+    {
+      SpecDrafter::Options o;
+      CHECK(o.true_obs_gates == false);
+    }
+    unsetenv("MACSEEK_SPEC_TRUE_OBS_GATES");
+  }
+
+  // 2) Tier 3: single online sighting (obs=1, cnt=2 or cnt=4) rejected when true_obs_gates=1, accepted when 0;
+  //    2 real sightings (obs=2) accepted when true_obs_gates=1.
+  for (float margin : {-1.f, 2.0f}) {
+    auto run_tri = [&](bool true_obs, int reps, int& out_tier, int32_t& out_next) -> int {
+      SpecDrafter::Options o;
+      o.min_suffix = 4;
+      o.use_bigram = false;
+      o.use_resync = false;
+      o.use_rare = false;
+      o.true_obs_gates = true_obs;
+      SpecDrafter d(o, nullptr);
+      for (int r = 0; r < reps; r++) {
+        d.observe_one(10 + r, true, -1.f);
+        d.observe_one(300, true, -1.f);
+        d.observe_one(301, true, -1.f);
+        d.observe_one(302, true, margin);
+      }
+      d.observe_one(99, true, -1.f);
+      d.observe_one(300, true, -1.f);
+      d.observe_one(301, true, -1.f);
+      int32_t out[8] = {};
+      int k = d.propose(301, out, out_tier);
+      out_next = (k >= 2) ? out[1] : -1;
+      return k;
+    };
+
+    int tier = 0;
+    int32_t nxt = -1;
+    // obs=1, cnt=2 or cnt=4: rejected with true_obs_gates=1
+    CHECK_EQ(run_tri(true, 1, tier, nxt), 1);
+    CHECK_EQ(tier, 0);
+    // obs=1, cnt=2 or cnt=4: accepted with true_obs_gates=0 (legacy)
+    CHECK(run_tri(false, 1, tier, nxt) >= 2);
+    CHECK_EQ(tier, 3);
+    CHECK_EQ(nxt, 302);
+    // obs=2: accepted with true_obs_gates=1
+    CHECK(run_tri(true, 2, tier, nxt) >= 2);
+    CHECK_EQ(tier, 3);
+    CHECK_EQ(nxt, 302);
+  }
+
+  // 3) Tier 7b (ident completion): single online neutral sighting (obs=1, cnt=2) rejected when true_obs_gates=1,
+  //    accepted when true_obs_gates=0; 2 real sightings (obs=2) accepted when true_obs_gates=1.
+  {
+    auto run_ident = [&](bool true_obs, int reps, int& out_tier, int32_t& out_next) -> int {
+      SpecDrafter::Options o;
+      o.min_suffix = 4;
+      o.use_trigram = false;
+      o.use_bigram = false;
+      o.use_resync = false;
+      o.use_byte = false;
+      o.use_indent = false;
+      o.true_obs_gates = true_obs;
+      SpecDrafter d(o, &st.tk);
+      for (int r = 0; r < reps; r++) {
+        d.observe_one(r == 0 ? st.tok_nl : st.tok_space, true, -1.f);
+        d.observe_one(st.tok_postal, true, -1.f);
+        d.observe_one(st.tok__code, true, -1.f);  // online neutral: w=2, fw=0
+      }
+      d.observe_one(st.tok_nl, true, -1.f);
+      d.observe_one(st.tok_postal, true, -1.f);
+      int32_t out[8] = {};
+      int k = d.propose(st.tok_postal, out, out_tier);
+      out_next = (k >= 2) ? out[1] : -1;
+      return k;
+    };
+
+    int tier = 0;
+    int32_t nxt = -1;
+    CHECK_EQ(run_ident(true, 1, tier, nxt), 1);
+    CHECK_EQ(tier, 0);
+    CHECK(run_ident(false, 1, tier, nxt) >= 2);
+    CHECK_EQ(tier, 7);
+    CHECK_EQ(nxt, st.tok__code);
+    CHECK(run_ident(true, 2, tier, nxt) >= 2);
+    CHECK_EQ(tier, 7);
+    CHECK_EQ(nxt, st.tok__code);
+  }
+
+  // 4) Tier 7 Rare-IDF bigram (tok == nullptr): single online sighting (obs=1, cnt=2, total=2) rejected when
+  //    true_obs_gates=1 and accepted when true_obs_gates=0; 2 real sightings (obs=2) accepted when true_obs_gates=1.
+  {
+    auto run_rare_bi = [&](bool true_obs, int reps, bool online, int& out_tier, int32_t& out_next) -> int {
+      SpecDrafter::Options o;
+      o.min_suffix = 4;
+      o.use_trigram = false;
+      o.use_resync = false;
+      o.true_obs_gates = true_obs;
+      SpecDrafter d(o, nullptr);
+      for (int r = 0; r < reps; r++) {
+        d.observe_one(10 + r, online, -1.f);
+        d.observe_one(950, online, -1.f);
+        d.observe_one(951, online, -1.f);
+      }
+      d.observe_one(99, online, -1.f);
+      d.observe_one(950, online, -1.f);
+      int32_t out[8] = {};
+      int k = d.propose(950, out, out_tier);
+      out_next = (k >= 2) ? out[1] : -1;
+      return k;
+    };
+
+    int tier = 0;
+    int32_t nxt = -1;
+    CHECK_EQ(run_rare_bi(true, 1, true, tier, nxt), 1);
+    CHECK_EQ(tier, 0);
+    CHECK(run_rare_bi(false, 1, true, tier, nxt) >= 2);
+    CHECK_EQ(tier, 7);
+    CHECK_EQ(nxt, 951);
+    CHECK(run_rare_bi(true, 2, false, tier, nxt) >= 2);
+    CHECK_EQ(tier, 7);
+    CHECK_EQ(nxt, 951);
+  }
+
+  // 5) Tier 4 bigrams: deterministic prompt bigrams (w=1, fw=0) observed 4..7 times pass when true_obs_gates=1
+  //    (and fail when 0); obs=3 stays rejected; ambiguous bigrams stay rejected; non-100% bigrams with obs=4..7
+  //    stay rejected even when online w=2 inflates cnt >= 8, while obs=8 passes.
+  {
+    auto run_bi = [&](bool true_obs, int reps, bool online, float margin, int alt_reps,
+                      int& out_tier, int32_t& out_next) -> int {
+      SpecDrafter::Options o;
+      o.min_suffix = 4;
+      o.use_trigram = false;
+      o.use_resync = false;
+      o.use_rare = false;
+      o.adaptive = false;  // isolate Tier 4 admission gate from cold Tier 4 cal prior
+      o.true_obs_gates = true_obs;
+      SpecDrafter d(o, nullptr);
+      for (int r = 0; r < reps; r++) {
+        d.observe_one(100 + r, online, -1.f);
+        d.observe_one(650, online, -1.f);
+        d.observe_one(651, online, margin);
+      }
+      for (int r = 0; r < alt_reps; r++) {
+        d.observe_one(300 + r, false, -1.f);
+        d.observe_one(650, false, -1.f);
+        d.observe_one(652, false, -1.f);
+      }
+      d.observe_one(999, false, -1.f);
+      d.observe_one(650, false, -1.f);
+      int32_t out[8] = {};
+      int k = d.propose(650, out, out_tier);
+      out_next = (k >= 2) ? out[1] : -1;
+      return k;
+    };
+
+    int tier = 0;
+    int32_t nxt = -1;
+    // obs=3 deterministic prompt bigram: still rejected
+    CHECK_EQ(run_bi(true, 3, false, -1.f, 0, tier, nxt), 1);
+    CHECK_EQ(tier, 0);
+    // obs=4..7 deterministic prompt bigrams: accepted when true_obs_gates=1, rejected when 0
+    for (int reps = 4; reps <= 7; reps++) {
+      CHECK(run_bi(true, reps, false, -1.f, 0, tier, nxt) >= 2);
+      CHECK_EQ(tier, 4);
+      CHECK_EQ(nxt, 651);
+      CHECK_EQ(run_bi(false, reps, false, -1.f, 0, tier, nxt), 1);
+      CHECK_EQ(tier, 0);
+    }
+    // Ambiguous bigram (margin 0.2 -> aw > 0) observed 5 times: rejected
+    CHECK_EQ(run_bi(true, 5, true, 0.2f, 0, tier, nxt), 1);
+    CHECK_EQ(tier, 0);
+    // Non-100% bigram (alt_reps=1, dominance=10/11 >= 0.72) with obs=5 online (cnt=10 >= 8):
+    // rejected when true_obs_gates=1 (obs < 8), accepted when true_obs_gates=0 (cnt >= 8).
+    CHECK_EQ(run_bi(true, 5, true, -1.f, 1, tier, nxt), 1);
+    CHECK_EQ(tier, 0);
+    CHECK(run_bi(false, 5, true, -1.f, 1, tier, nxt) >= 2);
+    CHECK_EQ(tier, 4);
+    // Non-100% bigram with obs=8 (dominance=8/9 >= 0.72): accepted when true_obs_gates=1
+    CHECK(run_bi(true, 8, false, -1.f, 1, tier, nxt) >= 2);
+    CHECK_EQ(tier, 4);
+    CHECK_EQ(nxt, 651);
+  }
+
+  // 6) Slot eviction resets obs[min_i] to 1: evicting a slot with online w=4 (cnt=4, obs=1) must not pass Tier 3
+  //    until observed a second time.
+  {
+    SpecDrafter::Options o;
+    o.min_suffix = 4;
+    o.use_bigram = false;
+    o.use_resync = false;
+    o.use_rare = false;
+    o.adaptive = false;
+    o.true_obs_gates = true;
+    SpecDrafter d(o, nullptr);
+
+    // Fill all 4 slots of trigram (710, 711) with offline w=1 tokens 720..723 (each cnt=1, obs=1, total=4)
+    for (int s = 0; s < 4; s++) {
+      d.observe_one(10 + s, false, -1.f);
+      d.observe_one(710, false, -1.f);
+      d.observe_one(711, false, -1.f);
+      d.observe_one(720 + s, false, -1.f);
+    }
+    // Evict min slot with a single online forced token 730 (w=4 -> cnt=4, obs=1)
+    d.observe_one(20, true, -1.f);
+    d.observe_one(710, true, -1.f);
+    d.observe_one(711, true, -1.f);
+    d.observe_one(730, true, 2.0f);  // evicts min_i, sets cnt=4, obs=1
+
+    d.observe_one(21, true, -1.f);
+    d.observe_one(710, true, -1.f);
+    d.observe_one(711, true, -1.f);
+    int32_t out[8] = {};
+    int tier = 0;
+    CHECK_EQ(d.propose(711, out, tier), 1);
+
+    // Second sighting of 730 -> obs=2, cnt=8, total=12 (8/12 = 0.667 >= 0.60) -> passes Tier 3!
+    d.observe_one(730, true, 2.0f);
+    d.observe_one(22, true, -1.f);
+    d.observe_one(710, true, -1.f);
+    d.observe_one(711, true, -1.f);
+    int k2 = d.propose(711, out, tier);
+    CHECK(k2 >= 2);
+    CHECK_EQ(tier, 3);
+    CHECK_EQ(out[1], 730);
   }
 }
 
@@ -940,6 +1190,7 @@ int main() {
   test_resync_cursor();
   test_tokenizer_tiers(st);
   test_overflow_dp_and_calibration();
+  test_true_obs_gates(st);
   fprintf(stderr, "test_spec_drafter: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

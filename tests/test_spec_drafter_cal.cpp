@@ -238,6 +238,23 @@ void test_env_flag() {
     CHECK(o.split_t1_cal == false);
   }
   unsetenv("MACSEEK_SPEC_T1_SPLIT_CAL");
+
+  unsetenv("MACSEEK_SPEC_TRUE_OBS_GATES");
+  {
+    SpecDrafter::Options o;
+    CHECK(o.true_obs_gates == false);
+  }
+  setenv("MACSEEK_SPEC_TRUE_OBS_GATES", "1", 1);
+  {
+    SpecDrafter::Options o;
+    CHECK(o.true_obs_gates == true);
+  }
+  setenv("MACSEEK_SPEC_TRUE_OBS_GATES", "0", 1);
+  {
+    SpecDrafter::Options o;
+    CHECK(o.true_obs_gates == false);
+  }
+  unsetenv("MACSEEK_SPEC_TRUE_OBS_GATES");
 }
 
 struct ReplayStats {

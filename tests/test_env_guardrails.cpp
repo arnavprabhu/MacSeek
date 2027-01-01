@@ -1,6 +1,7 @@
 // CPU guardrail tests for src/core/env.hpp and core roofline MACSEEK_* flags with scoped env restoration.
 #include "core/env.hpp"
 #include "kernels/quant.hpp"
+#include "kernels/quant_types.hpp"
 #include "model/spec_drafter.hpp"
 #include "store/engram.hpp"
 #include "store/memguard.hpp"
@@ -111,6 +112,24 @@ void test_core_roofline_flags() {
 
     ScopedEnv g5("MACSEEK_SPEC", "-3");
     CHECK(std::clamp<int>((int)ms::env_int("MACSEEK_SPEC", 8), 0, 8) == 0, "MACSEEK_SPEC clamped to 0");
+  }
+
+  // MACSEEK_SPEC_TRUE_OBS_GATES (spec_drafter.hpp: default 0 = legacy weighted-count gates, 1 = opt-in)
+  {
+    ScopedEnv g("MACSEEK_SPEC_TRUE_OBS_GATES", nullptr);
+    ms::ds41::SpecDrafter::Options def;
+    CHECK(!def.true_obs_gates, "MACSEEK_SPEC_TRUE_OBS_GATES default 0 (opt-in)");
+
+    {
+      ScopedEnv o1("MACSEEK_SPEC_TRUE_OBS_GATES", "1");
+      ms::ds41::SpecDrafter::Options on;
+      CHECK(on.true_obs_gates, "MACSEEK_SPEC_TRUE_OBS_GATES=1 opt-in");
+    }
+    {
+      ScopedEnv o0("MACSEEK_SPEC_TRUE_OBS_GATES", "0");
+      ms::ds41::SpecDrafter::Options off;
+      CHECK(!off.true_obs_gates, "MACSEEK_SPEC_TRUE_OBS_GATES=0 legacy");
+    }
   }
 
   // MACSEEK_ARENA_*, MACSEEK_GPU_BUDGET_GB, MACSEEK_HEADROOM_GB, MACSEEK_PLANNED_GB
@@ -471,6 +490,25 @@ void test_core_roofline_flags() {
     ScopedEnv o0("MACSEEK_QUANT_ALU_LUT", "0");
     CHECK(ms::env_int("MACSEEK_QUANT_ALU_LUT", 0) == 0, "MACSEEK_QUANT_ALU_LUT=0 baseline");
   }
+
+  // MACSEEK_MXFP4_OPT (quant_support.cpp / quant.mm: default 0 = baseline, 1 = opt-in RawHdr + LUT + ks=1 auto_cfg)
+  {
+    ScopedEnv g("MACSEEK_MXFP4_OPT", nullptr);
+    CHECK(ms::env_int("MACSEEK_MXFP4_OPT", 0) == 0, "MACSEEK_MXFP4_OPT default 0");
+    CHECK(!ms::q::detail::mxfp4_opt_env(), "mxfp4_opt_env() default false");
+
+    {
+      ScopedEnv o1("MACSEEK_MXFP4_OPT", "1");
+      CHECK(ms::env_int("MACSEEK_MXFP4_OPT", 0) != 0, "MACSEEK_MXFP4_OPT=1 opt-in");
+      CHECK(ms::q::detail::mxfp4_opt_env(), "mxfp4_opt_env() opt-in true");
+
+      ScopedEnv o0("MACSEEK_MXFP4_OPT", "0");
+      CHECK(ms::env_int("MACSEEK_MXFP4_OPT", 0) == 0, "MACSEEK_MXFP4_OPT=0 baseline");
+      CHECK(!ms::q::detail::mxfp4_opt_env(), "mxfp4_opt_env() explicit 0 false");
+    }
+    CHECK(ms::env_int("MACSEEK_MXFP4_OPT", 0) == 0, "MACSEEK_MXFP4_OPT restored to default 0");
+    CHECK(!ms::q::detail::mxfp4_opt_env(), "mxfp4_opt_env() restored to false");
+  }
 }
 
 bool is_env_name_char(char c) {
@@ -746,11 +784,74 @@ void test_env_docs_parity() {
   }
 }
 
+void test_moe_prefill_deqq_opt_flags() {
+  ScopedEnv g_opt("MACSEEK_MOEP_DEQQ_OPT", nullptr);
+  ScopedEnv g_rgu64("MACSEEK_MOEP_RGU64", nullptr);
+  ScopedEnv g_rgu48("MACSEEK_MOEP_RGU48", nullptr);
+  ScopedEnv g_rgu("MACSEEK_MOEP_RGU", nullptr);
+  ScopedEnv g_rgu16("MACSEEK_MOEP_RGU16", nullptr);
+  ScopedEnv g_rd64("MACSEEK_MOEP_RD64", nullptr);
+  ScopedEnv g_rd48("MACSEEK_MOEP_RD48", nullptr);
+  ScopedEnv g_rd("MACSEEK_MOEP_RD", nullptr);
+  ScopedEnv g_rd16("MACSEEK_MOEP_RD16", nullptr);
+
+  // Default: MACSEEK_MOEP_DEQQ_OPT=0 keeps baseline QDeqq, TK=32 MXFP4 gu/down, and 16 B IQ2_S staging
+  const bool opt_default = ms::q::moe_prefill_deqq_opt_from_env();
+  CHECK(!opt_default, "MACSEEK_MOEP_DEQQ_OPT must default to 0 (opt-in)");
+  const auto mxfp4_gu_def = ms::q::moe_prefill_rk(ms::q::QType::MXFP4, false, 0, opt_default);
+  const auto mxfp4_dn_def = ms::q::moe_prefill_rk(ms::q::QType::MXFP4, true, 0, opt_default);
+  const auto q1_dn_def = ms::q::moe_prefill_rk(ms::q::QType::Q1_0, true, 0, opt_default);
+  CHECK(mxfp4_gu_def.tk == 32 && mxfp4_dn_def.tk == 32, "MXFP4 default dispatch must use TK=32 gu/down");
+  CHECK(q1_dn_def.tk == 32, "Q1_0 default down dispatch must stay at TK=32");
+  CHECK(ms::q::moe_prefill_rname("q_moe_rgu_", "mxfp4", ms::q::QType::MXFP4, mxfp4_gu_def, opt_default) ==
+            "q_moe_rgu_mxfp4_64x16k32s4_base",
+        "MXFP4 default gu pipeline name must select _base");
+  CHECK(ms::q::moe_prefill_tg_bytes(ms::q::QType::IQ2_S, opt_default) == 16,
+        "IQ2_S default dispatch must use 16 B threadgroup staging");
+
+  // Opt-in: MACSEEK_MOEP_DEQQ_OPT=1 enables optimized QDeqq, MXFP4 TK=64 gu/down, and 2048 B IQ2_S staging
+  {
+    ScopedEnv o_opt("MACSEEK_MOEP_DEQQ_OPT", "1");
+    const bool opt_on = ms::q::moe_prefill_deqq_opt_from_env();
+    CHECK(opt_on, "MACSEEK_MOEP_DEQQ_OPT=1 opt-in must enable deqq_opt");
+    const auto mxfp4_gu_on = ms::q::moe_prefill_rk(ms::q::QType::MXFP4, false, 0, opt_on);
+    const auto mxfp4_dn_on = ms::q::moe_prefill_rk(ms::q::QType::MXFP4, true, 0, opt_on);
+    const auto q1_dn_on = ms::q::moe_prefill_rk(ms::q::QType::Q1_0, true, 0, opt_on);
+    CHECK(mxfp4_gu_on.tk == 64 && mxfp4_dn_on.tk == 64, "MXFP4 opt-in dispatch must use TK=64 gu/down");
+    CHECK(q1_dn_on.tk == 64, "MACSEEK_MOEP_DEQQ_OPT=1 must enable Q1_0 down TK=64");
+    CHECK(ms::q::moe_prefill_rname("q_moe_rgu_", "mxfp4", ms::q::QType::MXFP4, mxfp4_gu_on, opt_on) ==
+              "q_moe_rgu_mxfp4_64x16k64s4",
+          "MXFP4 opt-in gu pipeline name must omit _base");
+    CHECK(ms::q::moe_prefill_tg_bytes(ms::q::QType::IQ2_S, opt_on) == 2048,
+          "IQ2_S opt-in dispatch must use 2048 B threadgroup staging");
+  }
+
+  // Explicit MACSEEK_MOEP_DEQQ_OPT=0 rollback matches the default
+  {
+    ScopedEnv o_opt("MACSEEK_MOEP_DEQQ_OPT", "0");
+    CHECK(!ms::q::moe_prefill_deqq_opt_from_env(), "MACSEEK_MOEP_DEQQ_OPT=0 rollback must disable deqq_opt");
+  }
+
+  // Explicit MACSEEK_MOEP_RGU* / MACSEEK_MOEP_RD* shape overrides still override default TK and allow class disable
+  {
+    ScopedEnv o_rgu64("MACSEEK_MOEP_RGU64", "64x16k32s4");
+    ScopedEnv o_rd64("MACSEEK_MOEP_RD64", "64x32k32s4");
+    ScopedEnv o_rgu48("MACSEEK_MOEP_RGU48", "0");
+    const auto gu64 = ms::q::moe_prefill_rk(ms::q::QType::MXFP4, false, 0, true);
+    const auto rd64 = ms::q::moe_prefill_rk(ms::q::QType::MXFP4, true, 0, true);
+    const auto gu48 = ms::q::moe_prefill_rk(ms::q::QType::MXFP4, false, 1, true);
+    CHECK(gu64 == (ms::q::MoeRKern{64, 16, 32, 4}), "MACSEEK_MOEP_RGU64 override must override MXFP4 TK=64");
+    CHECK(rd64 == (ms::q::MoeRKern{64, 32, 32, 4}), "MACSEEK_MOEP_RD64 override must override MXFP4 TK=64");
+    CHECK(gu48 == (ms::q::MoeRKern{0, 0, 0, 0}), "MACSEEK_MOEP_RGU48=0 must disable 48-token class");
+  }
+}
+
 }  // namespace
 
 int main() {
   test_env_primitives();
   test_core_roofline_flags();
+  test_moe_prefill_deqq_opt_flags();
   test_env_docs_parity();
   printf("test_env_guardrails: %s\n", g_fails ? "FAILED" : "all checks OK");
   return g_fails ? 1 : 0;
