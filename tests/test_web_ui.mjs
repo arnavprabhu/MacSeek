@@ -431,7 +431,7 @@ function createHarness(initialMsgs = [], opts = {}) {
     "budget-bar", "budget-text", "budget-rem", "budget-fill", "budget-track",
     "attach", "file-input", "send", "hint-left",
     "attach-err", "attach-err-msg", "attach-err-close", "attach-tray", "tray-budget", "tray-tiles",
-    "zoom-modal", "zoom-caption", "zoom-close", "zoom-img",
+    "zoom-modal", "zoom-caption", "zoom-close", "zoom-img", "zoom-fallback",
     "newchat", "dot", "phase", "model", "ctx", "ctxmax", "lastspeed",
     "sidebar-tabs", "tab-btn-settings", "tab-btn-engine", "tab-settings", "tab-engine",
     "e-phase", "e-prefill", "e-decode", "e-ctx", "e-kv", "e-req", "e-vision", "e-spec", "e-storage",
@@ -543,7 +543,8 @@ function createHarness(initialMsgs = [], opts = {}) {
 
   document.activeElement = document.body;
   for (const el of byId.values()) el._ownerDocument = document;
-  byId.get("zoom-modal").append(byId.get("zoom-close"), byId.get("zoom-img"));
+  byId.get("zoom-modal").append(byId.get("zoom-close"), byId.get("zoom-img"), byId.get("zoom-fallback"));
+  byId.get("zoom-fallback").hidden = true;
 
   let fetchImpl = opts.fetch || (async () => ({
     ok: true,
@@ -618,6 +619,7 @@ function createHarness(initialMsgs = [], opts = {}) {
       timers.delete(id);
     },
     performance,
+    atob,
     AbortController,
     TextDecoder,
     TextEncoder: "TextEncoder" in opts ? opts.TextEncoder : TextEncoder,
@@ -650,7 +652,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;const __initPropsInFlight = propsInFlight; globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeMeta, sanitizeNodeData, buildCleanTreeData, serializeTree, invalidateNodeBytes, stripAttachmentTextFromTreeData, deleteSubtree, markPathToRoot, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getServerProps: () => serverProps, getServerReachability: () => serverReachability, currentModel, isVisionLoaded, clearInitProps: () => { if (propsInFlight === __initPropsInFlight) { propsInFlight = null; propsSeq++; } }, applyVisionProps, getBudgetState: () => budgetState, computeDraftKey, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, renderFields, getBusy: () => busy, setBusy, findNextUserTurnIndex, trimOldestTurn, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback, exportTranscript, exportMarkdown, formatTranscriptMarkdown, parseAndValidateImportedTree, importTranscriptFile };`;
+  const instrumented = `${script}\n;const __initPropsInFlight = propsInFlight; globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeMeta, sanitizeNodeData, buildCleanTreeData, serializeTree, invalidateNodeBytes, stripAttachmentTextFromTreeData, deleteSubtree, markPathToRoot, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getServerProps: () => serverProps, getServerReachability: () => serverReachability, currentModel, isVisionLoaded, clearInitProps: () => { if (propsInFlight === __initPropsInFlight) { propsInFlight = null; propsSeq++; } }, applyVisionProps, getBudgetState: () => budgetState, computeDraftKey, addTextFiles, addImageFiles, parseHeicDims, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, renderFields, getBusy: () => busy, setBusy, findNextUserTurnIndex, trimOldestTurn, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback, exportTranscript, exportMarkdown, formatTranscriptMarkdown, parseAndValidateImportedTree, importTranscriptFile };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -4316,6 +4318,242 @@ test("raster image allowlist rejects SVG/AVIF and accepts HEIC across safeImageU
   ]);
   assert.equal(h.api.getStaged().length, 2);
   assert.ok(h.byId.get("attach-err-msg").textContent.includes("UNSUPPORTED IMAGE FORMAT: unsupported.avif"));
+});
+
+function buildIsoBox(type, payload) {
+  const body = Buffer.isBuffer(payload) ? payload : Buffer.concat(payload);
+  const hdr = Buffer.alloc(8);
+  hdr.writeUInt32BE(8 + body.length, 0);
+  hdr.write(type, 4, 4, "ascii");
+  return Buffer.concat([hdr, body]);
+}
+
+function buildSyntheticHeicBytes({
+  majorBrand = "heic",
+  compatBrands = ["mif1", "heic"],
+  width = 4032,
+  height = 3024,
+  irotAngle = null,
+  extraIspeBefore = null,
+  includePitmIpma = false,
+} = {}) {
+  const ftypParts = [Buffer.from(majorBrand, "ascii"), Buffer.alloc(4)];
+  for (const b of compatBrands) ftypParts.push(Buffer.from(b, "ascii"));
+  const ftyp = buildIsoBox("ftyp", ftypParts);
+
+  const ipcoChildren = [];
+  let primaryIspeIdx = 1;
+  let primaryIrotIdx = null;
+  if (extraIspeBefore) {
+    const pre = Buffer.alloc(12);
+    pre.writeUInt32BE(extraIspeBefore.width, 4);
+    pre.writeUInt32BE(extraIspeBefore.height, 8);
+    ipcoChildren.push(buildIsoBox("ispe", pre));
+    primaryIspeIdx = 2;
+  }
+  const ispePayload = Buffer.alloc(12);
+  ispePayload.writeUInt32BE(width, 4);
+  ispePayload.writeUInt32BE(height, 8);
+  ipcoChildren.push(buildIsoBox("ispe", ispePayload));
+  if (irotAngle !== null) {
+    ipcoChildren.push(buildIsoBox("irot", Buffer.from([irotAngle & 0x03])));
+    primaryIrotIdx = ipcoChildren.length;
+  }
+  const ipco = buildIsoBox("ipco", ipcoChildren);
+  const iprpChildren = [ipco];
+
+  const metaChildren = [Buffer.alloc(4)]; // FullBox version + flags
+  if (includePitmIpma) {
+    const pitmPayload = Buffer.alloc(6);
+    pitmPayload.writeUInt16BE(2, 4); // primary item_ID = 2
+    metaChildren.push(buildIsoBox("pitm", pitmPayload));
+
+    const assocBytes = [primaryIspeIdx & 0x7f];
+    if (primaryIrotIdx !== null) assocBytes.push(primaryIrotIdx & 0x7f);
+    const ipmaPayload = Buffer.concat([
+      Buffer.alloc(4), // version=0, flags=0
+      Buffer.from([0, 0, 0, 2]), // entry_count = 2
+      Buffer.from([0, 1, 1, 1]), // item 1 -> prop 1 (tile/thumb)
+      Buffer.from([0, 2, assocBytes.length, ...assocBytes]), // item 2 (primary)
+    ]);
+    iprpChildren.push(buildIsoBox("ipma", ipmaPayload));
+  }
+  metaChildren.push(buildIsoBox("iprp", iprpChildren));
+  const meta = buildIsoBox("meta", metaChildren);
+  return Buffer.concat([ftyp, meta]);
+}
+
+function buildSyntheticHeicDataUrl(opts) {
+  return `data:image/heic;base64,${buildSyntheticHeicBytes(opts).toString("base64")}`;
+}
+
+test("non-Safari HEIC fallback parses ISOBMFF dimensions, enforces limits, rejects corrupt files, and renders monochrome badges", async () => {
+  class MockFileReader {
+    readAsDataURL(file) {
+      queueMicrotask(() => {
+        this.result = file._dataUrl;
+        if (this.onload) this.onload();
+      });
+    }
+  }
+  // Simulate Chrome/Edge/Firefox: reject HEIC in new Image(), decode PNG/JPEG natively.
+  class NonSafariImage {
+    set src(url) {
+      this._src = url;
+      queueMicrotask(() => {
+        if (/^data:image\/heic;/i.test(String(url))) {
+          if (this.onerror) this.onerror(new Error("HEIC unsupported"));
+        } else {
+          this.naturalWidth = 320;
+          this.naturalHeight = 200;
+          if (this.onload) this.onload();
+        }
+      });
+    }
+  }
+
+  const h = createHarness([], { FileReader: MockFileReader, Image: NonSafariImage });
+
+  // 1. parseHeicDims handles standard brands, compatible brands, irot 90/270 swaps, and pitm+ipma primary selection.
+  const landscapeHeic = buildSyntheticHeicDataUrl({ majorBrand: "heic", width: 4032, height: 3024 });
+  assert.deepEqual({ ...h.api.parseHeicDims(landscapeHeic) }, { width: 4032, height: 3024 });
+
+  const rotated90Heic = buildSyntheticHeicDataUrl({ majorBrand: "mif1", compatBrands: ["heix"], width: 4032, height: 3024, irotAngle: 1 });
+  assert.deepEqual({ ...h.api.parseHeicDims(rotated90Heic) }, { width: 3024, height: 4032 });
+
+  const rotated270Heic = buildSyntheticHeicDataUrl({ majorBrand: "msf1", compatBrands: ["hevc"], width: 1200, height: 800, irotAngle: 3 });
+  assert.deepEqual({ ...h.api.parseHeicDims(rotated270Heic) }, { width: 800, height: 1200 });
+
+  const rotated180Heic = buildSyntheticHeicDataUrl({ majorBrand: "hevx", width: 1200, height: 800, irotAngle: 2 });
+  assert.deepEqual({ ...h.api.parseHeicDims(rotated180Heic) }, { width: 1200, height: 800 });
+
+  const multiIspeHeic = buildSyntheticHeicDataUrl({
+    majorBrand: "heic",
+    width: 4032,
+    height: 3024,
+    extraIspeBefore: { width: 512, height: 512 },
+    irotAngle: 1,
+    includePitmIpma: true,
+  });
+  assert.deepEqual({ ...h.api.parseHeicDims(multiIspeHeic) }, { width: 3024, height: 4032 });
+
+  // 2. Corrupt / wrong-brand / missing-ispe files return null and are rejected by addImageFiles with FAILED TO DECODE IMAGE.
+  const wrongBrandHeic = buildSyntheticHeicDataUrl({ majorBrand: "mp42", compatBrands: ["isom"], width: 800, height: 600 });
+  const missingIspeHeic = `data:image/heic;base64,${buildIsoBox("ftyp", [Buffer.from("heic"), Buffer.alloc(4)]).toString("base64")}`;
+  const renamedPngAsHeic = "data:image/heic;base64,iVBORw0KGgo=";
+  assert.equal(h.api.parseHeicDims(wrongBrandHeic), null);
+  assert.equal(h.api.parseHeicDims(missingIspeHeic), null);
+  assert.equal(h.api.parseHeicDims(renamedPngAsHeic), null);
+
+  for (const [name, badUrl] of [
+    ["wrong-brand.heic", wrongBrandHeic],
+    ["no-ispe.heic", missingIspeHeic],
+    ["renamed-png.heic", renamedPngAsHeic],
+  ]) {
+    await h.api.addImageFiles([{ name, type: "image/heic", size: 256, _dataUrl: badUrl }]);
+    assert.equal(h.api.getStaged().length, 0, `${name} must not be staged`);
+    assert.ok(
+      h.byId.get("attach-err-msg").textContent.includes(`${name}: FAILED TO DECODE IMAGE`),
+      `Expected FAILED TO DECODE IMAGE for ${name}, got: ${h.byId.get("attach-err-msg").textContent}`
+    );
+  }
+
+  // 3. Dimension/pixel limits are enforced using ISOBMFF-parsed dimensions.
+  const oversizeEdgeHeic = buildSyntheticHeicDataUrl({ width: 20000, height: 1000 });
+  await h.api.addImageFiles([{ name: "huge-edge.heic", type: "image/heic", size: 1024, _dataUrl: oversizeEdgeHeic }]);
+  assert.equal(h.api.getStaged().length, 0);
+  assert.ok(h.byId.get("attach-err-msg").textContent.includes("EXCEEDS MAX EDGE"));
+
+  const oversizeMpHeic = buildSyntheticHeicDataUrl({ width: 7000, height: 6000 }); // 42 MP > 36 MP default
+  await h.api.addImageFiles([{ name: "huge-mp.heic", type: "image/heic", size: 1024, _dataUrl: oversizeMpHeic }]);
+  assert.equal(h.api.getStaged().length, 0);
+  assert.ok(h.byId.get("attach-err-msg").textContent.includes("EXCEEDS MAX"));
+
+  // 4. Valid HEIC + PNG staging: HEIC gets previewUnsupported=true and monochrome tray badge; PNG keeps <img>.
+  const validPng = "data:image/png;base64,iVBORw0KGgo=";
+  await h.api.addImageFiles([
+    { name: "portrait.heic", type: "image/heic", size: 245760, _dataUrl: rotated90Heic },
+    { name: "native.png", type: "image/png", size: 2048, _dataUrl: validPng },
+  ]);
+  const staged = h.api.getStaged();
+  assert.equal(staged.length, 2);
+  assert.equal(staged[0].name, "portrait.heic");
+  assert.equal(staged[0].width, 3024);
+  assert.equal(staged[0].height, 4032);
+  assert.equal(staged[0].previewUnsupported, true);
+  assert.equal(staged[1].name, "native.png");
+  assert.equal(staged[1].width, 320);
+  assert.equal(staged[1].height, 200);
+  assert.equal(staged[1].previewUnsupported, undefined);
+
+  const trayHtml = h.byId.get("tray-tiles").innerHTML;
+  assert.ok(trayHtml.includes("heic-fallback-tile"), "Staged HEIC tile should render monochrome fallback");
+  assert.ok(trayHtml.includes("3024x4032"), "Staged HEIC tile should display parsed dimensions");
+  assert.ok(trayHtml.includes("240.0 KB"), "Staged HEIC tile should display formatted file size");
+  assert.ok(trayHtml.includes(`<img src="${validPng}"`), "Non-HEIC PNG tile should still render native <img>");
+
+  // 5. Zoom modal renders monochrome fallback for previewUnsupported HEIC and restores <img> for PNG.
+  const zImg = h.byId.get("zoom-img");
+  const zFallback = h.byId.get("zoom-fallback");
+  h.api.openZoom(staged[0]);
+  assert.equal(zImg.hidden, true);
+  assert.equal(zFallback.hidden, false);
+  assert.ok(zFallback.innerHTML.includes("HEIC"));
+  assert.ok(zFallback.innerHTML.includes("3024x4032"));
+  assert.ok(zFallback.innerHTML.includes("240.0 KB"));
+  h.api.closeZoom();
+  assert.equal(zImg.hidden, false);
+  assert.equal(zFallback.hidden, true);
+
+  h.api.openZoom(staged[1]);
+  assert.equal(zImg.hidden, false);
+  assert.equal(zFallback.hidden, true);
+  assert.equal(zImg.src, validPng);
+  h.api.closeZoom();
+
+  // 6. Message history renders fallback badge when previewUnsupported is true, and swaps Safari-saved HEIC <img> on error.
+  h.api.setMsgs([
+    {
+      role: "user",
+      content: "Mixed HEIC transcript",
+      images: [
+        { id: 10, name: "chrome-staged.heic", type: "image/heic", bytes: 153600, width: 1600, height: 1200, dataUrl: landscapeHeic, previewUnsupported: true },
+        { id: 11, name: "safari-saved.heic", type: "image/heic", bytes: 51200, width: 800, height: 600, dataUrl: landscapeHeic },
+      ],
+    },
+  ]);
+  h.api.render();
+  const logHtml = h.log.innerHTML;
+  assert.ok(logHtml.includes("heic-fallback-msg"), "History image with previewUnsupported should render fallback badge");
+  assert.ok(logHtml.includes("1600x1200"), "History fallback badge should show dimensions");
+  assert.ok(logHtml.includes("150.0 KB"), "History fallback badge should show size");
+  assert.ok(logHtml.includes(`<img src="${landscapeHeic}"`), "Safari-saved HEIC initially renders <img> before onerror");
+
+  // Simulate browser firing error on the Safari-saved HEIC <img> in history.
+  const fakeMsgBtn = h.document.createElement("button");
+  fakeMsgBtn.className = "msg-thumb";
+  fakeMsgBtn.dataset.zoomMsg = "0";
+  fakeMsgBtn.dataset.zoomImg = "1";
+  const fakeMsgImg = h.document.createElement("img");
+  fakeMsgImg.closest = () => fakeMsgBtn;
+  h.log.dispatchEvent({ type: "error", target: fakeMsgImg });
+  assert.equal(h.api.getMsgs()[0].images[1].previewUnsupported, true);
+  assert.ok(fakeMsgBtn.innerHTML.includes("heic-fallback-msg"));
+  assert.ok(fakeMsgBtn.innerHTML.includes("800x600"));
+  assert.ok(fakeMsgBtn.innerHTML.includes("50.0 KB"));
+
+  // Also verify zoom modal swaps Safari-saved HEIC <img> when zImg.onerror fires.
+  const safariImg = { id: 12, name: "safari-zoom.heic", type: "image/heic", bytes: 4096, width: 640, height: 480, dataUrl: landscapeHeic };
+  h.api.openZoom(safariImg);
+  assert.equal(zImg.hidden, false);
+  assert.equal(typeof zImg.onerror, "function");
+  zImg.onerror();
+  assert.equal(safariImg.previewUnsupported, true);
+  assert.equal(zImg.hidden, true);
+  assert.equal(zFallback.hidden, false);
+  assert.ok(zFallback.innerHTML.includes("640x480"));
+  assert.ok(zFallback.innerHTML.includes("4.0 KB"));
+  h.api.closeZoom();
 });
 
 test("image allowlist rejects SVG/AVIF/TIFF/HEIF and stages valid empty-MIME PNG with normalized data URL", async () => {
