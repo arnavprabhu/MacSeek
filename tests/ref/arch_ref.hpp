@@ -20,10 +20,6 @@ void rmsnorm(const float* x, const float* w, float* y, int dim, double eps);
 
 // router for one token: logits [384] -> ids [6], w [6] (descending by score+bias)
 void router(const float* logits, const float* bias, int* ids, float* w, float route_scale = 1.5f);
-// grouped lists, ordering identical to the GPU kernels
-void route_lists(const int* ids, const float* w, int n, std::vector<uint32_t>& counts, std::vector<uint32_t>& offsets,
-                 std::vector<uint32_t>& entry, std::vector<uint32_t>& tok, std::vector<float>& lw,
-                 std::vector<uint32_t>& slot_of);
 
 // engram gate for one token: h [4][5120] updated, kv [25600], w [4][5120]; gate [4] out
 void engram_gate(float* h, const float* kv, const float* w, float* gate, double eps = 1e-20, double clamp = 1e-6);
@@ -35,6 +31,5 @@ void q6k_row(const uint8_t* src, float* dst, int n_values);    // n_values multi
 int argmax(const float* x, int n);  // ties -> lowest index
 void topk(const float* x, int n, int k, float* v, uint32_t* idx);  // descending, ties -> lower index
 double logsumexp(const float* x, int n, double scale = 1.0);
-void log_softmax(const float* x, float* y, int n);
 
 }  // namespace ref_arch
