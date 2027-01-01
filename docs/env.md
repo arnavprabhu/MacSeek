@@ -3,7 +3,7 @@
 MacSeek reads `MACSEEK_*` environment variables through the helpers in `src/core/env.hpp` (`env_int`, `env_bool`, `env_f`, `env_str`) and a small number of direct `getenv()` lookups.
 
 - **Boolean flags**: parsed as integers (`0` = off, non-zero integer = on; unset or empty string uses the default). `MACSEEK_VERBOSE` uses `env_bool()` consistently across `src/model/ds41.mm` (default `true`), `src/app/main.cpp` (default `false`), and `src/store/experts.mm` (default `false`), so `MACSEEK_VERBOSE=0` disables verbose logs everywhere and `MACSEEK_VERBOSE=1` enables them everywhere.
-- **Scope**: this document covers all **237** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
+- **Scope**: this document covers all **240** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
   1. [Tier 1: User-facing runtime variables](#tier-1-user-facing-runtime-variables)
   2. [Tier 2: Advanced tuning variables](#tier-2-advanced-tuning-variables)
   3. [Tier 3: Internal debug, profiling, and test variables](#tier-3-internal-debug-profiling-and-test-variables)
@@ -195,6 +195,8 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_PF_FUSE_HC_NORM` | `MACSEEK_PF_FUSE` (`1`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Emit F16 directly from `arch_hc_post_pre_n` and `q_a_norm` (`arch_rmsnorm`), skipping separate `encode_f32_to_f16` dispatches. |
 | `MACSEEK_PF_FUSE_ROUTER` | `MACSEEK_PF_FUSE` (`1`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Convert `P.x` to F16 once per layer and share across `L.gate_inp` and `P.L[l+1].gate_inp` when `MACSEEK_PF_PRED=1`. |
 | `MACSEEK_PF_FUSE_MOE_OVERWRITE` | `MACSEEK_PF_FUSE` (`1`) | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm` | Pass `overwrite=1` to `q_moe_reduce` on MoE group 0 and skip `fill(E, P.sub)`. |
+| `MACSEEK_PF_FUSE_ATTN_F16` | `0` | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm`, `src/kernels/attn.mm` | Emit F16 directly from `attn_pf2_pv_f16` / `attn_pf2_pv_packed_f16` into `P.aout` for `wo_a` on folded chunked prefill, skipping `q::encode_f32_to_f16` and its barrier (opt-in pending Apple Silicon Metal verification). |
+| `MACSEEK_PF_FUSE_FFN_F16` | `0` | `src/model/prefill_fuse.hpp`, `src/model/ds41.mm`, `src/kernels/quant.mm` | Emit F16 directly from `hc_ffn` (`arch_hc_post_pre_n_f16`) into `P.x` for the prefill router and `q_moe_gather_f16`, skipping `q::encode_f32_to_f16` and its barrier (opt-in pending Apple Silicon Metal verification). |
 | `MACSEEK_PF_OVERLAP` | `1` | `src/model/ds41.mm` | Overlap layer `l`'s tail MoE group with layer `l+1`'s attention via `MTLEvent` (`pchain`). |
 | `MACSEEK_PF_CANCEL` | `1` | `src/model/ds41.mm` | Cancel stale pending prefetches when moving to the next layer. |
 | `MACSEEK_PF_GPU_WAIT` | `0` (CPU waits) | `src/model/ds41.mm` | Use GPU `MTLSharedEvent` waits for prefill expert I/O (`0` = CPU waits before commit). |
@@ -245,6 +247,7 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_ATTN_KCHUNK` | `16384` | `src/kernels/attn.mm` | Prefill indexer key chunk size (multiple of 64). |
 | `MACSEEK_ATTN_DEC_SPLIT` | `64` | `src/kernels/attn.mm` | Decode split-K rows per threadgroup (multiple of 16). |
 | `MACSEEK_ATTN_DEC_HEADS` | `8` | `src/kernels/attn.mm` | Heads per sparse-attention threadgroup in decode (`8` or `16`). |
+| `MACSEEK_ATTN_DEC_PACKED` | `0` | `src/kernels/attn.hpp`, `src/kernels/attn.mm` | Opt-in 8-row staged `<= 16 KiB` threadgroup-SRAM decode/verify sparse attention kernels (`attn_sparse_h8_packed`, `attn_sparse_lc_h8_packed`, `attn_sparse_lc_h8_n_packed`; `hg == 8` only; `0` = 16-row baseline, `1` = 8-row packed). |
 | `MACSEEK_ATTN_DEC_FAST` | `1` | `src/kernels/attn.mm` | Tensor-op decode indexer scorer + histogram/compaction top-k (`0` = simdgroup fallback). |
 | `MACSEEK_IDX_DEC_LIST_OPT` | `1` | `src/kernels/attn.mm` | 32-key aliased TG SRAM candidate-list decode scorer (`attn_idx_score_dec2_list_opt`, `1` = default, `0` = 64-key baseline rollback). |
 | `MACSEEK_ATTN_DEC_MPP` | `0` | `src/kernels/attn.mm` | Route decode sparse attention through the two-pass tensor path (`1` = enabled). |

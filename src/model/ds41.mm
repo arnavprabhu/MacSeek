@@ -1128,7 +1128,12 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       if (idxsrc) linear(E, L.idx_qb, P.qrn, P.iq, n);
       E.barrier();
     }
-    attn::LayerIO io; io.layer = l; io.q = P.q; io.kv = P.kv; io.kv_norm = L.kv_norm.b; io.sinks = L.sinks.b; io.out = P.aout;
+    const bool direct_attn_f16 = use_direct_attn_f16(pf_fuse, n, mvn_max(), attn::pf_folded_active(P.ast, n),
+                                                     o_.actq_out, dbg_pf_on);
+    const Buffer aout_f16 = P.aout.sub(0, (size_t)n * 32768 * 2);
+    attn::LayerIO io; io.layer = l; io.q = P.q; io.kv = P.kv; io.kv_norm = L.kv_norm.b; io.sinks = L.sinks.b;
+    io.out = direct_attn_f16 ? aout_f16 : P.aout;
+    io.out_f16 = direct_attn_f16;
     if (kvsrc) { io.c_kv = P.ckv; io.c_gate = L.c_gate ? P.cgate : Buffer{}; io.c_norm = L.c_norm.b; io.idx_wk = L.idx_k.b; io.idx_knorm = L.idx_knorm.b; }
     if (idxsrc) { io.idx_q = P.iq; io.idx_w = P.iw; }
     dbg_pt(E, l, 1, P.q, 32768); dbg_pt(E, l, 2, P.kv, 512);
@@ -1144,12 +1149,15 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
       E.barrier();
       linear(E, L.o_b, oa_use, P.sub, n); E.barrier();
     } else if (pf_fuse.woa) {
-      q::encode_f32_to_f16(E, P.aout, P.aout16, (size_t)n * 32768); E.barrier();
+      const Buffer aout16_use = direct_attn_f16 ? aout_f16 : P.aout16;
+      if (!direct_attn_f16) {
+        q::encode_f32_to_f16(E, P.aout, P.aout16, (size_t)n * 32768); E.barrier();
+      }
       const size_t rb = (size_t)L.o_a.b.size / 8192;  // bytes per weight row
       q::MatmulHItem grp_c[8];
       for (int g = 0; g < 8; g++)
         grp_c[g] = {L.o_a.t, L.o_a.b.sub((size_t)g * 1024 * rb, 1024 * rb), 1024, 4096,
-                    P.aout16.sub((size_t)g * 4096 * 2, (size_t)n * 32768 * 2 - (size_t)g * 4096 * 2),
+                    aout16_use.sub((size_t)g * 4096 * 2, (size_t)n * 32768 * 2 - (size_t)g * 4096 * 2),
                     oa_use.sub((size_t)g * 1024 * 2, (size_t)n * 8192 * 2 - (size_t)g * 1024 * 2),
                     false, 32768, 8192, true};
       q::encode_matmul_h_batch(E, grp_c, 8, n);
@@ -1175,10 +1183,15 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     }
     dbg_pt(E, l, 7, P.sub, 5120);
     // ---- hyper-connection boundary into the FFN ----
+    const bool direct_ffn_f16 = use_direct_ffn_f16(pf_fuse, dec, n, mvn_max(), dbg_pf_on, dbg_pf_on);
+    const Buffer x_f16 = P.x.sub(0, (size_t)n * 5120 * 2);
     {
       arch::HcStep a; a.h_in = h; a.h_out = h; a.x_sub = P.sub; a.mix_prev = P.mixA;
       a.fn = L.hc_ffn_fn.b; a.scale = L.hc_ffn_scale.b; a.base = L.hc_ffn_base.b; a.mix_out = P.mixF;
-      a.norm_w = L.ffn_norm.b; a.x_out = P.x; a.n = n;
+      a.norm_w = L.ffn_norm.b;
+      if (direct_ffn_f16) { a.x_out = Buffer{}; a.x_out16 = x_f16; }
+      else { a.x_out = P.x; }
+      a.n = n;
       arch::encode_hc_step(E, a, P.asc); E.barrier();
     }
     // ---- router ----
@@ -1197,10 +1210,12 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
     else {
       const bool do_pf_pred = pf_pred && n >= pf_prefetch_min && l + 1 < cfg_.n_layers;
       if (pf_fuse.router && n > mvn_max()) {
-        // Convert P.x once into dead P.aout scratch and share across L.gate_inp and P.L[l+1].gate_inp.
-        const Buffer x16 = P.aout.sub(0, (size_t)n * 5120 * 2);
-        q::encode_f32_to_f16(E, P.x, x16, (size_t)n * 5120);
-        E.barrier();
+        // When direct_ffn_f16 ran, P.x already holds F16; otherwise convert P.x once into dead P.aout scratch.
+        const Buffer x16 = direct_ffn_f16 ? x_f16 : P.aout.sub(0, (size_t)n * 5120 * 2);
+        if (!direct_ffn_f16) {
+          q::encode_f32_to_f16(E, P.x, x16, (size_t)n * 5120);
+          E.barrier();
+        }
         q::MatmulHItem grp_r[2];
         int nr = 0;
         grp_r[nr++] = {L.gate_inp.t, L.gate_inp.b, L.gate_inp.rows, L.gate_inp.cols, x16, P.rlog};
@@ -1801,7 +1816,10 @@ int32_t Model::forward(const int32_t* toks, int n, float* logits_all, float* log
         m.tok = P.route_dev[sb].sub(0, (size_t)n * 6 * 4); m.wt = P.route_dev[sb].sub((size_t)n * 6 * 4, (size_t)n * 6 * 4);
         m.slot_of = P.route_dev[sb].sub((size_t)n * 6 * 8, (size_t)n * 6 * 4); m.k_per_token = 6;
         m.has_shared = gi == 0; m.t_shared = L.sh_gate.t; m.shared = q::ExpertSlot{L.sh_gate.b, L.sh_up.b, L.sh_down.b};
-        m.X = P.x; m.Y = P.sub; m.scratch = P.moe_scr[sb];
+        const bool direct_ffn_f16 = use_direct_ffn_f16(pf_fuse, dec, n, mvn_max(), dbg_pf, dbg_pf_on);
+        m.X = direct_ffn_f16 ? P.x.sub(0, (size_t)n * 5120 * 2) : P.x;
+        m.x_f16 = direct_ffn_f16;
+        m.Y = P.sub; m.scratch = P.moe_scr[sb];
         m.overwrite = pf_fuse.moe_overwrite && n > mvn_max() && gi == 0;
         q::encode_moe_prefill(eg, m);
         eg.between([&](void* cb) { [(__bridge id<MTLCommandBuffer>)cb encodeSignalEvent:pchain value:++pval]; });
