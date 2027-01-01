@@ -1,15 +1,16 @@
 #include "ref/attn_ref.hpp"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 
 namespace attnref {
 
-static inline uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
-static inline float bitsf(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+static inline uint32_t fbits(float f) { return std::bit_cast<uint32_t>(f); }
+static inline float bitsf(uint32_t u) { return std::bit_cast<float>(u); }
 
-uint16_t f32_to_f16(float f) { _Float16 h = (_Float16)f; uint16_t u; memcpy(&u, &h, 2); return u; }
-float f16_to_f32(uint16_t u) { _Float16 h; memcpy(&h, &u, 2); return (float)h; }
+uint16_t f32_to_f16(float f) { return std::bit_cast<uint16_t>(static_cast<_Float16>(f)); }
+float f16_to_f32(uint16_t u) { return static_cast<float>(std::bit_cast<_Float16>(u)); }
 
 // precompute_freqs_cis(dim=64, ...): theta 10000 plain for ratio-0 layers; theta 160000 + YaRN(16, 65536, 32, 1)
 std::vector<float> rope_freqs(bool yarn) {

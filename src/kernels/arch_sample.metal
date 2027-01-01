@@ -1,5 +1,5 @@
 // Sampling helpers over the 129280 vocab: argmax (greedy, optional Gumbel noise = exact temperature sampling),
-// top-k (k <= 64) with the full-vocab log-sum-exp (for CPU top-p), log_softmax (quality tool), rmsnorm variants.
+// top-k (k <= 64) with the full-vocab log-sum-exp (for CPU top-p), rmsnorm variants.
 #include "arch_common.h"
 
 struct ArchSampleParams {
@@ -180,30 +180,6 @@ kernel void arch_topk(device const float* logits [[buffer(0)]],
   if (tid == 0) out_lse[row] = m + log(s);
   arch_tg_topk_extract(v, ix, p.k, sv, si, tid, sg, lane, nsg, out_v + row * 64, out_i + row * 64);
   arch_reset_counter(counter + row, tid);
-}
-
-// out[r][i] = in[r][i] - logsumexp(in[r]). grid: rows x T (one threadgroup per row). out may alias in.
-kernel void arch_log_softmax(device const float* in [[buffer(0)]],
-                             device float* out [[buffer(1)]],
-                             constant uint& V [[buffer(2)]],
-                             uint row [[threadgroup_position_in_grid]],
-                             ushort tid [[thread_position_in_threadgroup]],
-                             ushort T [[threads_per_threadgroup]],
-                             ushort sg [[simdgroup_index_in_threadgroup]],
-                             ushort lane [[thread_index_in_simdgroup]]) {
-  threadgroup float sm[32], ss[32];
-  const ushort nsg = T / 32;
-  device const float* x = in + (ulong)row * V;
-  float m = -FLT_MAX, s = 0.0f;
-  for (uint i = tid; i < V; i += T) {
-    float v = x[i];
-    if (v > m) { s = s * exp(m - v) + 1.0f; m = v; }
-    else s += exp(v - m);
-  }
-  arch_tg_lse(m, s, sm, ss, sg, lane, nsg);
-  float lse = m + log(s);
-  device float* y = out + (ulong)row * V;
-  for (uint i = tid; i < V; i += T) y[i] = x[i] - lse;
 }
 
 struct ArchNormParams {

@@ -82,20 +82,44 @@ inline int attn_pf2_ci(int i) { return (i & 3) + 32 * ((i >> 3) & 1); }
 // grid (R/64, nq), 128 threads. P half [nq][64][R], ML float2 [nq][R/64][64].
 // A = Qh (half, roped, from attn_pf_qprep). (An f32-A variant reading the raw q was tried: slower, and the f32-A
 // destination layout differs from the one the epilogue assumes.)
+// When Packed == true, uses 16,384 B exact aliased threadgroup SRAM (AttnPf2ScoresTg), 4-simdgroup bitmask validity
+// tracking (vm_lo, vm_hi), and hoisted row lookup via attn_pf2_rowp_shared.
+template <bool Packed>
 inline void attn_pf2_scores_impl(device half* Qh, device const half* ring, device const half* chunk,
                                  device const half* ckv, device const int* topk, device half* P, device float2* ML,
                                  constant AttnPf2Args& a, uint2 tg, ushort t, ushort sg, ushort l,
-                                 threadgroup half (&Kt)[2][64 * 64], threadgroup int* vf, threadgroup float (&red)[2][64],
-                                 threadgroup int& anyv) {
+                                 threadgroup half (&Kt)[2][64 * 64], threadgroup float (&red)[2][64],
+                                 threadgroup int* vf, threadgroup int* anyv, threadgroup uint* vm) {
   const int qb = int(tg.y), r0 = int(tg.x) * 64, nt = a.R / 64;
   const int rl = t >> 1, part = t & 1;
-  device const half* src = attn_pf2_rowp(a, qb, r0 + rl, ring, chunk, ckv, topk);
-  if (t == 0) anyv = 0;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (part == 0) { vf[rl] = src != nullptr; if (src) anyv = 1; }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  device const half* src = nullptr;
+  if constexpr (Packed) {
+    src = attn_pf2_rowp_shared(a, qb, r0 + rl, l, ring, chunk, ckv, topk);
+  } else {
+    src = attn_pf2_rowp(a, qb, r0 + rl, ring, chunk, ckv, topk);
+  }
+  uint vm_lo = 0u, vm_hi = 0u;
+  if constexpr (Packed) {
+    const uint sg_bit = (part == 0 && src != nullptr) ? (1u << (l >> 1)) : 0u;
+    const uint sg_vm = simd_or(sg_bit);
+    if (l == 0) vm[sg] = sg_vm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    vm_lo = vm[0] | (vm[1] << 16);
+    vm_hi = vm[2] | (vm[3] << 16);
+  } else {
+    if (t == 0) *anyv = 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (part == 0) { vf[rl] = src != nullptr; if (src) *anyv = 1; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
   device float2* mlq = ML + ((size_t)qb * nt + tg.x) * ATTN_H;
-  if (!anyv) {  // whole tile invalid: P never read for it (pass 2 skips tiles with m = -inf)
+  bool tile_valid;
+  if constexpr (Packed) {
+    tile_valid = (vm_lo | vm_hi) != 0u;
+  } else {
+    tile_valid = *anyv != 0;
+  }
+  if (!tile_valid) {  // whole tile invalid: P never read for it (pass 2 skips tiles with m = -inf)
     if (t < 64) mlq[t] = float2(-INFINITY, 0.0f);
     return;
   }
@@ -133,7 +157,13 @@ inline void attn_pf2_scores_impl(device half* Qh, device const half* ring, devic
     for (int x = 0; x < 8; x++) {
       const int i = (x & 3) | ((hh & 1) << 2) | ((x >> 2) << 3) | ((hh >> 1) << 4);
       const int col = C0 + attn_pf2_ci(i);
-      float s = vf[col] ? cT[i] * a.scale : -INFINITY;
+      bool valid;
+      if constexpr (Packed) {
+        valid = (((col < 32 ? vm_lo : vm_hi) >> (col & 31)) & 1u) != 0u;
+      } else {
+        valid = vf[col] != 0;
+      }
+      float s = valid ? cT[i] * a.scale : -INFINITY;
       cT[i] = s;
       m = max(m, s);
     }
@@ -187,7 +217,7 @@ kernel void attn_pf2_scores(device half* Qh [[buffer(0)]], device const half* ri
   threadgroup int vf[64];
   threadgroup float red[2][64];
   threadgroup int anyv;
-  attn_pf2_scores_impl(Qh, ring, chunk, ckv, topk, P, ML, a, tg, t, sg, l, Kt, vf, red, anyv);
+  attn_pf2_scores_impl<false>(Qh, ring, chunk, ckv, topk, P, ML, a, tg, t, sg, l, Kt, red, vf, &anyv, nullptr);
 }
 
 // Packed <= 16 KiB threadgroup SRAM variant of attn_pf2_scores (16,384 B exact; restores 2 TG/core residency).
@@ -200,205 +230,20 @@ kernel void attn_pf2_scores_packed(device half* Qh [[buffer(0)]], device const h
                                    uint2 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
                                    ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   threadgroup AttnPf2ScoresTg tg_mem;
-  const int qb = int(tg.y), r0 = int(tg.x) * 64, nt = a.R / 64;
-  const int rl = t >> 1, part = t & 1;
-  device const half* src = attn_pf2_rowp_shared(a, qb, r0 + rl, l, ring, chunk, ckv, topk);
-  const uint sg_bit = (part == 0 && src != nullptr) ? (1u << (l >> 1)) : 0u;
-  const uint sg_vm = simd_or(sg_bit);
-  if (l == 0) tg_mem.init.vm[sg] = sg_vm;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint vm_lo = tg_mem.init.vm[0] | (tg_mem.init.vm[1] << 16);
-  const uint vm_hi = tg_mem.init.vm[2] | (tg_mem.init.vm[3] << 16);
-  device float2* mlq = ML + ((size_t)qb * nt + tg.x) * ATTN_H;
-  if ((vm_lo | vm_hi) == 0u) {
-    if (t < 64) mlq[t] = float2(-INFINITY, 0.0f);
-    return;
-  }
-  const int arow0 = qb * ATTN_H;
-  auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(Qh, dextents<int32_t, 2>(ATTN_D, a.nq * ATTN_H));
-  auto tB0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(tg_mem.Kt[0], dextents<int32_t, 2>(64, 64));
-  auto tB1 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(tg_mem.Kt[1], dextents<int32_t, 2>(64, 64));
-  constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<desc, execution_simdgroups<4>> op;
-  auto mA0 = tA.template slice<64, 64>(0, arow0);
-  auto cT = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(tB0), float>();
-  #pragma unroll
-  for (uint16_t i = 0; i < 32; ++i) cT[i] = 0;
-  uint4 reg[4];
-  auto load = [&](int d0) {
-    if (src) { device const uint4* s4 = (device const uint4*)(src + d0 + part * 32); for (int j = 0; j < 4; j++) reg[j] = s4[j]; }
-    else for (int j = 0; j < 4; j++) reg[j] = uint4(0);
-  };
-  load(0);
-  for (int k = 0; k < ATTN_D / 64; k++) {
-    threadgroup uint4* dst = (threadgroup uint4*)(tg_mem.Kt[k & 1] + rl * 64 + part * 32);
-    for (int j = 0; j < 4; j++) dst[j] = reg[j];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (k + 1 < ATTN_D / 64) load((k + 1) * 64);
-    auto mA = tA.template slice<64, 64>(k * 64, arow0);
-    if (k & 1) op.run(mA, tB1, cT); else op.run(mA, tB0, cT);
-  }
-  // per-head max over the tile's 64 rows (cols of the tile)
-  const int R0 = attn_pf2_r(sg, l), C0 = attn_pf2_c(sg, l);
-  float m4[4];
-  #pragma unroll
-  for (int hh = 0; hh < 4; hh++) {
-    float m = -INFINITY;
-    #pragma unroll
-    for (int x = 0; x < 8; x++) {
-      const int i = (x & 3) | ((hh & 1) << 2) | ((x >> 2) << 3) | ((hh >> 1) << 4);
-      const int col = C0 + attn_pf2_ci(i);
-      const bool valid = (((col < 32 ? vm_lo : vm_hi) >> (col & 31)) & 1u) != 0u;
-      float s = valid ? cT[i] * a.scale : -INFINITY;
-      cT[i] = s;
-      m = max(m, s);
-    }
-    m = max(m, simd_shuffle_xor(m, 1));
-    m = max(m, simd_shuffle_xor(m, 8));
-    m4[hh] = m;
-  }
-  const bool wr = (l & 9) == 0;
-  if (wr) for (int hh = 0; hh < 4; hh++) tg_mem.red[sg & 1][R0 + 8 * (hh & 1) + 32 * (hh >> 1)] = m4[hh];
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (int hh = 0; hh < 4; hh++) { const int h = R0 + 8 * (hh & 1) + 32 * (hh >> 1); m4[hh] = max(tg_mem.red[0][h], tg_mem.red[1][h]); }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  device half* Pq = P + (size_t)qb * ATTN_H * a.R + r0;
-  float s4[4];
-  #pragma unroll
-  for (int hh = 0; hh < 4; hh++) {
-    const int h = R0 + 8 * (hh & 1) + 32 * (hh >> 1);
-    float sum = 0;
-    #pragma unroll
-    for (int jx = 0; jx < 2; jx++) {
-      half4 pv;
-      #pragma unroll
-      for (int c = 0; c < 4; c++) {
-        const int i = c | ((hh & 1) << 2) | (jx << 3) | ((hh >> 1) << 4);
-        float e = exp(cT[i] - m4[hh]);  // -inf -> 0 (m finite: the tile has a valid row)
-        sum += e;
-        pv[c] = half(e);
-      }
-      *(device half4*)(Pq + (size_t)h * a.R + C0 + 32 * jx) = pv;
-    }
-    sum += simd_shuffle_xor(sum, 1);
-    sum += simd_shuffle_xor(sum, 8);
-    s4[hh] = sum;
-  }
-  if (wr) for (int hh = 0; hh < 4; hh++) tg_mem.red[sg & 1][R0 + 8 * (hh & 1) + 32 * (hh >> 1)] = s4[hh];
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (wr && (sg & 1) == 0)
-    for (int hh = 0; hh < 4; hh++) {
-      const int h = R0 + 8 * (hh & 1) + 32 * (hh >> 1);
-      mlq[h] = float2(m4[hh], tg_mem.red[0][h] + tg_mem.red[1][h]);
-    }
+  attn_pf2_scores_impl<true>(Qh, ring, chunk, ckv, topk, P, ML, a, tg, t, sg, l, tg_mem.Kt, tg_mem.red, nullptr,
+                             nullptr, tg_mem.init.vm);
 }
 
-// Packed <= 16 KiB threadgroup SRAM variant of attn_pf2_pv (16,384 B exact; restores 2 TG/core residency).
-// Stages per-head (M, inv) and tile validity bitmask through Vt[1] into per-thread registers for the 4 owned heads
-// (avoiding the separate al[10][64] + tv[10] allocation above 16 KiB while preserving double-buffered Vt[2][64*64]),
-// and hoists topk lookup once per row via attn_pf2_rowp_shared.
-kernel void attn_pf2_pv_packed(device half* P [[buffer(0)]], device const half* ring [[buffer(1)]],
-                               device const half* chunk [[buffer(2)]], device const half* ckv [[buffer(3)]],
-                               device const int* topk [[buffer(4)]], device const float2* tab [[buffer(5)]],
-                               device float* out [[buffer(6)]], device const float2* ML [[buffer(7)]],
-                               device const float* sinks [[buffer(8)]], constant AttnPf2Args& a [[buffer(9)]],
-                               uint2 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
-                               ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
-  threadgroup AttnPf2PvTg tg_mem;
-  const int qb = int(tg.y), d0 = int(tg.x) * 64, nt = a.R / 64;
-  const int rl = t >> 1, part = t & 1;
-  device const float2* mlq = ML + (size_t)qb * nt * ATTN_H;
-  if (t < 64) {
-    float M = sinks[t];
-    for (int k = 0; k < nt; k++) M = max(M, mlq[k * ATTN_H + t].x);
-    float L = exp(sinks[t] - M);
-    for (int k = 0; k < nt; k++) { float2 v = mlq[k * ATTN_H + t]; L += v.y * exp(v.x - M); }
-    tg_mem.init.mi[t] = float2(M, 1.0f / L);
-  }
-  if (sg == 0) {
-    const uint tv_bit = (int(l) < nt && mlq[l * ATTN_H].x != -INFINITY) ? (1u << l) : 0u;
-    const uint tvm = simd_or(tv_bit);
-    if (l == 0) tg_mem.init.tv_mask = tvm;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const int R0 = attn_pf2_r(sg, l);
-  float M4[4], inv4[4];
-  #pragma unroll
-  for (int hh = 0; hh < 4; hh++) {
-    const float2 mi = tg_mem.init.mi[R0 + 8 * (hh & 1) + 32 * (hh >> 1)];
-    M4[hh] = mi.x;
-    inv4[hh] = mi.y;
-  }
-  const uint tv_mask = tg_mem.init.tv_mask;
-  auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(P, dextents<int32_t, 2>(a.R, a.nq * ATTN_H));
-  auto tB0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(tg_mem.Vt[0], dextents<int32_t, 2>(64, 64));
-  auto tB1 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(tg_mem.Vt[1], dextents<int32_t, 2>(64, 64));
-  constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, false, false, matmul2d_descriptor::mode::multiply);
-  matmul2d<desc, execution_simdgroups<4>> op;
-  auto mA0 = tA.template slice<64, 64>(0, qb * ATTN_H);
-  auto acc = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(tB0), float>();
-  auto tmp = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(tB0), float>();
-  #pragma unroll
-  for (uint16_t i = 0; i < 32; ++i) acc[i] = 0;
-  uint4 reg[4];
-  auto load = [&](int k) {
-    device const half* src = attn_pf2_rowp_shared(a, qb, k * 64 + rl, l, ring, chunk, ckv, topk);
-    if (src) { device const uint4* s4 = (device const uint4*)(src + d0 + part * 32); for (int j = 0; j < 4; j++) reg[j] = s4[j]; }
-    else for (int j = 0; j < 4; j++) reg[j] = uint4(0);
-  };
-  auto next_valid = [&](int k) { while (k < nt && ((tv_mask >> k) & 1u) == 0u) k++; return k; };
-  int k = next_valid(0);
-  if (k < nt) load(k);
-  int buf = 0;
-  while (k < nt) {
-    const int kn = next_valid(k + 1);
-    threadgroup uint4* dst = (threadgroup uint4*)(tg_mem.Vt[buf] + rl * 64 + part * 32);
-    for (int j = 0; j < 4; j++) dst[j] = reg[j];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (kn < nt) load(kn);
-    auto mA = tA.template slice<64, 64>(k * 64, qb * ATTN_H);
-    if (buf) op.run(mA, tB1, tmp); else op.run(mA, tB0, tmp);
-    float a4[4];
-    #pragma unroll
-    for (int hh = 0; hh < 4; hh++) {
-      const int h = R0 + 8 * (hh & 1) + 32 * (hh >> 1);
-      const float mk = mlq[k * ATTN_H + h].x;
-      a4[hh] = mk == -INFINITY ? 0.0f : exp(mk - M4[hh]) * inv4[hh];
-    }
-    #pragma unroll
-    for (uint16_t i = 0; i < 32; ++i) {
-      const int hh = ((i >> 2) & 1) | (((i >> 4) & 1) << 1);
-      acc[i] += a4[hh] * tmp[i];
-    }
-    buf ^= 1;
-    k = kn;
-  }
-  const int C0 = attn_pf2_c(sg, l);
-  const int p = a.start + qb;
-  device float* oq = out + (size_t)(a.q0 + qb) * ATTN_H * ATTN_D;
-  #pragma unroll
-  for (int g = 0; g < 8; g++) {  // groups of 4 consecutive dims: i = 4g .. 4g+3
-    const int i = 4 * g, h = R0 + attn_pf2_ri(i), d = d0 + C0 + attn_pf2_ci(i);
-    float4 v = float4(acc[i], acc[i + 1], acc[i + 2], acc[i + 3]);
-    if (d >= ATTN_D - ATTN_RD) {
-      const int pi = (d - (ATTN_D - ATTN_RD)) / 2;
-      v.xy = attn_rot_inv(v.xy, tab[(size_t)p * 32 + pi]);
-      v.zw = attn_rot_inv(v.zw, tab[(size_t)p * 32 + pi + 1]);
-    }
-    *(device float4*)(oq + (size_t)h * ATTN_D + d) = v;
-  }
-}
-// grid (8, nq), 128 threads: out[q][h][d0..d0+63] for d0 = 64*tg.x
-kernel void attn_pf2_pv(device half* P [[buffer(0)]], device const half* ring [[buffer(1)]],
-                        device const half* chunk [[buffer(2)]], device const half* ckv [[buffer(3)]],
-                        device const int* topk [[buffer(4)]], device const float2* tab [[buffer(5)]],
-                        device float* out [[buffer(6)]], device const float2* ML [[buffer(7)]],
-                        device const float* sinks [[buffer(8)]], constant AttnPf2Args& a [[buffer(9)]],
-                        uint2 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
-                        ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
-  threadgroup half Vt[2][64 * 64];
-  threadgroup float al[10][64];  // alpha[tile][head] (R <= 640)
-  threadgroup int tv[10];         // tile has a valid row
+// grid (8, nq), 128 threads: out[q][h][d0..d0+63] for d0 = 64*tg.x.
+// When Packed == true, stages per-head (M, inv) and tile validity bitmask through Vt[1] (AttnPf2PvTg, 16,384 B exact)
+// into per-thread registers for the 4 owned heads, and hoists topk lookup once per row via attn_pf2_rowp_shared.
+template <bool Packed, bool OutF16 = false, typename OutT = float>
+inline void attn_pf2_pv_impl(device half* P, device const half* ring, device const half* chunk,
+                             device const half* ckv, device const int* topk, device const float2* tab,
+                             device OutT* out, device const float2* ML, device const float* sinks,
+                             constant AttnPf2Args& a, uint2 tg, ushort t, ushort sg, ushort l,
+                             threadgroup half (&Vt)[2][64 * 64], threadgroup float* al, threadgroup int* tv,
+                             threadgroup float2* mi, threadgroup uint* tv_mask_tg) {
   const int qb = int(tg.y), d0 = int(tg.x) * 64, nt = a.R / 64;
   const int rl = t >> 1, part = t & 1;
   device const float2* mlq = ML + (size_t)qb * nt * ATTN_H;
@@ -408,10 +253,33 @@ kernel void attn_pf2_pv(device half* P [[buffer(0)]], device const half* ring [[
     float L = exp(sinks[t] - M);
     for (int k = 0; k < nt; k++) { float2 v = mlq[k * ATTN_H + t]; L += v.y * exp(v.x - M); }
     const float inv = 1.0f / L;
-    for (int k = 0; k < nt; k++) { float mk = mlq[k * ATTN_H + t].x; al[k][t] = mk == -INFINITY ? 0.0f : exp(mk - M) * inv; }
-    if (t < nt) tv[t] = mlq[t * ATTN_H].x != -INFINITY;
+    if constexpr (Packed) {
+      mi[t] = float2(M, inv);
+    } else {
+      for (int k = 0; k < nt; k++) { float mk = mlq[k * ATTN_H + t].x; al[k * 64 + t] = mk == -INFINITY ? 0.0f : exp(mk - M) * inv; }
+      if (t < nt) tv[t] = mlq[t * ATTN_H].x != -INFINITY;
+    }
+  }
+  if constexpr (Packed) {
+    if (sg == 0) {
+      const uint tv_bit = (int(l) < nt && mlq[l * ATTN_H].x != -INFINITY) ? (1u << l) : 0u;
+      const uint tvm = simd_or(tv_bit);
+      if (l == 0) *tv_mask_tg = tvm;
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int R0 = attn_pf2_r(sg, l);
+  float M4[4], inv4[4];
+  uint tv_mask = 0u;
+  if constexpr (Packed) {
+    #pragma unroll
+    for (int hh = 0; hh < 4; hh++) {
+      const float2 miv = mi[R0 + 8 * (hh & 1) + 32 * (hh >> 1)];
+      M4[hh] = miv.x;
+      inv4[hh] = miv.y;
+    }
+    tv_mask = *tv_mask_tg;
+  }
   auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(P, dextents<int32_t, 2>(a.R, a.nq * ATTN_H));
   auto tB0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Vt[0], dextents<int32_t, 2>(64, 64));
   auto tB1 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Vt[1], dextents<int32_t, 2>(64, 64));
@@ -422,15 +290,26 @@ kernel void attn_pf2_pv(device half* P [[buffer(0)]], device const half* ring [[
   auto tmp = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(tB0), float>();
   #pragma unroll
   for (uint16_t i = 0; i < 32; ++i) acc[i] = 0;
-  const int R0 = attn_pf2_r(sg, l);
   // valid tiles (uniform per tile: all heads share row validity)
   uint4 reg[4];
   auto load = [&](int k) {
-    device const half* src = attn_pf2_rowp(a, qb, k * 64 + rl, ring, chunk, ckv, topk);
+    device const half* src = nullptr;
+    if constexpr (Packed) {
+      src = attn_pf2_rowp_shared(a, qb, k * 64 + rl, l, ring, chunk, ckv, topk);
+    } else {
+      src = attn_pf2_rowp(a, qb, k * 64 + rl, ring, chunk, ckv, topk);
+    }
     if (src) { device const uint4* s4 = (device const uint4*)(src + d0 + part * 32); for (int j = 0; j < 4; j++) reg[j] = s4[j]; }
     else for (int j = 0; j < 4; j++) reg[j] = uint4(0);
   };
-  auto next_valid = [&](int k) { while (k < nt && !tv[k]) k++; return k; };
+  auto next_valid = [&](int k) {
+    if constexpr (Packed) {
+      while (k < nt && ((tv_mask >> k) & 1u) == 0u) k++;
+    } else {
+      while (k < nt && !tv[k]) k++;
+    }
+    return k;
+  };
   int k = next_valid(0);
   if (k < nt) load(k);
   int buf = 0;
@@ -442,14 +321,29 @@ kernel void attn_pf2_pv(device half* P [[buffer(0)]], device const half* ring [[
     if (kn < nt) load(kn);
     auto mA = tA.template slice<64, 64>(k * 64, qb * ATTN_H);
     if (buf) op.run(mA, tB1, tmp); else op.run(mA, tB0, tmp);
-    #pragma unroll
-    for (uint16_t i = 0; i < 32; ++i) acc[i] += al[k][R0 + attn_pf2_ri(i)] * tmp[i];
+    if constexpr (Packed) {
+      float a4[4];
+      #pragma unroll
+      for (int hh = 0; hh < 4; hh++) {
+        const int h = R0 + 8 * (hh & 1) + 32 * (hh >> 1);
+        const float mk = mlq[k * ATTN_H + h].x;
+        a4[hh] = mk == -INFINITY ? 0.0f : exp(mk - M4[hh]) * inv4[hh];
+      }
+      #pragma unroll
+      for (uint16_t i = 0; i < 32; ++i) {
+        const int hh = ((i >> 2) & 1) | (((i >> 4) & 1) << 1);
+        acc[i] += a4[hh] * tmp[i];
+      }
+    } else {
+      #pragma unroll
+      for (uint16_t i = 0; i < 32; ++i) acc[i] += al[k * 64 + R0 + attn_pf2_ri(i)] * tmp[i];
+    }
     buf ^= 1;
     k = kn;
   }
   const int C0 = attn_pf2_c(sg, l);
   const int p = a.start + qb;
-  device float* oq = out + (size_t)(a.q0 + qb) * ATTN_H * ATTN_D;
+  device OutT* oq = out + (size_t)(a.q0 + qb) * ATTN_H * ATTN_D;
   #pragma unroll
   for (int g = 0; g < 8; g++) {  // groups of 4 consecutive dims: i = 4g .. 4g+3
     const int i = 4 * g, h = R0 + attn_pf2_ri(i), d = d0 + C0 + attn_pf2_ci(i);
@@ -459,8 +353,39 @@ kernel void attn_pf2_pv(device half* P [[buffer(0)]], device const half* ring [[
       v.xy = attn_rot_inv(v.xy, tab[(size_t)p * 32 + pi]);
       v.zw = attn_rot_inv(v.zw, tab[(size_t)p * 32 + pi + 1]);
     }
-    *(device float4*)(oq + (size_t)h * ATTN_D + d) = v;
+    if constexpr (OutF16) {
+      *(device half4*)(oq + (size_t)h * ATTN_D + d) = half4(v);
+    } else {
+      *(device float4*)(oq + (size_t)h * ATTN_D + d) = v;
+    }
   }
+}
+
+// Packed <= 16 KiB threadgroup SRAM variant of attn_pf2_pv (16,384 B exact; restores 2 TG/core residency).
+kernel void attn_pf2_pv_packed(device half* P [[buffer(0)]], device const half* ring [[buffer(1)]],
+                               device const half* chunk [[buffer(2)]], device const half* ckv [[buffer(3)]],
+                               device const int* topk [[buffer(4)]], device const float2* tab [[buffer(5)]],
+                               device float* out [[buffer(6)]], device const float2* ML [[buffer(7)]],
+                               device const float* sinks [[buffer(8)]], constant AttnPf2Args& a [[buffer(9)]],
+                               uint2 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
+                               ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
+  threadgroup AttnPf2PvTg tg_mem;
+  attn_pf2_pv_impl<true, false>(P, ring, chunk, ckv, topk, tab, out, ML, sinks, a, tg, t, sg, l, tg_mem.Vt, nullptr,
+                                nullptr, tg_mem.init.mi, &tg_mem.init.tv_mask);
+}
+
+kernel void attn_pf2_pv(device half* P [[buffer(0)]], device const half* ring [[buffer(1)]],
+                        device const half* chunk [[buffer(2)]], device const half* ckv [[buffer(3)]],
+                        device const int* topk [[buffer(4)]], device const float2* tab [[buffer(5)]],
+                        device float* out [[buffer(6)]], device const float2* ML [[buffer(7)]],
+                        device const float* sinks [[buffer(8)]], constant AttnPf2Args& a [[buffer(9)]],
+                        uint2 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
+                        ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
+  threadgroup half Vt[2][64 * 64];
+  threadgroup float al[10][64];  // alpha[tile][head] (R <= 640)
+  threadgroup int tv[10];        // tile has a valid row
+  attn_pf2_pv_impl<false, false>(P, ring, chunk, ckv, topk, tab, out, ML, sinks, a, tg, t, sg, l, Vt, &al[0][0], tv,
+                                 nullptr, nullptr);
 }
 
 // Direct-F16 output variant of attn_pf2_pv_packed (<= 16 KiB TG SRAM; FP32 accumulate + FP32 inverse RoPE -> half4).
@@ -472,88 +397,8 @@ kernel void attn_pf2_pv_packed_f16(device half* P [[buffer(0)]], device const ha
                                    uint2 tg [[threadgroup_position_in_grid]], ushort t [[thread_index_in_threadgroup]],
                                    ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   threadgroup AttnPf2PvTg tg_mem;
-  const int qb = int(tg.y), d0 = int(tg.x) * 64, nt = a.R / 64;
-  const int rl = t >> 1, part = t & 1;
-  device const float2* mlq = ML + (size_t)qb * nt * ATTN_H;
-  if (t < 64) {
-    float M = sinks[t];
-    for (int k = 0; k < nt; k++) M = max(M, mlq[k * ATTN_H + t].x);
-    float L = exp(sinks[t] - M);
-    for (int k = 0; k < nt; k++) { float2 v = mlq[k * ATTN_H + t]; L += v.y * exp(v.x - M); }
-    tg_mem.init.mi[t] = float2(M, 1.0f / L);
-  }
-  if (sg == 0) {
-    const uint tv_bit = (int(l) < nt && mlq[l * ATTN_H].x != -INFINITY) ? (1u << l) : 0u;
-    const uint tvm = simd_or(tv_bit);
-    if (l == 0) tg_mem.init.tv_mask = tvm;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const int R0 = attn_pf2_r(sg, l);
-  float M4[4], inv4[4];
-  #pragma unroll
-  for (int hh = 0; hh < 4; hh++) {
-    const float2 mi = tg_mem.init.mi[R0 + 8 * (hh & 1) + 32 * (hh >> 1)];
-    M4[hh] = mi.x;
-    inv4[hh] = mi.y;
-  }
-  const uint tv_mask = tg_mem.init.tv_mask;
-  auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(P, dextents<int32_t, 2>(a.R, a.nq * ATTN_H));
-  auto tB0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(tg_mem.Vt[0], dextents<int32_t, 2>(64, 64));
-  auto tB1 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(tg_mem.Vt[1], dextents<int32_t, 2>(64, 64));
-  constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, false, false, matmul2d_descriptor::mode::multiply);
-  matmul2d<desc, execution_simdgroups<4>> op;
-  auto mA0 = tA.template slice<64, 64>(0, qb * ATTN_H);
-  auto acc = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(tB0), float>();
-  auto tmp = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(tB0), float>();
-  #pragma unroll
-  for (uint16_t i = 0; i < 32; ++i) acc[i] = 0;
-  uint4 reg[4];
-  auto load = [&](int k) {
-    device const half* src = attn_pf2_rowp_shared(a, qb, k * 64 + rl, l, ring, chunk, ckv, topk);
-    if (src) { device const uint4* s4 = (device const uint4*)(src + d0 + part * 32); for (int j = 0; j < 4; j++) reg[j] = s4[j]; }
-    else for (int j = 0; j < 4; j++) reg[j] = uint4(0);
-  };
-  auto next_valid = [&](int k) { while (k < nt && ((tv_mask >> k) & 1u) == 0u) k++; return k; };
-  int k = next_valid(0);
-  if (k < nt) load(k);
-  int buf = 0;
-  while (k < nt) {
-    const int kn = next_valid(k + 1);
-    threadgroup uint4* dst = (threadgroup uint4*)(tg_mem.Vt[buf] + rl * 64 + part * 32);
-    for (int j = 0; j < 4; j++) dst[j] = reg[j];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (kn < nt) load(kn);
-    auto mA = tA.template slice<64, 64>(k * 64, qb * ATTN_H);
-    if (buf) op.run(mA, tB1, tmp); else op.run(mA, tB0, tmp);
-    float a4[4];
-    #pragma unroll
-    for (int hh = 0; hh < 4; hh++) {
-      const int h = R0 + 8 * (hh & 1) + 32 * (hh >> 1);
-      const float mk = mlq[k * ATTN_H + h].x;
-      a4[hh] = mk == -INFINITY ? 0.0f : exp(mk - M4[hh]) * inv4[hh];
-    }
-    #pragma unroll
-    for (uint16_t i = 0; i < 32; ++i) {
-      const int hh = ((i >> 2) & 1) | (((i >> 4) & 1) << 1);
-      acc[i] += a4[hh] * tmp[i];
-    }
-    buf ^= 1;
-    k = kn;
-  }
-  const int C0 = attn_pf2_c(sg, l);
-  const int p = a.start + qb;
-  device half* oq = out + (size_t)(a.q0 + qb) * ATTN_H * ATTN_D;
-  #pragma unroll
-  for (int g = 0; g < 8; g++) {  // groups of 4 consecutive dims: i = 4g .. 4g+3
-    const int i = 4 * g, h = R0 + attn_pf2_ri(i), d = d0 + C0 + attn_pf2_ci(i);
-    float4 v = float4(acc[i], acc[i + 1], acc[i + 2], acc[i + 3]);
-    if (d >= ATTN_D - ATTN_RD) {
-      const int pi = (d - (ATTN_D - ATTN_RD)) / 2;
-      v.xy = attn_rot_inv(v.xy, tab[(size_t)p * 32 + pi]);
-      v.zw = attn_rot_inv(v.zw, tab[(size_t)p * 32 + pi + 1]);
-    }
-    *(device half4*)(oq + (size_t)h * ATTN_D + d) = half4(v);
-  }
+  attn_pf2_pv_impl<true, true>(P, ring, chunk, ckv, topk, tab, out, ML, sinks, a, tg, t, sg, l, tg_mem.Vt, nullptr,
+                               nullptr, tg_mem.init.mi, &tg_mem.init.tv_mask);
 }
 
 // Direct-F16 output variant of attn_pf2_pv (FP32 accumulate + FP32 inverse RoPE -> half4).
@@ -566,68 +411,9 @@ kernel void attn_pf2_pv_f16(device half* P [[buffer(0)]], device const half* rin
                             ushort sg [[simdgroup_index_in_threadgroup]], ushort l [[thread_index_in_simdgroup]]) {
   threadgroup half Vt[2][64 * 64];
   threadgroup float al[10][64];  // alpha[tile][head] (R <= 640)
-  threadgroup int tv[10];         // tile has a valid row
-  const int qb = int(tg.y), d0 = int(tg.x) * 64, nt = a.R / 64;
-  const int rl = t >> 1, part = t & 1;
-  device const float2* mlq = ML + (size_t)qb * nt * ATTN_H;
-  if (t < 64) {
-    float M = sinks[t];
-    for (int k = 0; k < nt; k++) M = max(M, mlq[k * ATTN_H + t].x);
-    float L = exp(sinks[t] - M);
-    for (int k = 0; k < nt; k++) { float2 v = mlq[k * ATTN_H + t]; L += v.y * exp(v.x - M); }
-    const float inv = 1.0f / L;
-    for (int k = 0; k < nt; k++) { float mk = mlq[k * ATTN_H + t].x; al[k][t] = mk == -INFINITY ? 0.0f : exp(mk - M) * inv; }
-    if (t < nt) tv[t] = mlq[t * ATTN_H].x != -INFINITY;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(P, dextents<int32_t, 2>(a.R, a.nq * ATTN_H));
-  auto tB0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Vt[0], dextents<int32_t, 2>(64, 64));
-  auto tB1 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Vt[1], dextents<int32_t, 2>(64, 64));
-  constexpr auto desc = matmul2d_descriptor(64, 64, 64, false, false, false, matmul2d_descriptor::mode::multiply);
-  matmul2d<desc, execution_simdgroups<4>> op;
-  auto mA0 = tA.template slice<64, 64>(0, qb * ATTN_H);
-  auto acc = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(tB0), float>();
-  auto tmp = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(tB0), float>();
-  #pragma unroll
-  for (uint16_t i = 0; i < 32; ++i) acc[i] = 0;
-  const int R0 = attn_pf2_r(sg, l);
-  uint4 reg[4];
-  auto load = [&](int k) {
-    device const half* src = attn_pf2_rowp(a, qb, k * 64 + rl, ring, chunk, ckv, topk);
-    if (src) { device const uint4* s4 = (device const uint4*)(src + d0 + part * 32); for (int j = 0; j < 4; j++) reg[j] = s4[j]; }
-    else for (int j = 0; j < 4; j++) reg[j] = uint4(0);
-  };
-  auto next_valid = [&](int k) { while (k < nt && !tv[k]) k++; return k; };
-  int k = next_valid(0);
-  if (k < nt) load(k);
-  int buf = 0;
-  while (k < nt) {
-    const int kn = next_valid(k + 1);
-    threadgroup uint4* dst = (threadgroup uint4*)(Vt[buf] + rl * 64 + part * 32);
-    for (int j = 0; j < 4; j++) dst[j] = reg[j];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (kn < nt) load(kn);
-    auto mA = tA.template slice<64, 64>(k * 64, qb * ATTN_H);
-    if (buf) op.run(mA, tB1, tmp); else op.run(mA, tB0, tmp);
-    #pragma unroll
-    for (uint16_t i = 0; i < 32; ++i) acc[i] += al[k][R0 + attn_pf2_ri(i)] * tmp[i];
-    buf ^= 1;
-    k = kn;
-  }
-  const int C0 = attn_pf2_c(sg, l);
-  const int p = a.start + qb;
-  device half* oq = out + (size_t)(a.q0 + qb) * ATTN_H * ATTN_D;
-  #pragma unroll
-  for (int g = 0; g < 8; g++) {  // groups of 4 consecutive dims: i = 4g .. 4g+3
-    const int i = 4 * g, h = R0 + attn_pf2_ri(i), d = d0 + C0 + attn_pf2_ci(i);
-    float4 v = float4(acc[i], acc[i + 1], acc[i + 2], acc[i + 3]);
-    if (d >= ATTN_D - ATTN_RD) {
-      const int pi = (d - (ATTN_D - ATTN_RD)) / 2;
-      v.xy = attn_rot_inv(v.xy, tab[(size_t)p * 32 + pi]);
-      v.zw = attn_rot_inv(v.zw, tab[(size_t)p * 32 + pi + 1]);
-    }
-    *(device half4*)(oq + (size_t)h * ATTN_D + d) = half4(v);
-  }
+  threadgroup int tv[10];        // tile has a valid row
+  attn_pf2_pv_impl<false, true>(P, ring, chunk, ckv, topk, tab, out, ML, sinks, a, tg, t, sg, l, Vt, &al[0][0], tv,
+                                nullptr, nullptr);
 }
 
 // Layout check for the pf2 kernels: out[t] = elements of the (64,64,64) NT multiply-accumulate and NN multiply

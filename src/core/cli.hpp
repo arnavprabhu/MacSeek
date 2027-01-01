@@ -1,6 +1,8 @@
 #pragma once
 // Shared declarative CLI command/flag table, parser, and help formatter.
 // Pure C++20 with no Metal or GGUF dependencies so both `macseek` and non-GPU `ctest` link it directly.
+#include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -64,5 +66,30 @@ std::string format_command_help(const CommandSpec& cmd);
 //                   forwards -m/--model -> MACSEEK_MODEL and --spec -> MACSEEK_SPEC.
 void apply_global_env(const ParsedArgs& args);
 void apply_serve_env(const ParsedArgs& args);
+
+// Strict numeric parsing helpers (reject empty, whitespace, trailing garbage, overflow, non-finite floats).
+bool parse_int(std::string_view s, int& out,
+               int min_val = std::numeric_limits<int>::min(),
+               int max_val = std::numeric_limits<int>::max(),
+               std::string* err = nullptr);
+
+bool parse_opt_int(const ParsedArgs& args, std::string_view opt, int default_val, int& out,
+                   int min_val = std::numeric_limits<int>::min(),
+                   int max_val = std::numeric_limits<int>::max(),
+                   std::string* err = nullptr);
+
+bool parse_float(std::string_view s, float& out,
+                 float min_val = -std::numeric_limits<float>::infinity(),
+                 float max_val = std::numeric_limits<float>::infinity(),
+                 std::string* err = nullptr);
+
+bool parse_opt_float(const ParsedArgs& args, std::string_view opt, float default_val, float& out,
+                     float min_val = -std::numeric_limits<float>::infinity(),
+                     float max_val = std::numeric_limits<float>::infinity(),
+                     std::string* err = nullptr);
+
+// Extract int32 token IDs from free-form text (e.g. "[1, 2, -3]" or space-separated IDs).
+// Skips non-numeric text including bare hyphens; rejects ERANGE or values outside int32_t bounds.
+bool parse_token_ids(std::string_view src, std::vector<int32_t>& out, std::string* err = nullptr);
 
 }  // namespace ms::cli
