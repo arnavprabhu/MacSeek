@@ -147,10 +147,13 @@ if(NODE_EXECUTABLE)
   add_test(NAME test_web_ui
            COMMAND ${NODE_EXECUTABLE} --test ${CMAKE_SOURCE_DIR}/tests/test_web_ui.mjs)
   set_tests_properties(test_web_ui PROPERTIES LABELS "cpu")
+  add_test(NAME test_docs_parity
+           COMMAND ${NODE_EXECUTABLE} --test ${CMAKE_SOURCE_DIR}/tests/test_docs_parity.mjs)
+  set_tests_properties(test_docs_parity PROPERTIES LABELS "cpu")
 elseif(MACSEEK_REQUIRE_NODE_TESTS)
   message(FATAL_ERROR "MACSEEK_REQUIRE_NODE_TESTS=ON but `node` was not found in PATH")
 else()
-  message(STATUS "MacSeek: `node` not found; skipping test_web_markdown and test_web_ui")
+  message(STATUS "MacSeek: `node` not found; skipping test_web_markdown, test_web_ui, and test_docs_parity")
 endif()
 
 if(NOT DEFINED Python3_FIND_STRATEGY)

@@ -4,10 +4,13 @@
 #include "store/experts.hpp"
 
 #include "core/env.hpp"
+#include "core/startup.hpp"
 #include "core/timer.hpp"
 #include "store/io_pool.hpp"
+#include "store/memguard.hpp"
 #include "store/prefetch_policy.hpp"
 
+#include <pthread.h>
 #include <sys/mman.h>
 
 #include <algorithm>
@@ -82,6 +85,12 @@ ExpertCacheOptions ExpertCacheOptions::from_env() {
   std::string p = env_str("MACSEEK_POLICY", def_pol);
   o.policy = p == "lfu" ? PolicyKind::LFU : p == "static" ? PolicyKind::Static : PolicyKind::LRU;
   o.prefault = env_int("MACSEEK_ARENA_PREFAULT", 1) != 0;
+  o.prefault_async = env_int("MACSEEK_ARENA_PREFAULT_ASYNC", 0) != 0;
+  long sync_mb = env_int("MACSEEK_ARENA_PREFAULT_SYNC_MB", 512);
+  o.prefault_sync_bytes = sync_mb > 0 ? ((size_t)sync_mb << 20) : 0;
+  o.prefault_threads = std::clamp<int>((int)env_int("MACSEEK_ARENA_PREFAULT_THREADS", 2), 1, 8);
+  double hr_gb = env_f("MACSEEK_HEADROOM_GB", 3.0);
+  o.prefault_headroom_bytes = hr_gb > 0.0 ? (uint64_t)(hr_gb * 1073741824.0) : 0;
   o.wire = env_int("MACSEEK_ARENA_MLOCK", 0) != 0;
   o.class_slack_pct = env_f("MACSEEK_CLASS_SLACK_PCT", 9.0);
   o.pf_cold = env_int("MACSEEK_PF_COLD", 1) != 0;
@@ -102,12 +111,22 @@ struct ExpertCache::Impl {
   std::deque<int> pending;          // remaining not-ready slots for tickets base, base+1, ...
   std::vector<uint8_t> pinset;      // Static: keys that get pinned when loaded
   std::vector<int> pin_quota, pin_count;
+  // background slot-guarded tail prefault
+  ArenaPrefaultScheduler prefault_sched;
+  std::vector<std::thread> prefault_workers;
+  MemStatus prefault_mem_base;
 };
 
 ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o) : L_(layout), o_(o), p_(std::make_unique<Impl>()) {
   if (o_.align == 0) o_.align = 1;
   if (o_.align > kPage || (o_.align & (o_.align - 1))) { fprintf(stderr, "experts: align must be a power of 2 <= 16384\n"); abort(); }
   const int NL = L_.n_layers, NE = L_.n_experts;
+  if (NL <= 0 || NE <= 0 || (uint64_t)NL > (uint64_t)std::numeric_limits<int>::max() / (uint64_t)NE ||
+      (int)L_.layers.size() < NL) {
+    fprintf(stderr, "experts: invalid layout dimensions (%d layers x %d experts, layers.size=%zu)\n",
+            NL, NE, L_.layers.size());
+    abort();
+  }
   // ---- size classes: exact per-layer regions (max over experts of the 16K-rounded span at offset mod 16K) ----
   L_.build_classes(o_.class_slack_pct, classes_, layer_class_);
   // ---- split the arena across classes ----
@@ -132,13 +151,13 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
     }
     std::vector<std::pair<double, uint32_t>> rank;
     for (int l = 0; l < NL; l++)
-      for (int e = 0; e < NE; e++) rank.push_back({rstats[(size_t)l * NE + e] / classes_[layer_class_[l]].slot_bytes, (uint32_t)(l * NE + e)});
+      for (int e = 0; e < NE; e++) rank.push_back({rstats[(size_t)l * (size_t)NE + (size_t)e] / classes_[layer_class_[l]].slot_bytes, (uint32_t)((uint64_t)l * (uint64_t)NE + (uint64_t)e)});
     std::sort(rank.begin(), rank.end(), [](auto& a, auto& b) { return a.first > b.first; });
     std::vector<int> taken(C, 0);
     for (auto& r : rank) {
       int c = layer_class_[r.second / NE];
       if (classes_[c].slot_bytes > budget) continue;
-      if (taken[c] + classes_[c].n_slots >= (int)(NE * classes_[c].layers.size())) continue;
+      if ((uint64_t)taken[c] + (uint64_t)classes_[c].n_slots >= (uint64_t)NE * (uint64_t)classes_[c].layers.size()) continue;
       taken[c]++; budget -= classes_[c].slot_bytes;
     }
     for (int c = 0; c < C; c++) classes_[c].n_slots += taken[c];
@@ -179,7 +198,16 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
     wired = true;
     for (auto& m : p_->maps) if (mlock(m.first, m.second) != 0) { perror("experts: mlock failed (continuing unwired)"); wired = false; break; }
   }
-  if (o_.prefault && !o_.dry_io && !wired) {   // parallel first touch of every page
+  ArenaPrefaultConfig pf_cfg;
+  pf_cfg.prefault = o_.prefault;
+  pf_cfg.async = o_.prefault_async;
+  pf_cfg.wired = wired;
+  pf_cfg.dry_io = o_.dry_io;
+  pf_cfg.sync_budget_bytes = o_.prefault_sync_bytes;
+  pf_cfg.bg_threads = o_.prefault_threads;
+  pf_cfg.headroom_bytes = o_.prefault_headroom_bytes;
+  const ArenaPrefaultPlan pf_plan = plan_arena_prefault(classes_, pf_cfg);
+  if (pf_plan.mode == ArenaPrefaultMode::SyncFull) {   // legacy synchronous full-arena parallel first touch
     std::vector<std::pair<char*, size_t>> parts;
     for (auto& m : p_->maps) for (size_t off = 0; off < m.second; off += 256ull << 20) parts.push_back({m.first + off, std::min<size_t>(256ull << 20, m.second - off)});
     std::atomic<size_t> next{0};
@@ -188,6 +216,23 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
       for (size_t i; (i = next++) < parts.size();) for (size_t o = 0; o < parts[i].second; o += kPage) parts[i].first[o] = 0;
     });
     for (auto& t : th) t.join();
+  } else if (pf_plan.mode == ArenaPrefaultMode::SyncPrefixAsyncTail && pf_plan.total_sync_slots > 0) {
+    // Synchronously zero-touch only the lowest-index prefix slots per class (popped first from free_[c]).
+    std::vector<std::pair<char*, size_t>> sync_ranges;
+    sync_ranges.reserve(pf_plan.total_sync_slots);
+    size_t class_base = 0;
+    for (int c = 0; c < C; c++) {
+      const int n_sync = pf_plan.sync_slots_per_class[(size_t)c];
+      const size_t sb = (size_t)classes_[c].slot_bytes;
+      for (int i = 0; i < n_sync; i++) {
+        sync_ranges.push_back({slots_[class_base + (size_t)i].host, sb});
+      }
+      class_base += (size_t)classes_[c].n_slots;
+    }
+    const std::atomic<bool> never_cancel{false};
+    parallel_for_bounded(sync_ranges.size(), true, 8, [&](size_t idx) {
+      prefault_touch_pages(sync_ranges[idx].first, sync_ranges[idx].second, kPage, never_cancel);
+    });
   }
   free_.assign(C, {});
   for (int s = (int)slots_.size() - 1; s >= 0; s--) free_[slots_[s].cls].push_back(s);
@@ -209,7 +254,7 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
     slot_ready_[s].store(0, std::memory_order_relaxed);
     slot_gu_ready_[s].store(0, std::memory_order_relaxed);
   }
-  p_->policy->init(sc, C, NL * NE);
+  p_->policy->init(sc, C, (int)((uint64_t)NL * (uint64_t)NE));
   // ---- I/O ----
   pool_ = std::make_unique<IoPool>(o_.io_threads, kPage);
   if (!o_.dry_io && !p_->bufs.empty()) resident_ = Device::get().add_resident(p_->bufs);
@@ -235,9 +280,37 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
       }
     }
   }
+  // ---- background slot-guarded tail prefault (spawned last after all cache state is initialized) ----
+  // Slots consumed by static preloads above are already absent from free_, so workers only see remaining free slots.
+  if (pf_plan.mode == ArenaPrefaultMode::SyncPrefixAsyncTail && pf_plan.total_async_slots > 0 && pf_plan.bg_threads > 0) {
+    p_->prefault_mem_base = mem_status();
+    p_->prefault_sched.init(classes_, pf_plan);
+    const uint64_t headroom_bytes = pf_cfg.headroom_bytes;
+    const uint64_t swap_slack_bytes = pf_cfg.swap_slack_bytes;
+    const int pressure_interval = pf_cfg.pressure_check_interval;
+    p_->prefault_workers.reserve((size_t)pf_plan.bg_threads);
+    for (int t = 0; t < pf_plan.bg_threads; t++) {
+      p_->prefault_workers.emplace_back([this, headroom_bytes, swap_slack_bytes, pressure_interval] {
+        pthread_setname_np("ms.prefault");
+        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+        run_arena_prefault_worker(
+            p_->prefault_sched, mu_, cv_, free_,
+            [this](int cls, int slot, const std::atomic<bool>& cancel_flag) {
+              return prefault_touch_pages(slots_[(size_t)slot].host, (size_t)classes_[(size_t)cls].slot_bytes, kPage,
+                                          cancel_flag);
+            },
+            p_->prefault_mem_base, [] { return mem_status(); }, headroom_bytes, swap_slack_bytes, pressure_interval);
+      });
+    }
+  }
 }
 
 ExpertCache::~ExpertCache() {
+  if (!p_->prefault_workers.empty()) {
+    p_->prefault_sched.cancel();
+    for (auto& t : p_->prefault_workers) if (t.joinable()) t.join();
+    p_->prefault_workers.clear();
+  }
   { std::unique_lock<std::mutex> lk(mu_); cv_.wait(lk, [&] { return inflight_ == 0; }); }
   pool_.reset();   // joins workers
   if (resident_) Device::get().remove_resident(p_->bufs);
@@ -322,12 +395,14 @@ void ExpertCache::load_locked(int s, uint32_t k, int prio) {
     return;
   }
   req->priority = prio;
-  req->on_gu_done = [this, s]() {
+  IoRequest* rp = req.get();
+  req->on_gu_done = [this, s, rp]() {
+    if (rp->errors.load(std::memory_order_acquire) != 0) return;
     slot_gu_ready_[s].store(1, std::memory_order_release);
     std::lock_guard<std::mutex> g(mu_);
     cv_.notify_all();
   };
-  req->on_done = [this, s](IoRequest& r) { on_loaded(s, r.bytes.load()); };
+  req->on_done = [this, s](IoRequest& r) { on_loaded(s, r.bytes.load(), r.errors.load()); };
   x.req = req.get();
   x.req_sp = req;
   to_submit_.push_back(std::move(req));
@@ -345,7 +420,7 @@ void ExpertCache::complete_tickets_locked() {
   if (p_->done != before) p_->io_ev.signaledValue = p_->done;
 }
 
-void ExpertCache::on_loaded(int s, uint64_t bytes) {
+void ExpertCache::on_loaded(int s, uint64_t bytes, int errors) {
   std::lock_guard<std::mutex> g(mu_);
   Slot& x = slots_[s];
   const int layer = (int)(x.key / L_.n_experts);
@@ -365,6 +440,29 @@ void ExpertCache::on_loaded(int s, uint64_t bytes) {
     inflight_--;
     cv_.notify_all();
     return;
+  }
+  if (errors > 0) {
+    const int expert = (int)(x.key % L_.n_experts);
+    if (x.ref == 0 && x.waiters.empty()) {
+      fprintf(stderr, "experts: I/O read error (%d) on prefetch layer %d expert %d; dropping slot %d\n",
+              errors, layer, expert, s);
+      if (x.key != ~0u) {
+        if (!x.pinned) p_->policy->on_evict(s, x.key);
+        else if (!p_->pin_count.empty() && p_->pin_count[x.cls] > 0) p_->pin_count[x.cls]--;
+        map_[x.key] = -1;
+      }
+      if (x.prefetched && !x.used) stats_[layer].prefetch_wasted++;
+      x.key = ~0u; x.state = Empty; x.prefetched = x.used = x.pinned = x.cancelled = false;
+      slot_ready_[s].store(0, std::memory_order_release);
+      slot_gu_ready_[s].store(0, std::memory_order_release);
+      free_[x.cls].push_back(s);
+      inflight_--;
+      cv_.notify_all();
+      return;
+    }
+    fprintf(stderr, "experts: fatal I/O read error (%d) on demand load layer %d expert %d (slot %d)\n",
+            errors, layer, expert, s);
+    abort();
   }
   x.state = Ready;
   slot_gu_ready_[s].store(1, std::memory_order_release);
@@ -490,15 +588,16 @@ void ExpertCache::record_weights(int layer, const int* counts, int n_exp) {
   }
 }
 
-int ExpertCache::prefetch(int layer, const int* ids, int n, int max_issue) {
+int ExpertCache::prefetch(int layer, const int* ids, int n, int max_issue, PrefetchMode mode) {
   static const PrefetchEnvConfig pf_env = PrefetchEnvConfig::from_env();
   const int cls = layer_class_[layer];
-  const int qdepth_cap = resolve_prefetch_policy(pf_env, classes_[cls].slot_bytes).qdepth_cap;
+  const PrefetchPolicy pol = resolve_prefetch_policy(pf_env, classes_[cls].slot_bytes);
+  const int qdepth_cap = effective_prefetch_qdepth_cap(pol, mode);
   const int pending_pf = qdepth_cap > 0
                              ? (int)(pf_env.count_inflight ? pool_->inflight_prefetch_requests()
                                                            : pool_->queued_prefetch_requests())
                              : 0;
-  const int admit_limit = prefetch_admit_limit(qdepth_cap, pending_pf, max_issue);
+  const int admit_limit = prefetch_admit_limit(pol, mode, pending_pf, max_issue);
   if (admit_limit == 0) return 0;
   std::unique_lock<std::mutex> lk(mu_);
   int issued = 0;
@@ -837,17 +936,7 @@ bool ExpertCache::write_routing_stats(const std::string& path) const {
 }
 
 bool ExpertCache::read_routing_stats(const std::string& path, int nl, int ne, std::vector<double>& out) {
-  std::ifstream in(path);
-  if (!in) return false;
-  out.assign((size_t)nl * ne, 0.0);
-  std::string line; int l = 0;
-  while (std::getline(in, line) && l < nl) {
-    if (line.empty() || line[0] == '#') continue;
-    std::istringstream ss(line);
-    for (int e = 0; e < ne; e++) if (!(ss >> out[(size_t)l * ne + e])) return false;
-    l++;
-  }
-  return l == nl;
+  return parse_routing_stats(path, nl, ne, out);
 }
 
 }  // namespace ms
