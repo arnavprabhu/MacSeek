@@ -147,9 +147,9 @@ main.nosettings .chat { border-right: none; }
 #log { overflow-y: auto; min-height: 0; min-width: 0; }
 .empty { padding: 48px 32px; color: var(--mute); text-transform: uppercase; letter-spacing: .1em; font-size: var(--fs-sm); }
 .empty .hero { font-size: var(--fs-display); font-weight: 700; line-height: 1; letter-spacing: -.02em; margin: 0 0 16px; color: var(--ink); text-transform: none; overflow-wrap: anywhere; }
-.msg { display: grid; grid-template-columns: 112px minmax(0, 1fr); border-bottom: var(--hair); }
+.msg { display: grid; grid-template-columns: clamp(112px, 7rem, 192px) minmax(0, 1fr); border-bottom: var(--hair); }
 .msg .who { padding: 14px 12px; border-right: var(--hair); text-transform: uppercase; letter-spacing: .1em; font-size: var(--fs-xs);
-  display: flex; flex-direction: column; gap: 8px; }
+  display: flex; flex-direction: column; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
 .msg .who .n { font-size: var(--fs-lg); font-weight: 700; letter-spacing: 0; line-height: 1; }
 .msg.user .who { background: var(--ink); color: var(--paper); }
 .msg .body { padding: 14px 20px; min-width: 0; overflow-wrap: anywhere; }
@@ -628,7 +628,7 @@ button.api[data-copy-state]::after { content: attr(data-copy-state); position: a
   #budget-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #budget-rem { flex-shrink: 0; white-space: nowrap; }
   .msg { grid-template-columns: minmax(0, 1fr); }
-  .msg .who { flex-direction: row; align-items: baseline; border-right: none; border-bottom: var(--hair); padding: 6px 12px; }
+  .msg .who { flex-direction: row; flex-wrap: wrap; align-items: baseline; border-right: none; border-bottom: var(--hair); padding: 6px 12px; }
   #attach-text { padding: 0 12px; }
   #attach { min-width: var(--target-min); padding: 0 12px; }
   #send { min-width: var(--target-min); padding: 0 14px; }
