@@ -659,6 +659,120 @@ static void test_chat_vectors() {
   }
 }
 
+static void test_chat_leading_system_turns() {
+  const std::string kEffort =
+      "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+
+  // 1. Single-system prompt in thinking and chat modes (add_generation_prompt true and false)
+  {
+    json::Value msgs;
+    CHECK(json::parse(R"([{"role":"system","content":"You are concise."}])", msgs));
+    std::string out;
+
+    // thinking mode, add_generation_prompt=true (default)
+    chat::Options o;
+    CHECK(chat::format(msgs, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>" + kEffort + "You are concise.<｜Assistant｜><think>");
+
+    // thinking mode, add_generation_prompt=false
+    o.add_generation_prompt = false;
+    CHECK(chat::format(msgs, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>" + kEffort + "You are concise.");
+
+    // chat mode, add_generation_prompt=true
+    o = chat::Options();
+    o.thinking_mode = "chat";
+    CHECK(chat::format(msgs, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>You are concise.<｜Assistant｜></think>");
+
+    // chat mode, add_generation_prompt=false
+    o.add_generation_prompt = false;
+    CHECK(chat::format(msgs, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>You are concise.");
+  }
+
+  // 2. system + assistant histories (with and without wo_eos and drop_thinking, thinking and chat modes)
+  {
+    json::Value msgs_eos;
+    CHECK(json::parse(
+        R"([{"role":"system","content":"sys"},{"role":"assistant","reasoning_content":"r0","content":"a0"}])",
+        msgs_eos));
+    json::Value msgs_wo_eos;
+    CHECK(json::parse(
+        R"([{"role":"system","content":"sys"},{"role":"assistant","reasoning_content":"r0","content":"a0","wo_eos":true}])",
+        msgs_wo_eos));
+    std::string out;
+
+    // thinking mode, drop_thinking=true (leading system is last user-like turn -> keep assistant reasoning)
+    chat::Options o;
+    o.add_generation_prompt = false;
+    CHECK(chat::format(msgs_eos, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>" + kEffort +
+                     "sys<｜Assistant｜><think>r0</think>a0<｜end▁of▁sentence｜>");
+
+    CHECK(chat::format(msgs_wo_eos, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>" + kEffort + "sys<｜Assistant｜><think>r0</think>a0");
+
+    // thinking mode, drop_thinking=false
+    o.drop_thinking = false;
+    CHECK(chat::format(msgs_eos, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>" + kEffort +
+                     "sys<｜Assistant｜><think>r0</think>a0<｜end▁of▁sentence｜>");
+
+    CHECK(chat::format(msgs_wo_eos, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>" + kEffort + "sys<｜Assistant｜><think>r0</think>a0");
+
+    // chat mode
+    o = chat::Options();
+    o.thinking_mode = "chat";
+    o.add_generation_prompt = false;
+    CHECK(chat::format(msgs_eos, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>sys<｜Assistant｜></think>a0<｜end▁of▁sentence｜>");
+
+    CHECK(chat::format(msgs_wo_eos, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>sys<｜Assistant｜></think>a0");
+  }
+
+  // 3. system + assistant + user histories (drop_thinking true vs false)
+  {
+    json::Value msgs;
+    CHECK(json::parse(
+        R"([{"role":"system","content":"sys"},{"role":"assistant","reasoning_content":"r0","content":"a0"},{"role":"user","content":"u1"}])",
+        msgs));
+    std::string out;
+
+    // drop_thinking=true: earlier assistant reasoning dropped and system transition uses </think>
+    chat::Options o;
+    CHECK(chat::format(msgs, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>" + kEffort +
+                     "sys<｜Assistant｜></think>a0<｜end▁of▁sentence｜><｜User｜>u1<｜Assistant｜><think>");
+
+    // drop_thinking=false: earlier assistant reasoning preserved and system transition uses <think>
+    o.drop_thinking = false;
+    CHECK(chat::format(msgs, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>" + kEffort +
+                     "sys<｜Assistant｜><think>r0</think>a0<｜end▁of▁sentence｜><｜User｜>u1<｜Assistant｜><think>");
+  }
+
+  // 4. Leading system followed by latest_reminder or another system message stays silent at index 0
+  {
+    json::Value msgs_rem;
+    CHECK(json::parse(
+        R"([{"role":"system","content":"sys"},{"role":"latest_reminder","content":"rem"},{"role":"user","content":"u"}])",
+        msgs_rem));
+    chat::Options o;
+    o.thinking_mode = "chat";
+    std::string out;
+    CHECK(chat::format(msgs_rem, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>sys<｜latest_reminder｜>rem<｜User｜>u<｜Assistant｜></think>");
+
+    json::Value msgs_multi_sys;
+    CHECK(json::parse(R"([{"role":"system","content":"s0"},{"role":"system","content":"s1"}])", msgs_multi_sys));
+    CHECK(chat::format(msgs_multi_sys, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>s0<｜System｜>s1<｜Assistant｜></think>");
+  }
+}
+
 static void test_chat_misc() {
   json::Value msgs;
   json::parse(R"([{"role":"user","content":"hi"},{"role":"assistant","content":"yo","reasoning_content":"r1"},
@@ -3098,7 +3212,7 @@ static void test_synthetic_bpe_and_cache(const tok::Tokenizer& tk) {
     CHECK(std::find(ids_false_1.begin(), ids_false_1.end(), id_ud_mid) != ids_false_1.end());
     CHECK(std::find(ids_false_1.begin(), ids_false_1.end(), id_ud_bc) != ids_false_1.end());
 
-    // Repeat 25x so occ.size() > 64 (exercises std::set sorted-interval path) and verify identical per-copy IDs.
+    // Repeat 25x so occ.size() > 64 (exercises Fenwick-tree sorted-interval path) and verify identical per-copy IDs.
     std::string pat_many;
     std::vector<int32_t> want_true_many, want_false_many;
     const std::string sep = "\n";
@@ -3113,6 +3227,69 @@ static void test_synthetic_bpe_and_cache(const tok::Tokenizer& tk) {
     }
     CHECK(overlap_tk.encode(pat_many, true, false) == want_true_many);
     CHECK(overlap_tk.encode(pat_many, false, false) == want_false_many);
+
+    // Touching endpoints ([a,b) followed immediately by [b,c)) and chained overlaps above 64 matches.
+    const std::string touch = "<|abcd|><|abcd|>abbc|abcd|<|abcd|>cd|><|ab";
+    auto touch_true_1 = overlap_tk.encode(touch, true, false);
+    auto touch_false_1 = overlap_tk.encode(touch, false, false);
+    std::string touch_many;
+    std::vector<int32_t> want_touch_true, want_touch_false;
+    for (int r = 0; r < 20; r++) {
+      touch_many += touch;
+      touch_many += sep;
+      want_touch_true.insert(want_touch_true.end(), touch_true_1.begin(), touch_true_1.end());
+      want_touch_true.insert(want_touch_true.end(), sep_ids.begin(), sep_ids.end());
+      want_touch_false.insert(want_touch_false.end(), touch_false_1.begin(), touch_false_1.end());
+      want_touch_false.insert(want_touch_false.end(), sep_ids.begin(), sep_ids.end());
+    }
+    CHECK(overlap_tk.encode(touch_many, true, false) == want_touch_true);
+    CHECK(overlap_tk.encode(touch_many, false, false) == want_touch_false);
+  }
+
+  // CJK/kana non-letter Unicode categories (UC_M, UC_S, UC_P, UC_OTHER) preserve exact pretokenize splits and IDs.
+  {
+    // U+304B (か, L) + U+3099 (combining voiced mark, M) -> grouped by P.LM
+    // U+309B (゛, S) + U+30A0 (゠, P) + U+30FB (・, P) -> grouped by P.PS
+    // U+3040 (unassigned, OTHER) + U+304B (か, L) -> grouped by P.X + P.LM
+    // U+3040 (OTHER) before U+30FB (P) -> emitted separately
+    const std::string kana_mix =
+        "abc1234"
+        "\xE3\x81\x8B\xE3\x82\x99"          // か + U+3099 (L + M)
+        "\xE3\x82\x9B\xE3\x82\xA0\xE3\x83\xBB"  // U+309B + U+30A0 + U+30FB (S + P + P)
+        "\xE3\x81\x80\xE3\x81\x8B"          // U+3040 + か (OTHER + L)
+        "\xE3\x81\x80\xE3\x83\xBB"          // U+3040 + ・ (OTHER then P)
+        "xyz";
+    auto kp = tk.pretokenize(kana_mix);
+    const std::vector<std::string> want_kp = {
+        "abc",
+        "123",
+        "4",
+        "\xE3\x81\x8B\xE3\x82\x99",
+        "\xE3\x82\x9B\xE3\x82\xA0\xE3\x83\xBB",
+        "\xE3\x81\x80\xE3\x81\x8B",
+        "\xE3\x81\x80",
+        "\xE3\x83\xBB",
+        "xyz",
+    };
+    CHECK(kp == want_kp);
+    auto k_ids = tk.encode(kana_mix, true, false);
+    CHECK(tk.decode(k_ids) == kana_mix);
+
+    // Repeat > 512 bytes (with and without invalid UTF-8) to verify cached and uncached equivalence.
+    std::string kana_long;
+    std::vector<int32_t> want_kana_long;
+    auto nl_ids = tk.encode("\n", true, false);
+    for (int r = 0; r < 20; r++) {
+      kana_long += kana_mix;
+      kana_long += "\n";
+      want_kana_long.insert(want_kana_long.end(), k_ids.begin(), k_ids.end());
+      want_kana_long.insert(want_kana_long.end(), nl_ids.begin(), nl_ids.end());
+    }
+    CHECK(kana_long.size() >= 512);
+    CHECK(tk.encode(kana_long, true, false) == want_kana_long);
+    std::string kana_inv = kana_mix + std::string("\xff\xfe", 2) + kana_mix;
+    auto kana_inv_ids = tk.encode(kana_inv, true, false);
+    CHECK(tk.decode(kana_inv_ids) == kana_mix + "\xEF\xBF\xBD\xEF\xBF\xBD" + kana_mix);
   }
 
   // Invalid UTF-8 and CJK text below and above 512 bytes, mixed with special tokens.
@@ -3269,6 +3446,71 @@ static void test_tokenizer_multithreaded_and_alloc(const tok::Tokenizer& tk) {
   }
   g_track_allocs = false;
   CHECK(g_alloc_bytes / kAllocIters <= 1024);
+
+  // 3) Allocation regression check on repeated 200 KB encodes (diverse text and >64 special tokens).
+  {
+    std::string prompt200k;
+    prompt200k.reserve(205000);
+    uint32_t rng = 0x12345678u;
+    auto next_rng = [&]() {
+      rng ^= rng << 13;
+      rng ^= rng >> 17;
+      rng ^= rng << 5;
+      return rng;
+    };
+    for (int i = 0; prompt200k.size() < 200000; i++) {
+      uint32_t r = next_rng();
+      prompt200k.push_back(' ');
+      int wlen = 3 + (int)(r % 7);
+      for (int k = 0; k < wlen; k++) prompt200k.push_back((char)('a' + ((r >> (k * 3)) % 26)));
+      if ((i & 7) == 0) prompt200k += " 12345";
+      if ((i & 15) == 0) prompt200k += " 你好世界日本語テスト";
+      if ((i % 120) == 0) prompt200k += "<｜User｜><think>aaaaaaaa</think>";
+    }
+
+    std::vector<int32_t> out200k;
+    out200k.reserve(prompt200k.size());
+    // Warm up thread-local scratch buffers and flat piece cache.
+    for (int i = 0; i < 3; i++) {
+      out200k.clear();
+      tk.encode_append(prompt200k, out200k, true);
+    }
+    const auto want200k = out200k;
+    CHECK(tk.decode(want200k) == prompt200k);
+
+    constexpr int k200kIters = 8;
+    g_alloc_calls = 0;
+    g_alloc_bytes = 0;
+    g_track_allocs = true;
+    for (int i = 0; i < k200kIters; i++) {
+      out200k.clear();
+      tk.encode_append(prompt200k, out200k, true);
+    }
+    g_track_allocs = false;
+    CHECK_EQ(g_alloc_calls, (uint64_t)0);
+    CHECK_EQ(g_alloc_bytes, (uint64_t)0);
+    CHECK(out200k == want200k);
+
+    // Multi-MB input shrinks oversized scratch buffers, and subsequent warm 41 B probes still do 0 allocs.
+    std::string huge1m(1100000, 'a');
+    out200k.clear();
+    tk.encode_append(huge1m, out200k, false);
+    CHECK(tk.decode(out200k) == huge1m);
+    for (int i = 0; i < 4; i++) {
+      out.clear();
+      tk.encode_append(probe41, out, false);
+    }
+    g_alloc_calls = 0;
+    g_alloc_bytes = 0;
+    g_track_allocs = true;
+    for (int i = 0; i < 100; i++) {
+      out.clear();
+      tk.encode_append(probe41, out, false);
+    }
+    g_track_allocs = false;
+    CHECK_EQ(g_alloc_calls, (uint64_t)0);
+    CHECK_EQ(g_alloc_bytes, (uint64_t)0);
+  }
 }
 
 class SyntheticBackend : public server::Backend {
@@ -3816,6 +4058,7 @@ static void test_tokenizer_token_table_and_merges() {
 int main() {
   test_json();
   test_chat_vectors();
+  test_chat_leading_system_turns();
   test_chat_misc();
   test_chat_move_and_alloc();
   test_chat_image_and_sort_hardening();
