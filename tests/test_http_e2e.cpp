@@ -2949,6 +2949,72 @@ void test_completions_validation(const tok::Tokenizer& tk) {
     CHECK_EQ(fin1, std::string("stop"));
   }
 
+  // Batched streaming with stream_options.include_usage emits one trailing aggregate usage chunk
+  {
+    int idx_counter = 0;
+    be.custom_gen = [&](const std::vector<int32_t>&, const server::GenParams&,
+                        const std::function<bool(int32_t)>& emit) -> server::Finish {
+      const std::string rep = (idx_counter++ == 0) ? "first" : "second";
+      for (int32_t t : tk.encode(rep, true, false)) {
+        if (!emit(t)) return server::Finish::Cancelled;
+      }
+      emit(tk.eos());
+      return server::Finish::Stop;
+    };
+    Resp r = http_req(port, "POST", "/v1/completions",
+                      R"({"prompt":["p0","p1"],"stream":true,"stream_options":{"include_usage":true}})");
+    CHECK_EQ(r.status, 200);
+    CHECK(lower_copy(r.headers).find("text/event-stream") != std::string::npos);
+    bool done = false;
+    auto ev = parse_sse(r.body, &done);
+    CHECK(done);
+    CHECK(ev.size() >= 3);
+    int usage_chunks = 0;
+    for (size_t i = 0; i < ev.size(); ++i) {
+      if (ev[i]["usage"].is_null()) {
+        CHECK_EQ(ev[i]["choices"].size(), (size_t)1);
+        CHECK(ev[i]["choices"][0]["index"].as_int(-1) == 0 || ev[i]["choices"][0]["index"].as_int(-1) == 1);
+      } else {
+        usage_chunks++;
+        CHECK(i + 1 == ev.size());
+        CHECK(ev[i]["choices"].is_array() && ev[i]["choices"].size() == 0);
+      }
+    }
+    CHECK_EQ(usage_chunks, 1);
+    const json::Value& usage_ev = ev.back();
+    CHECK_EQ(usage_ev["object"].str(), std::string("text_completion"));
+    CHECK_EQ(usage_ev["id"].str(), ev.front()["id"].str());
+    const int exp_prompt_toks = (int)(tk.encode("p0", true, false).size() + tk.encode("p1", true, false).size());
+    const int exp_comp_toks =
+        (int)(tk.encode("first", true, false).size() + tk.encode("second", true, false).size());
+    CHECK_EQ(usage_ev["usage"]["prompt_tokens"].as_int(), exp_prompt_toks);
+    CHECK_EQ(usage_ev["usage"]["completion_tokens"].as_int(), exp_comp_toks);
+    CHECK_EQ(usage_ev["usage"]["total_tokens"].as_int(), exp_prompt_toks + exp_comp_toks);
+    const size_t usage_pos = r.body.find("\"usage\"");
+    const size_t done_pos = r.body.find("data: [DONE]");
+    CHECK(usage_pos != std::string::npos && done_pos != std::string::npos && usage_pos < done_pos);
+    be.set_reply_text("completed text");
+  }
+
+  // Invalid stream_options with batched prompts rejects upfront (400, no backend/SSE)
+  {
+    const int calls_before = be.call_count;
+    for (const char* req_body : {
+             R"({"prompt":["p0","p1"],"stream_options":{"include_usage":true}})",
+             R"({"prompt":["p0","p1"],"stream":false,"stream_options":{"include_usage":true}})",
+             R"({"prompt":["p0","p1"],"stream":true,"stream_options":"bad"})",
+             R"({"prompt":["p0","p1"],"stream":true,"stream_options":{"include_usage":"yes"}})",
+             R"({"prompt":[[67],[68]],"stream":"true"})",
+             R"({"prompt":[[67],[68]],"stream_options":{"include_usage":true}})",
+         }) {
+      Resp r = http_req(port, "POST", "/v1/completions", req_body);
+      CHECK_EQ(r.status, 400);
+      CHECK(lower_copy(r.headers).find("application/json") != std::string::npos);
+      CHECK(lower_copy(r.headers).find("text/event-stream") == std::string::npos);
+    }
+    CHECK_EQ(be.call_count, calls_before);
+  }
+
   // Mid-batch Finish::Error aborts remaining prompts immediately (non-streaming and streaming)
   {
     int calls = 0;

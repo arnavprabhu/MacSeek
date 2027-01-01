@@ -3247,15 +3247,15 @@ bool Server::handle_completion(int fd, const HttpRequest& rq, bool& keep_alive, 
         return send_response(fd, 400, error_json("prompt array elements must all be strings"),
                              keep_alive, cors_hdrs, wto);
       }
-    }
-    prompts.reserve(pr.size());
-    for (const Value& item : pr.arr()) {
       if (item.str().size() > max_prompt) {
         return send_response(fd, 413,
                              error_json("prompt too large (" + std::to_string(item.str().size()) +
                                         " bytes > max " + std::to_string(max_prompt) + ")"),
                              keep_alive, cors_hdrs, wto);
       }
+    }
+    prompts.reserve(pr.size());
+    for (const Value& item : pr.arr()) {
       prompts.push_back(tok_.encode(item.str(), true, false));
     }
   } else if (pr.is_array() && !pr.arr().empty() && pr[0].is_array()) {
