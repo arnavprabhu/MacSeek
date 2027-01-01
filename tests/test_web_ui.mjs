@@ -5585,11 +5585,16 @@ test("mobile dock caps #input autosize, condenses #budget-bar, and preserves des
   assert.ok(Number(trackEl.getAttribute("aria-valuenow")) > 0, "#budget-track aria-valuenow must remain updated on mobile");
   assert.ok(trackEl.getAttribute("aria-valuetext").includes("REMAINING"), "#budget-track aria-valuetext must preserve full accessible text on mobile");
 
-  // Verify mobile dock CSS structure & fallback rules in web/index.html.
+  // Verify universal & mobile dock CSS structure & fallback rules in web/index.html.
   const html = fs.readFileSync(HTML_PATH, "utf8");
   assert.ok(html.includes('<div class="dock-aux">'), "Auxiliary dock panels must be wrapped in .dock-aux");
+  assert.ok(html.includes("max-height: 48vh; max-height: 48dvh;"), "Base .dock must cap vertical height with dvh and vh fallback");
+  assert.ok(html.includes("overflow-y: auto; overscroll-behavior: contain;"), "Base .dock and .dock-aux must scroll internally with overscroll containment");
+  assert.ok(html.includes("max-height: 22vh; max-height: 22dvh;"), "Base .dock-aux must bound its scrollable height");
+  assert.ok(html.includes("max-height: min(24vh, 12rem); max-height: min(24dvh, 12rem);"), "Base #input must bound max-height with dvh and rem");
   assert.ok(html.includes("max-height: 42dvh"), "Mobile .dock must cap vertical height");
-  assert.ok(html.includes("grid-template-rows: auto minmax(200px, 1fr) auto;"), "Mobile .chat must reserve minmax(200px, 1fr) for #log");
+  assert.ok(html.includes("grid-template-rows: auto minmax(min(200px, 32dvh), 1fr) auto;"), "Mobile .chat must use viewport-proportional transcript floor");
+  assert.ok(html.includes("max-height: min(22vh, 6rem); max-height: min(22dvh, 6rem);"), "Mobile #input must bound max-height with dvh and rem");
   assert.ok(html.includes(".tile-box { width: 100%; height: 56px; }"), "Mobile .tile-box must shrink to 56px height alongside .tile-rm");
   assert.ok(html.includes(".tile-thumb { width: 56px; height: 100%; }"), "Mobile .tile-thumb must stay 56px wide without .tile-rm overlap");
   assert.ok(html.includes("@media (max-width: 640px)"), "Narrow mobile breakpoint must hide .text-att-drop-hint");
@@ -5805,5 +5810,30 @@ test("clicking #api-curl forces fresh serialization when dirty even if hidden (m
   assert.equal(h.copied.length, 1);
   assert.equal(h.copied[0], curlEl.dataset.copy);
   assert.ok(h.copied[0].includes("Mobile start"));
+});
+
+test("@media (prefers-reduced-motion: reduce) uses var(--mute) for .progress.indet i and forced-colors matches specificity", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+
+  const rmMatch = styleBlock.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(rmMatch, "Expected @media (prefers-reduced-motion: reduce) block in web/index.html");
+  const rmBlock = rmMatch[1];
+
+  const indetRule = rmBlock.match(/\.progress\.indet\s+i\s*\{([^}]*background:[^}]*)\}/);
+  assert.ok(indetRule, "Expected .progress.indet i background rule inside @media (prefers-reduced-motion: reduce)");
+  assert.match(indetRule[1], /left:\s*0;/);
+  assert.match(indetRule[1], /width:\s*100%;/);
+  assert.match(indetRule[1], /background:\s*var\(--mute\);/);
+  assert.doesNotMatch(rmBlock, /\.progress\.indet\s+i\s*\{[^}]*opacity:/, "Must not dim .progress.indet i via opacity");
+
+  const fcStart = styleBlock.indexOf("@media (forced-colors: active)");
+  assert.notEqual(fcStart, -1, "Expected @media (forced-colors: active) block in web/index.html");
+  const fcBlock = styleBlock.slice(fcStart);
+  assert.match(
+    fcBlock,
+    /\.progress\s+i\s*,\s*\.progress\.indet\s+i\s*,[\s\S]*?\{\s*forced-color-adjust:\s*none;\s*background:\s*Highlight;\s*\}/,
+    "Expected .progress.indet i in forced-colors Highlight rule to match (0,2,1) specificity",
+  );
 });
 
