@@ -222,6 +222,24 @@ void test_env_flag() {
   }
   unsetenv("MACSEEK_SPEC_RESET_TIER_ON_SYNC");
 
+  // Default (unset) is 0 (opt-in); explicit 1 enables; explicit 0 disables.
+  unsetenv("MACSEEK_SPEC_EXTRAP_COST");
+  {
+    SpecDrafter d;
+    CHECK(d.extrap_cost_enabled() == false);
+  }
+  setenv("MACSEEK_SPEC_EXTRAP_COST", "1", 1);
+  {
+    SpecDrafter d;
+    CHECK(d.extrap_cost_enabled() == true);
+  }
+  setenv("MACSEEK_SPEC_EXTRAP_COST", "0", 1);
+  {
+    SpecDrafter d;
+    CHECK(d.extrap_cost_enabled() == false);
+  }
+  unsetenv("MACSEEK_SPEC_EXTRAP_COST");
+
   unsetenv("MACSEEK_SPEC_T1_SPLIT_CAL");
   {
     SpecDrafter::Options o;
@@ -658,6 +676,84 @@ void test_multiturn_prose_to_structured_recovery() {
   }
 }
 
+void test_partial_hit_attribution_and_continuous_acceptance() {
+  // 1) Partial-hit EMA attribution: for k=6, keep=5 (4/5 drafts accepted), blended EMA routes 80% of weight
+  // to cost_hit_[6] and only 20% to cost_miss_[6], whereas legacy extrap_cost=0 dumps 100% into cost_miss_[6].
+  {
+    SpecDrafter::Options opt_new;
+    opt_new.extrap_cost = 1;
+    opt_new.norm_curve = 0;
+    SpecDrafter d_new(opt_new, nullptr);
+
+    SpecDrafter::Options opt_leg;
+    opt_leg.extrap_cost = 0;
+    opt_leg.norm_curve = 0;
+    SpecDrafter d_leg(opt_leg, nullptr);
+
+    const float init_hit = d_new.cost_ms(6);
+    const float init_miss = d_new.cost_miss_ms(6);
+    CHECK(std::fabs(init_hit - d_leg.cost_ms(6)) < 1e-6f);
+    CHECK(std::fabs(init_miss - d_leg.cost_miss_ms(6)) < 1e-6f);
+
+    // High-acceptance partial hit (keep=5 of k=6) at 150 ms:
+    d_new.record_step(6, 5, 150.0, 1);
+    d_leg.record_step(6, 5, 150.0, 1);
+    // Legacy dumps full 0.12 EMA into cost_miss_[6] and leaves cost_hit_[6] untouched.
+    CHECK(d_leg.cost_ms(6) == init_hit);
+    CHECK(d_leg.cost_miss_ms(6) > d_new.cost_miss_ms(6));
+    // Blended updates both proportionally: w_hit = 0.8 (a_hit = 0.096), w_miss = 0.2 (a_miss = 0.024).
+    CHECK(std::fabs(d_new.cost_ms(6) - (init_hit * (1.0f - 0.096f) + 150.0f * 0.096f)) < 1e-3f);
+    CHECK(std::fabs(d_new.cost_miss_ms(6) - (init_miss * (1.0f - 0.024f) + 150.0f * 0.024f)) < 1e-3f);
+
+    // Full hit (keep == k): cost_miss_[6] untouched, cost_hit_[6] updated with full 0.12 EMA.
+    const float before_full_hit_h = d_new.cost_ms(6);
+    const float before_full_hit_m = d_new.cost_miss_ms(6);
+    d_new.record_step(6, 6, 95.0, 1);
+    CHECK(d_new.cost_miss_ms(6) == before_full_hit_m);
+    CHECK(std::fabs(d_new.cost_ms(6) - (before_full_hit_h * 0.88f + 95.0f * 0.12f)) < 1e-3f);
+
+    // Full miss (keep == 1): cost_hit_[6] untouched, cost_miss_[6] updated with full 0.12 EMA.
+    const float before_full_miss_h = d_new.cost_ms(6);
+    const float before_full_miss_m = d_new.cost_miss_ms(6);
+    d_new.record_step(6, 1, 140.0, 1);
+    CHECK(d_new.cost_ms(6) == before_full_miss_h);
+    CHECK(std::fabs(d_new.cost_miss_ms(6) - (before_full_miss_m * 0.88f + 140.0f * 0.12f)) < 1e-3f);
+  }
+
+  // 2) Continuous acceptance pricing vs binary reach on a length-6 suffix match with hit/miss spread:
+  // With L=6 (p1=0.95, decay=0.99), reach drops to ~0.61 by k=8 while acc_frac=(e_toks-1)/(k-1) stays ~0.78,
+  // so extrap_cost=1 prices partial hits fairly and selects a longer k than legacy binary reach.
+  {
+    auto run_suffix_l6 = [](int extrap_cost) -> int {
+      SpecDrafter::Options opt;
+      opt.extrap_cost = extrap_cost;
+      opt.norm_curve = 0;
+      SpecDrafter d(opt, nullptr);
+      // Warm K=1 at 39 ms; converge k=2..8 directly to identical hit/miss curves so only e_cost pricing differs.
+      for (int i = 0; i < 6; i++) d.record_step(1, 1, 39.0, 0);
+      for (int k = 2; k <= 8; k++) {
+        for (int i = 0; i < 40; i++) {
+          d.record_step(k, k, 39.0 + 12.0 * (k - 1), 0);
+          d.record_step(k, 1, 39.0 + 16.0 * (k - 1), 0);
+        }
+      }
+      // Single L=6 suffix match (len_prior=0.95, decay=0.99) -> high-confidence 8-token candidate.
+      std::vector<int32_t> pat;
+      for (int i = 0; i < 16; i++) pat.push_back(7000 + i);
+      d.observe(pat.data(), (int)pat.size(), false);
+      d.mark_prompt_end();
+      d.observe_one(9999, true, 2.0f);
+      for (int i = 0; i < 6; i++) d.observe_one(pat[i], true, 2.0f);
+      int32_t out[8] = {};
+      int tier = 0;
+      return d.propose(pat[5], out, tier);
+    };
+    int k_cont = run_suffix_l6(1);
+    int k_bin = run_suffix_l6(0);
+    CHECK(k_cont > k_bin);
+  }
+}
+
 void test_t1_bucket_isolation_and_sync_reset() {
   // Construct history with two distinct Tier 1 contexts:
   //   S4 (L==4): [3001, 3002, 3003, 3004] -> [3010..3016]
@@ -1017,6 +1113,7 @@ int main() {
   test_prompt_replays();
   test_sync_prompt_resets_tier_preserves_costs();
   test_multiturn_prose_to_structured_recovery();
+  test_partial_hit_attribution_and_continuous_acceptance();
   test_t1_bucket_isolation_and_sync_reset();
   test_t1_conditional_tail_synthetic();
   test_t1_split_cal_replays();
