@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -529,6 +530,67 @@ void test_read_gguf_metadata() {
     CHECK(!err.empty(), "huge arr read should set err");
   }
 }
+
+void test_float_to_i64_bounds() {
+  auto tf = TempFile::named("float_i64_bounds.gguf");
+  GgufBuf g;
+  const double d_nan = std::numeric_limits<double>::quiet_NaN();
+  const double d_pinf = std::numeric_limits<double>::infinity();
+  const double d_ninf = -std::numeric_limits<double>::infinity();
+  const double d_2p63 = 9223372036854775808.0;   // 0x1p63 == (double)INT64_MAX (out of range!)
+  const double d_n2p63 = -9223372036854775808.0; // -0x1p63 == INT64_MIN (in range!)
+  const float f_nan = std::numeric_limits<float>::quiet_NaN();
+  const float f_2p63 = 9223372036854775808.0f;
+
+  g.header(3, /*nt=*/0, /*nkv=*/15);
+  // Scalar F64 / F32 values
+  g.kv_key("f64.ok_pos", ms::KvType::F64); g.put<double>(42.75);
+  g.kv_key("f64.ok_min", ms::KvType::F64); g.put<double>(d_n2p63);
+  g.kv_key("f64.nan", ms::KvType::F64); g.put<double>(d_nan);
+  g.kv_key("f64.pinf", ms::KvType::F64); g.put<double>(d_pinf);
+  g.kv_key("f64.ninf", ms::KvType::F64); g.put<double>(d_ninf);
+  g.kv_key("f64.2p63", ms::KvType::F64); g.put<double>(d_2p63);
+  g.kv_key("f64.big_pos", ms::KvType::F64); g.put<double>(1e20);
+  g.kv_key("f64.big_neg", ms::KvType::F64); g.put<double>(-1e20);
+  g.kv_key("f32.nan", ms::KvType::F32); g.put<float>(f_nan);
+  g.kv_key("f32.2p63", ms::KvType::F32); g.put<float>(f_2p63);
+
+  // Array F64 values
+  auto put_f64_arr = [&](const std::string& key, const std::vector<double>& vals) {
+    g.kv_key(key, ms::KvType::ARR);
+    g.put<uint32_t>((uint32_t)ms::KvType::F64);
+    g.put<uint64_t>(vals.size());
+    for (double v : vals) g.put<double>(v);
+  };
+  put_f64_arr("arr.ok", {d_n2p63, -7.0, 0.0, 123.5});
+  put_f64_arr("arr.nan", {1.0, d_nan, 2.0});
+  put_f64_arr("arr.pinf", {1.0, d_pinf});
+  put_f64_arr("arr.2p63", {1.0, d_2p63});
+  put_f64_arr("arr.oob_neg", {1.0, -1e20});
+
+  CHECK(g.write(tf.path), "write float_i64_bounds");
+  ms::Gguf gguf(std::vector<std::string>{tf.path});
+
+  constexpr int64_t kDef = -999;
+  CHECK(gguf.get_i64("f64.ok_pos", kDef) == 42, "f64.ok_pos");
+  CHECK(gguf.get_i64("f64.ok_min", kDef) == std::numeric_limits<int64_t>::min(), "f64.ok_min");
+  CHECK(gguf.get_i64("f64.nan", kDef) == kDef, "f64.nan returns default");
+  CHECK(gguf.get_i64("f64.pinf", kDef) == kDef, "f64.pinf returns default");
+  CHECK(gguf.get_i64("f64.ninf", kDef) == kDef, "f64.ninf returns default");
+  CHECK(gguf.get_i64("f64.2p63", kDef) == kDef, "f64.2p63 returns default");
+  CHECK(gguf.get_i64("f64.big_pos", kDef) == kDef, "f64.big_pos returns default");
+  CHECK(gguf.get_i64("f64.big_neg", kDef) == kDef, "f64.big_neg returns default");
+  CHECK(gguf.get_i64("f32.nan", kDef) == kDef, "f32.nan returns default");
+  CHECK(gguf.get_i64("f32.2p63", kDef) == kDef, "f32.2p63 returns default");
+
+  auto ok_arr = gguf.get_arr_i64("arr.ok");
+  CHECK(ok_arr.size() == 4 && ok_arr[0] == std::numeric_limits<int64_t>::min() && ok_arr[1] == -7 &&
+        ok_arr[2] == 0 && ok_arr[3] == 123, "arr.ok");
+  CHECK(gguf.get_arr_i64("arr.nan").empty(), "arr.nan returns empty");
+  CHECK(gguf.get_arr_i64("arr.pinf").empty(), "arr.pinf returns empty");
+  CHECK(gguf.get_arr_i64("arr.2p63").empty(), "arr.2p63 returns empty");
+  CHECK(gguf.get_arr_i64("arr.oob_neg").empty(), "arr.oob_neg returns empty");
+}
 }  // namespace
 
 int main() {
@@ -542,6 +604,7 @@ int main() {
 
   test_malformed_and_bounds();
   test_read_gguf_metadata();
+  test_float_to_i64_bounds();
 
   std::string path = ms::Gguf::default_model_path();
   if (!ms::Gguf::exists(path)) {
