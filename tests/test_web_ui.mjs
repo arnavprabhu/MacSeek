@@ -530,6 +530,9 @@ function createHarness(initialMsgs = [], opts = {}) {
       if (sel === "#seg-format button") {
         return segFormatBtns;
       }
+      if (sel === "button.api") {
+        return [byId.get("api-base"), byId.get("api-curl")];
+      }
       return [];
     },
     addEventListener: (type, fn) => {
@@ -650,7 +653,7 @@ function createHarness(initialMsgs = [], opts = {}) {
   const html = fs.readFileSync(HTML_PATH, "utf8");
   const script = extractScript(html);
   // Expose internal state helpers for testing without modifying web/index.html.
-  const instrumented = `${script}\n;const __initPropsInFlight = propsInFlight; globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeMeta, sanitizeNodeData, buildCleanTreeData, serializeTree, invalidateNodeBytes, stripAttachmentTextFromTreeData, deleteSubtree, markPathToRoot, buildBody, updateCurl, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getServerProps: () => serverProps, getServerReachability: () => serverReachability, currentModel, isVisionLoaded, clearInitProps: () => { if (propsInFlight === __initPropsInFlight) { propsInFlight = null; propsSeq++; } }, applyVisionProps, getBudgetState: () => budgetState, computeDraftKey, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, renderFields, getBusy: () => busy, setBusy, findNextUserTurnIndex, trimOldestTurn, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback, exportTranscript, exportMarkdown, formatTranscriptMarkdown, parseAndValidateImportedTree, importTranscriptFile };`;
+  const instrumented = `${script}\n;const __initPropsInFlight = propsInFlight; globalThis.__test = { getMsgs: () => getActivePath(), setMsgs: (m) => { tree = loadTree(m).tree; }, getTree: () => tree, addNode, loadTree, sanitizeMeta, sanitizeNodeData, buildCleanTreeData, serializeTree, invalidateNodeBytes, stripAttachmentTextFromTreeData, deleteSubtree, markPathToRoot, buildBody, updateCurl, scheduleCurlUpdate, isCurlVisible, getCurlDirty: () => curlDirty, getCurlTimer: () => curlTimer, setSettingsOpen, findInlineEditor, getStaged: () => staged, setStaged: (s) => { staged = s; }, getAttachments: () => attachments, setServerProps: (p) => { serverProps = p; }, getServerProps: () => serverProps, getServerReachability: () => serverReachability, currentModel, isVisionLoaded, clearInitProps: () => { if (propsInFlight === __initPropsInFlight) { propsInFlight = null; propsSeq++; } }, applyVisionProps, getBudgetState: () => budgetState, computeDraftKey, addTextFiles, addImageFiles, isImageFile, resolveAllowedImageMime, normalizeImageDataUrl, validateStagedForSend, scheduleBudget, runBudget, renderBudget, autosize, renderToolsStatus, updateSchemaUI, toolCallsHtml, isOverflow, serializeUserMessage, getVisionEnabled: () => visionEnabled, getVisionLimits: () => visionLimits, getStorageState: () => storageState, getPersistQueue: () => persistQueue, save, prefs, renderFields, getBusy: () => busy, setBusy, findNextUserTurnIndex, trimOldestTurn, toolDrafts, md, esc, metaHtml, errHtml, render, renderSoon, renderTray, openZoom, closeZoom, setSidebarTab, loadProps, refreshStats, safeImageUrl, patchActiveMessage, finalizeActiveMessage, appendMessage, generate, apiFetch, restoreFocus, clearTextNotice, setAttachError, renderStorageBar, enterStorageFallback, exportTranscript, exportMarkdown, formatTranscriptMarkdown, parseAndValidateImportedTree, importTranscriptFile };`;
   vm.runInContext(instrumented, context);
 
   return {
@@ -1122,66 +1125,104 @@ test("API key input sends Bearer auth header across /props, /v1/stats, /v1/model
   }
 });
 
-test("memory pressure banner ignores pre-existing OS swap and triggers only on pressure or swap growth", async () => {
+test("memory pressure banner trusts backend pressure flag and formats pressure_reasons with adaptive binary units", async () => {
   const h = createHarness();
+  const MIB = 1048576;
   const GIB = 1073741824;
   const alertEl = h.byId.get("e-pressure");
 
+  const setStats = (memory) => {
+    h.setFetch(async () => ({
+      ok: true,
+      json: async () => ({
+        phase: "decode",
+        decode_tok_s: 12.5,
+        model: "deepseek-v4.1-flash",
+        context_used: 512,
+        context_max: 200000,
+        requests: 2,
+        last: {},
+        memory: {
+          total: 64 * GIB,
+          available: 14 * GIB,
+          wired: 40 * GIB,
+          compressed: 2 * GIB,
+          swap_used: 2 * GIB,
+          swap_total: 4 * GIB,
+          self_footprint: 44 * GIB,
+          ...memory,
+        },
+      }),
+    }));
+  };
+
   // Pre-existing OS swap (swap_used > 0, swap_delta == 0, pressure == false) must NOT trigger banner.
-  h.setFetch(async () => ({
-    ok: true,
-    json: async () => ({
-      phase: "idle",
-      model: "deepseek-v4.1-flash",
-      context_used: 0,
-      context_max: 200000,
-      requests: 1,
-      last: {},
-      memory: {
-        total: 64 * GIB,
-        available: 14 * GIB,
-        wired: 40 * GIB,
-        compressed: 2 * GIB,
-        swap_used: 2 * GIB,
-        swap_total: 4 * GIB,
-        self_footprint: 44 * GIB,
-        pressure: false,
-        swap_delta: 0,
-        compressed_delta: 0,
-      },
-    }),
-  }));
+  setStats({ pressure: false, pressure_reasons: [], swap_delta: 0, compressed_delta: 0 });
   await h.api.refreshStats();
   assert.equal(alertEl.hidden, true, "Pre-existing OS swap with swap_delta=0 must not trigger MEMORY PRESSURE");
 
-  // Swap growth (swap_delta > 0) MUST trigger banner.
-  h.setFetch(async () => ({
-    ok: true,
-    json: async () => ({
-      phase: "decode",
-      decode_tok_s: 12.5,
-      model: "deepseek-v4.1-flash",
-      context_used: 512,
-      context_max: 200000,
-      requests: 2,
-      last: {},
-      memory: {
-        total: 64 * GIB,
-        available: 8 * GIB,
-        wired: 44 * GIB,
-        compressed: 3 * GIB,
-        swap_used: 2.25 * GIB,
-        swap_total: 4 * GIB,
-        self_footprint: 45 * GIB,
-        pressure: true,
-        swap_delta: 0.25 * GIB,
-        compressed_delta: 0,
-      },
-    }),
-  }));
+  // Sub-threshold swap growth (4 MiB, pressure == false) must NOT trigger banner.
+  setStats({ pressure: false, pressure_reasons: [], swap_delta: 4 * MIB, compressed_delta: 0 });
   await h.api.refreshStats();
-  assert.equal(alertEl.hidden, false, "Swap growth must display MEMORY PRESSURE banner");
-  assert.ok(alertEl.textContent.includes("SWAP +0.25 GIB"));
+  assert.equal(alertEl.hidden, true, "Sub-threshold swap growth with pressure=false must hide #e-pressure");
+
+  // Swap-only pressure formats swap delta with adaptive binary units.
+  setStats({
+    swap_used: 2.25 * GIB,
+    pressure: true,
+    pressure_reasons: ["swap"],
+    swap_delta: 256 * MIB,
+    compressed_delta: 0,
+  });
+  await h.api.refreshStats();
+  assert.equal(alertEl.hidden, false, "Swap pressure must display MEMORY PRESSURE banner");
+  assert.equal(alertEl.textContent, "MEMORY PRESSURE · SWAP +256.0 MIB");
+
+  // Compressed-only pressure with 2 MiB swap noise displays compressed growth and never blames swap or shows +0.00 GIB.
+  setStats({
+    compressed: 3.5 * GIB,
+    pressure: true,
+    pressure_reasons: ["compressed"],
+    swap_delta: 2 * MIB,
+    compressed_delta: 1.5 * GIB,
+  });
+  await h.api.refreshStats();
+  assert.equal(alertEl.hidden, false, "Compressed pressure must display MEMORY PRESSURE banner");
+  assert.equal(alertEl.textContent, "MEMORY PRESSURE · COMP +1.50 GIB");
+  assert.ok(!alertEl.textContent.includes("SWAP"), "Sub-threshold swap noise must not be blamed");
+  assert.ok(!alertEl.textContent.includes("+0.00 GIB"), "Banner must never display +0.00 GIB");
+
+  // Combined swap + compressed pressure formats both in deterministic order (swap, compressed) joined by middle dot.
+  setStats({
+    pressure: true,
+    pressure_reasons: ["compressed", "swap"],
+    swap_delta: 256 * MIB,
+    compressed_delta: 1.5 * GIB,
+  });
+  await h.api.refreshStats();
+  assert.equal(alertEl.hidden, false, "Combined pressure must display MEMORY PRESSURE banner");
+  assert.equal(alertEl.textContent, "MEMORY PRESSURE · SWAP +256.0 MIB · COMP +1.50 GIB");
+
+  // Model-only pressure displays plain MEMORY PRESSURE without fabricated or zero-rounded delta values.
+  setStats({
+    pressure: true,
+    pressure_reasons: ["model"],
+    swap_delta: 2 * MIB,
+    compressed_delta: 64 * MIB,
+  });
+  await h.api.refreshStats();
+  assert.equal(alertEl.hidden, false, "Model-only pressure must display MEMORY PRESSURE banner");
+  assert.equal(alertEl.textContent, "MEMORY PRESSURE");
+
+  // Legacy server payload omitting pressure_reasons while pressure=true falls back safely to MEMORY PRESSURE.
+  setStats({
+    pressure: true,
+    swap_delta: 2 * MIB,
+    compressed_delta: 0,
+  });
+  await h.api.refreshStats();
+  assert.equal(alertEl.hidden, false, "Legacy payload with pressure=true must display MEMORY PRESSURE banner");
+  assert.equal(alertEl.textContent, "MEMORY PRESSURE");
 });
 
 test("loadProps renders both BackendCapabilities and Engram/quant telemetry", async () => {
@@ -5643,3 +5684,126 @@ test("mobile Escape closes the settings drawer and focuses #togglesettings while
   await genPromise;
   assert.equal(aborted, true, "Escape with no dialog/drawer open should abort generation");
 });
+
+test("hidden #api-curl defers serialization and timers across collapsed sidebar, Engine tab, and hidden document, then flushes on reveal", () => {
+  const h = createHarness([{ role: "user", content: "Initial message" }]);
+  const curlEl = h.byId.get("api-curl");
+  const codeEl = curlEl.querySelector("code");
+  const input = h.byId.get("input");
+
+  assert.equal(h.api.isCurlVisible(), true);
+  assert.equal(h.api.getCurlDirty(), false);
+  assert.ok(codeEl.textContent.includes("Initial message"));
+
+  let bodyStringifyCalls = 0;
+  const origStringify = h.vmJSON.stringify;
+  h.vmJSON.stringify = (val, ...rest) => {
+    if (val && typeof val === "object" && Array.isArray(val.messages)) bodyStringifyCalls++;
+    return origStringify(val, ...rest);
+  };
+
+  try {
+    // 1. Collapsed sidebar skips both scheduleCurlUpdate timers and direct updateCurl serialization.
+    h.byId.get("togglesettings").click();
+    assert.equal(h.api.isCurlVisible(), false);
+    bodyStringifyCalls = 0;
+    input.value = "Hidden sidebar draft";
+    h.api.scheduleCurlUpdate(200);
+    assert.equal(h.api.getCurlTimer(), null, "scheduleCurlUpdate must not schedule a timer when sidebar is collapsed");
+    assert.equal(h.api.getCurlDirty(), true);
+    h.api.updateCurl();
+    assert.equal(bodyStringifyCalls, 0, "updateCurl must skip JSON.stringify while sidebar is collapsed");
+    assert.ok(!codeEl.textContent.includes("Hidden sidebar draft"));
+
+    // Expanding sidebar flushes dirty curl immediately.
+    h.byId.get("togglesettings").click();
+    assert.equal(h.api.isCurlVisible(), true);
+    assert.equal(h.api.getCurlDirty(), false);
+    assert.equal(bodyStringifyCalls, 1, "Revealing sidebar must serialize once");
+    assert.ok(codeEl.textContent.includes("Hidden sidebar draft"));
+
+    // 2. Switching to Engine tab cancels any pending curl timer and defers subsequent updates.
+    bodyStringifyCalls = 0;
+    input.value = "Pending before engine tab";
+    h.api.scheduleCurlUpdate(200);
+    assert.notEqual(h.api.getCurlTimer(), null);
+    h.byId.get("tab-btn-engine").click();
+    assert.equal(h.api.isCurlVisible(), false);
+    assert.equal(h.api.getCurlTimer(), null, "Switching to Engine tab must cancel pending curl timer");
+    assert.equal(h.api.getCurlDirty(), true);
+
+    input.value = "Engine tab draft";
+    h.api.scheduleCurlUpdate(200);
+    h.api.updateCurl();
+    assert.equal(h.api.getCurlTimer(), null);
+    assert.equal(bodyStringifyCalls, 0, "Updates on Engine tab must not call JSON.stringify");
+    assert.ok(!codeEl.textContent.includes("Engine tab draft"));
+
+    // Switching back to Settings tab flushes immediately.
+    h.byId.get("tab-btn-settings").click();
+    assert.equal(h.api.isCurlVisible(), true);
+    assert.equal(h.api.getCurlDirty(), false);
+    assert.equal(bodyStringifyCalls, 1, "Returning to Settings tab must serialize once");
+    assert.ok(codeEl.textContent.includes("Engine tab draft"));
+
+    // 3. Hidden document defers updates and flushes on visibilitychange when Settings is visible.
+    bodyStringifyCalls = 0;
+    h.setHidden(true);
+    assert.equal(h.api.isCurlVisible(), false);
+    input.value = "Background tab draft";
+    h.api.scheduleCurlUpdate(200);
+    h.api.updateCurl();
+    assert.equal(h.api.getCurlTimer(), null);
+    assert.equal(h.api.getCurlDirty(), true);
+    assert.equal(bodyStringifyCalls, 0, "Updates while document.hidden is true must not call JSON.stringify");
+    assert.ok(!codeEl.textContent.includes("Background tab draft"));
+
+    h.setHidden(false);
+    assert.equal(h.api.isCurlVisible(), true);
+    assert.equal(h.api.getCurlDirty(), false);
+    assert.equal(bodyStringifyCalls, 1, "Returning document to visible must flush dirty curl once");
+    assert.ok(codeEl.textContent.includes("Background tab draft"));
+
+    // 4. Returning document to visible while Engine tab is active keeps curl deferred.
+    bodyStringifyCalls = 0;
+    h.byId.get("tab-btn-engine").click();
+    h.setHidden(true);
+    input.value = "Still hidden on engine";
+    h.api.updateCurl();
+    h.setHidden(false);
+    assert.equal(h.api.getCurlDirty(), true);
+    assert.equal(bodyStringifyCalls, 0, "Visibility reveal while Engine tab is active must not serialize");
+  } finally {
+    h.vmJSON.stringify = origStringify;
+  }
+});
+
+test("clicking #api-curl forces fresh serialization when dirty even if hidden (mobile/collapsed)", async () => {
+  const h = createHarness([{ role: "user", content: "Mobile start" }], { mobile: true });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  const curlEl = h.byId.get("api-curl");
+  const codeEl = curlEl.querySelector("code");
+  const input = h.byId.get("input");
+
+  // On mobile startup, sidebar drawer is closed so #api-curl stays unrendered and dirty.
+  assert.equal(h.api.isCurlVisible(), false);
+  assert.equal(h.api.getCurlDirty(), true);
+  assert.equal(codeEl.textContent, "");
+
+  input.value = "Programmatic copy payload";
+  h.api.updateCurl();
+  assert.equal(codeEl.textContent, "", "Hidden updateCurl must remain deferred before click");
+
+  // Programmatic click on #api-curl while hidden forces updateCurl(true) and copies fresh output.
+  curlEl.click();
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(h.api.getCurlDirty(), false);
+  assert.ok(curlEl.dataset.copy.includes("Programmatic copy payload"));
+  assert.equal(codeEl.textContent, curlEl.dataset.copy);
+  assert.equal(h.copied.length, 1);
+  assert.equal(h.copied[0], curlEl.dataset.copy);
+  assert.ok(h.copied[0].includes("Mobile start"));
+});
+
