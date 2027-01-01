@@ -2189,6 +2189,28 @@ void test_http_security_hardening(const tok::Tokenizer& tk) {
     cap_srv.stop();
   }
 }
+
+void test_invalid_port_rejection(const tok::Tokenizer& tk) {
+  server::EchoBackend be(tk);
+  for (int bad_port : {-1, -65536, 65536, 65616}) {
+    server::ServerConfig cfg;
+    cfg.port = bad_port;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(!srv.start(&err));
+    CHECK(err.find("invalid port") != std::string::npos);
+  }
+  // Ephemeral port 0 remains valid.
+  {
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    CHECK(srv.port() > 0);
+    srv.stop();
+  }
+}
 }  // namespace
 
 extern "C" ssize_t send(int fd, const void* buf, size_t len, int flags) {
@@ -2236,6 +2258,7 @@ int main() {
   test_stop_fast_during_503_backpressure(*tk);
   test_tokenize_limits_and_serialization(*tk);
   test_http_security_hardening(*tk);
+  test_invalid_port_rejection(*tk);
 
   fprintf(stderr, "test_http_server: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;

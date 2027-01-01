@@ -1376,6 +1376,10 @@ static UiReadResult read_ui_file(const std::string& path, size_t max_bytes, std:
 }
 
 bool Server::start(std::string* err) {
+  if (cfg_.port < 0 || cfg_.port > 65535) {
+    if (err) *err = "invalid port " + std::to_string(cfg_.port) + " (expected 0..65535)";
+    return false;
+  }
   std::string bind_host = cfg_.host == "localhost" ? "127.0.0.1" : cfg_.host;
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
