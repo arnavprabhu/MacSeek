@@ -61,7 +61,7 @@ namespace {
 // ---------------------------------------------------------------------------------------------------------------
 // Synthetic tokenizer (matches tests/test_vision.mm pattern; 256 byte tokens + DeepSeek control/special tokens)
 // ---------------------------------------------------------------------------------------------------------------
-std::unique_ptr<tok::Tokenizer> make_synth_tokenizer() {
+std::unique_ptr<tok::Tokenizer> make_synth_tokenizer(bool include_think_end = true) {
   tok::VocabData vd;
   vd.model = "gpt2";
   vd.pre = "deepseek-v3";
@@ -88,7 +88,7 @@ std::unique_ptr<tok::Tokenizer> make_synth_tokenizer() {
   set_tok(259, "<｜User｜>", tok::kTokControl);
   set_tok(260, "<｜Assistant｜>", tok::kTokControl);
   set_tok(261, "<think>", tok::kTokUserDefined);
-  set_tok(262, "</think>", tok::kTokUserDefined);
+  if (include_think_end) set_tok(262, "</think>", tok::kTokUserDefined);
   set_tok(ds41::kImageTokenId, "<｜deepseek_image｜>", tok::kTokUserDefined);
   auto tk = std::make_unique<tok::Tokenizer>();
   std::string err;
@@ -1778,6 +1778,196 @@ void test_chat_streaming_and_protocol(const tok::Tokenizer& tk) {
     }
   }
 
+  // 5c. Leading system turns: single-system requests, system+assistant wo_eos continuations, and /v1/tokenize parity
+  {
+    auto make_single_sys_req = [&](const std::string& sys_text, const std::string& mode, bool stream,
+                                   bool add_gen_prompt = true) {
+      json::Value rq = json::Value::object();
+      json::Value msgs = json::Value::array();
+      json::Value s = json::Value::object();
+      s.set("role", json::Value("system"));
+      s.set("content", json::Value(sys_text));
+      msgs.push_back(std::move(s));
+      rq.set("messages", std::move(msgs));
+      rq.set("stream", json::Value(stream));
+      json::Value kw = json::Value::object();
+      kw.set("thinking_mode", json::Value(mode));
+      if (!add_gen_prompt) kw.set("add_generation_prompt", json::Value(false));
+      rq.set("chat_template_kwargs", std::move(kw));
+      return rq;
+    };
+
+    auto make_sys_asst_continue_req = [&](const std::string& sys_text, const std::string& reasoning,
+                                          const std::string& partial_content, bool stream) {
+      json::Value rq = json::Value::object();
+      json::Value msgs = json::Value::array();
+      json::Value s = json::Value::object();
+      s.set("role", json::Value("system"));
+      s.set("content", json::Value(sys_text));
+      msgs.push_back(std::move(s));
+      json::Value a = json::Value::object();
+      a.set("role", json::Value("assistant"));
+      a.set("reasoning_content", json::Value(reasoning));
+      a.set("content", json::Value(partial_content));
+      a.set("wo_eos", json::Value(true));
+      msgs.push_back(std::move(a));
+      rq.set("messages", std::move(msgs));
+      rq.set("stream", json::Value(stream));
+      json::Value kw = json::Value::object();
+      kw.set("thinking_mode", json::Value("thinking"));
+      kw.set("add_generation_prompt", json::Value(false));
+      rq.set("chat_template_kwargs", std::move(kw));
+      return rq;
+    };
+
+    // (a) Single-system in thinking mode: non-streaming & streaming split reasoning_content and content
+    {
+      std::vector<int32_t> toks = tk.encode("sys thought", true, false);
+      int32_t think_end = tk.find_token(chat::kThinkEnd);
+      CHECK(think_end >= 0);
+      toks.push_back(think_end);
+      auto ans = tk.encode("sys answer", true, false);
+      toks.insert(toks.end(), ans.begin(), ans.end());
+      toks.push_back(tk.eos());
+      be.set_reply_tokens(toks);
+
+      // Non-streaming
+      json::Value req_ns = make_single_sys_req("Answer concisely.", "thinking", false);
+      Resp rn = http_req(port, "POST", "/v1/chat/completions", req_ns.dump());
+      CHECK_EQ(rn.status, 200);
+      json::Value jn = json::parse_or_null(rn.body);
+      CHECK_EQ(jn["choices"][0]["message"]["reasoning_content"].str(), std::string("sys thought"));
+      CHECK_EQ(jn["choices"][0]["message"]["content"].str(), std::string("sys answer"));
+      CHECK_EQ(jn["choices"][0]["finish_reason"].str(), std::string("stop"));
+
+      // /v1/tokenize token count parity for single-system thinking prompt
+      Resp rtok = http_req(port, "POST", "/v1/tokenize", req_ns.dump());
+      CHECK_EQ(rtok.status, 200);
+      json::Value jtok = json::parse_or_null(rtok.body);
+      CHECK_EQ(jtok["count"].as_int(), jn["usage"]["prompt_tokens"].as_int());
+
+      // Streaming
+      Resp rs = http_req(port, "POST", "/v1/chat/completions",
+                         make_single_sys_req("Answer concisely.", "thinking", true).dump());
+      CHECK_EQ(rs.status, 200);
+      bool done = false;
+      auto ev = parse_sse(rs.body, &done);
+      CHECK(done);
+      std::string reasoning, content, fin;
+      bool saw_content = false, reasoning_after_content = false;
+      for (const auto& e : ev) {
+        if (e["choices"].size() == 0) continue;
+        const json::Value& d = e["choices"][0]["delta"];
+        std::string rc = d["reasoning_content"].as_string();
+        std::string c = d["content"].as_string();
+        if (!rc.empty()) {
+          if (saw_content) reasoning_after_content = true;
+          reasoning += rc;
+        }
+        if (!c.empty()) {
+          saw_content = true;
+          content += c;
+        }
+        if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+      }
+      CHECK_EQ(reasoning, std::string("sys thought"));
+      CHECK_EQ(content, std::string("sys answer"));
+      CHECK(!reasoning_after_content);
+      CHECK_EQ(fin, std::string("stop"));
+    }
+
+    // (b) Single-system in chat mode: non-streaming & streaming return content directly
+    {
+      be.set_reply_text("plain chat reply");
+      Resp rn = http_req(port, "POST", "/v1/chat/completions",
+                         make_single_sys_req("Say hello.", "chat", false).dump());
+      CHECK_EQ(rn.status, 200);
+      json::Value jn = json::parse_or_null(rn.body);
+      CHECK_EQ(jn["choices"][0]["message"]["content"].str(), std::string("plain chat reply"));
+      CHECK(jn["choices"][0]["message"]["reasoning_content"].is_null());
+
+      Resp rs = http_req(port, "POST", "/v1/chat/completions",
+                         make_single_sys_req("Say hello.", "chat", true).dump());
+      CHECK_EQ(rs.status, 200);
+      bool done = false;
+      auto ev = parse_sse(rs.body, &done);
+      CHECK(done);
+      std::string reasoning, content;
+      for (const auto& e : ev) {
+        if (e["choices"].size() == 0) continue;
+        const json::Value& d = e["choices"][0]["delta"];
+        reasoning += d["reasoning_content"].as_string();
+        content += d["content"].as_string();
+      }
+      CHECK_EQ(reasoning, std::string(""));
+      CHECK_EQ(content, std::string("plain chat reply"));
+    }
+
+    // (c) Single-system in thinking mode with add_generation_prompt=false: no <｜Assistant｜> -> expect_think_end=false
+    {
+      be.set_reply_text("raw continuation");
+      Resp rn = http_req(port, "POST", "/v1/chat/completions",
+                         make_single_sys_req("Raw prompt.", "thinking", false, /*add_gen_prompt=*/false).dump());
+      CHECK_EQ(rn.status, 200);
+      json::Value jn = json::parse_or_null(rn.body);
+      CHECK_EQ(jn["choices"][0]["message"]["content"].str(), std::string("raw continuation"));
+      CHECK_EQ(jn["choices"][0]["message"]["reasoning_content"].str(), std::string(""));
+
+      Resp rs = http_req(port, "POST", "/v1/chat/completions",
+                         make_single_sys_req("Raw prompt.", "thinking", true, /*add_gen_prompt=*/false).dump());
+      CHECK_EQ(rs.status, 200);
+      bool done = false;
+      auto ev = parse_sse(rs.body, &done);
+      CHECK(done);
+      std::string reasoning, content;
+      for (const auto& e : ev) {
+        if (e["choices"].size() == 0) continue;
+        const json::Value& d = e["choices"][0]["delta"];
+        reasoning += d["reasoning_content"].as_string();
+        content += d["content"].as_string();
+      }
+      CHECK_EQ(reasoning, std::string(""));
+      CHECK_EQ(content, std::string("raw continuation"));
+    }
+
+    // (d) system + assistant wo_eos continuation in thinking mode (streaming + non-streaming + /v1/tokenize parity)
+    {
+      be.set_reply_text(" continued text");
+
+      json::Value req_ns = make_sys_asst_continue_req("Be helpful.", "checked facts", "Start", false);
+      Resp rn = http_req(port, "POST", "/v1/chat/completions", req_ns.dump());
+      CHECK_EQ(rn.status, 200);
+      json::Value jn = json::parse_or_null(rn.body);
+      CHECK_EQ(jn["choices"][0]["message"]["content"].str(), std::string(" continued text"));
+      CHECK_EQ(jn["choices"][0]["message"]["reasoning_content"].str(), std::string(""));
+      CHECK_EQ(jn["choices"][0]["finish_reason"].str(), std::string("stop"));
+
+      // /v1/tokenize token count parity for system + assistant continuation prompt
+      Resp rtok = http_req(port, "POST", "/v1/tokenize", req_ns.dump());
+      CHECK_EQ(rtok.status, 200);
+      json::Value jtok = json::parse_or_null(rtok.body);
+      CHECK_EQ(jtok["count"].as_int(), jn["usage"]["prompt_tokens"].as_int());
+
+      Resp rs = http_req(port, "POST", "/v1/chat/completions",
+                         make_sys_asst_continue_req("Be helpful.", "checked facts", "Start", true).dump());
+      CHECK_EQ(rs.status, 200);
+      bool done = false;
+      auto ev = parse_sse(rs.body, &done);
+      CHECK(done);
+      std::string reasoning, content, fin;
+      for (const auto& e : ev) {
+        if (e["choices"].size() == 0) continue;
+        const json::Value& d = e["choices"][0]["delta"];
+        reasoning += d["reasoning_content"].as_string();
+        content += d["content"].as_string();
+        if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+      }
+      CHECK_EQ(reasoning, std::string(""));
+      CHECK_EQ(content, std::string(" continued text"));
+      CHECK_EQ(fin, std::string("stop"));
+    }
+  }
+
   // 6. Finish::Error (streaming SSE error event and non-streaming HTTP 500 JSON error)
   {
     be.set_reply_text("partial", server::Finish::Error, /*append_eos=*/false);
@@ -2214,6 +2404,242 @@ void test_chat_streaming_and_protocol(const tok::Tokenizer& tk) {
       CHECK_EQ(reasoning, std::string("thinking"));
       CHECK_EQ(content, std::string("done"));
       CHECK_EQ(fin, std::string("stop"));
+    }
+
+    // 12f. Decoded-text thinking delimiters: multi-token </think>, DSML tool calls, repeated <think>,
+    // truncated tags at EOS, and stop strings spanning multi-token </think>
+    {
+      auto run_stream = [&](const std::string& prompt, const std::string& stop_str, std::string& reasoning,
+                            std::string& content, std::string& fin, json::Value* tc_out = nullptr,
+                            bool* reasoning_after_content = nullptr) {
+        reasoning.clear();
+        content.clear();
+        fin.clear();
+        if (tc_out) *tc_out = json::Value();
+        if (reasoning_after_content) *reasoning_after_content = false;
+        json::Value rq = make_chat_req(prompt, "thinking", true);
+        if (!stop_str.empty()) rq.set("stop", json::Value(stop_str));
+        Resp r = http_req(port, "POST", "/v1/chat/completions", rq.dump());
+        CHECK_EQ(r.status, 200);
+        bool done = false;
+        auto ev = parse_sse(r.body, &done);
+        CHECK(done);
+        bool saw_content = false;
+        for (const auto& e : ev) {
+          if (e["choices"].size() == 0) continue;
+          const json::Value& d = e["choices"][0]["delta"];
+          std::string rc = d["reasoning_content"].as_string();
+          std::string c = d["content"].as_string();
+          if (!rc.empty()) {
+            if (saw_content && reasoning_after_content) *reasoning_after_content = true;
+            reasoning += rc;
+          }
+          if (!c.empty()) {
+            saw_content = true;
+            content += c;
+          }
+          if (tc_out && d["tool_calls"].is_array()) *tc_out = d["tool_calls"];
+          if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+        }
+      };
+
+      auto check_non_stream_parity = [&](const std::string& prompt, const std::string& stop_str,
+                                         const std::string& exp_reason, const std::string& exp_content,
+                                         const std::string& exp_fin, const std::string& exp_tc_name = "") {
+        json::Value rqn = make_chat_req(prompt, "thinking", false);
+        if (!stop_str.empty()) rqn.set("stop", json::Value(stop_str));
+        Resp rn = http_req(port, "POST", "/v1/chat/completions", rqn.dump());
+        CHECK_EQ(rn.status, 200);
+        json::Value jn = json::parse_or_null(rn.body);
+        CHECK_EQ(jn["choices"][0]["message"]["reasoning_content"].str(), exp_reason);
+        CHECK_EQ(jn["choices"][0]["message"]["content"].str(), exp_content);
+        CHECK_EQ(jn["choices"][0]["finish_reason"].str(), exp_fin);
+        if (!exp_tc_name.empty()) {
+          const json::Value& tcs = jn["choices"][0]["message"]["tool_calls"];
+          CHECK(tcs.is_array() && tcs.size() == 1);
+          CHECK_EQ(tcs[0]["function"]["name"].str(), exp_tc_name);
+        }
+      };
+
+      // Helper: encode every byte as its normal byte token (2 + byte), guaranteeing <think> and </think>
+      // are split across multiple normal tokens and never match kTokUserDefined token IDs.
+      auto encode_raw_bytes = [](const std::string& s) {
+        std::vector<int32_t> out;
+        out.reserve(s.size());
+        for (unsigned char b : s) out.push_back(2 + (int32_t)b);
+        return out;
+      };
+
+      // Multi-token </think> (byte-level tokens, never emitting think_end token ID)
+      {
+        std::vector<int32_t> toks = encode_raw_bytes("step one. step two.</think>final answer");
+        for (int32_t id : toks) CHECK(id != think_end);
+        toks.push_back(tk.eos());
+        be.set_reply_tokens(toks);
+
+        std::string reasoning, content, fin;
+        bool rac = false;
+        run_stream("multi-token think end", "", reasoning, content, fin, nullptr, &rac);
+        CHECK_EQ(reasoning, std::string("step one. step two."));
+        CHECK_EQ(content, std::string("final answer"));
+        CHECK(!rac);
+        CHECK_EQ(fin, std::string("stop"));
+        check_non_stream_parity("multi-token think end", "", "step one. step two.", "final answer", "stop");
+      }
+
+      // Multi-token </think> followed by DSML tool calls
+      {
+        const std::string dsml_after_think =
+            "plan tool call</think>Checking...\n\n<｜DSML｜ calls>\n"
+            "<｜DSML｜ invoke name=\"get_weather\">\n"
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n"
+            "</｜DSML｜ invoke>\n"
+            "</｜DSML｜ calls>";
+        std::vector<int32_t> toks = encode_raw_bytes(dsml_after_think);
+        for (int32_t id : toks) CHECK(id != think_end);
+        toks.push_back(tk.eos());
+        be.set_reply_tokens(toks);
+
+        std::string reasoning, content, fin;
+        json::Value tc_delta;
+        run_stream("multi-token think + dsml", "", reasoning, content, fin, &tc_delta);
+        CHECK_EQ(reasoning, std::string("plan tool call"));
+        CHECK_EQ(content, std::string("Checking..."));
+        CHECK(tc_delta.is_array() && tc_delta.size() == 1);
+        CHECK_EQ(tc_delta[0]["function"]["name"].str(), std::string("get_weather"));
+        CHECK_EQ(fin, std::string("tool_calls"));
+        check_non_stream_parity("multi-token think + dsml", "", "plan tool call", "Checking...", "tool_calls",
+                                "get_weather");
+      }
+
+      // Repeated leading <think>: single-token <think> + multi-token </think>
+      {
+        const int32_t think_start_id = tk.find_token(chat::kThinkStart);
+        CHECK(think_start_id >= 0);
+        std::vector<int32_t> toks = {think_start_id};
+        auto rest = encode_raw_bytes("inner thought</think>visible answer");
+        toks.insert(toks.end(), rest.begin(), rest.end());
+        toks.push_back(tk.eos());
+        be.set_reply_tokens(toks);
+
+        std::string reasoning, content, fin;
+        run_stream("single-token leading think", "", reasoning, content, fin);
+        CHECK_EQ(reasoning, std::string("inner thought"));
+        CHECK_EQ(content, std::string("visible answer"));
+        CHECK_EQ(fin, std::string("stop"));
+        check_non_stream_parity("single-token leading think", "", "inner thought", "visible answer", "stop");
+      }
+
+      // Repeated leading <think>: split byte-level <think> + multi-token </think>
+      {
+        const int32_t think_start_id = tk.find_token(chat::kThinkStart);
+        std::vector<int32_t> toks = encode_raw_bytes("<think>split thought</think>split answer");
+        for (int32_t id : toks) {
+          CHECK(id != think_start_id);
+          CHECK(id != think_end);
+        }
+        toks.push_back(tk.eos());
+        be.set_reply_tokens(toks);
+
+        std::string reasoning, content, fin;
+        run_stream("split leading think", "", reasoning, content, fin);
+        CHECK_EQ(reasoning, std::string("split thought"));
+        CHECK_EQ(content, std::string("split answer"));
+        CHECK_EQ(fin, std::string("stop"));
+        check_non_stream_parity("split leading think", "", "split thought", "split answer", "stop");
+      }
+
+      // Stop string overlapping repeated leading <think>
+      {
+        // Matching stop string starting at <think>
+        std::vector<int32_t> toks = encode_raw_bytes("<think>STOPrest");
+        toks.push_back(tk.eos());
+        be.set_reply_tokens(toks);
+        std::string reasoning, content, fin;
+        run_stream("stop overlaps leading think", "<think>STOP", reasoning, content, fin);
+        CHECK_EQ(reasoning, std::string(""));
+        CHECK_EQ(content, std::string(""));
+        CHECK_EQ(fin, std::string("stop"));
+        check_non_stream_parity("stop overlaps leading think", "<think>STOP", "", "", "stop");
+
+        // Diverging stop prefix starting at <think>
+        std::vector<int32_t> toks2 = encode_raw_bytes("<think>STOK</think>ok");
+        toks2.push_back(tk.eos());
+        be.set_reply_tokens(toks2);
+        run_stream("stop overlaps leading think diverge", "<think>STOP", reasoning, content, fin);
+        CHECK_EQ(reasoning, std::string("STOK"));
+        CHECK_EQ(content, std::string("ok"));
+        CHECK_EQ(fin, std::string("stop"));
+        check_non_stream_parity("stop overlaps leading think diverge", "<think>STOP", "STOK", "ok", "stop");
+
+        // Stop string overlapping tail of <think> ("k>STOP" truncates "<think>STOP" to "<thin")
+        std::vector<int32_t> toks3 = encode_raw_bytes("<think>STOP");
+        toks3.push_back(tk.eos());
+        be.set_reply_tokens(toks3);
+        run_stream("stop overlaps tail of leading think", "k>STOP", reasoning, content, fin);
+        CHECK_EQ(reasoning, std::string("<thin"));
+        CHECK_EQ(content, std::string(""));
+        CHECK_EQ(fin, std::string("stop"));
+        check_non_stream_parity("stop overlaps tail of leading think", "k>STOP", "<thin", "", "stop");
+      }
+
+      // Truncated <think and </think at EOS must flush as reasoning_content
+      {
+        std::vector<int32_t> toks1 = encode_raw_bytes("<thi");
+        toks1.push_back(tk.eos());
+        be.set_reply_tokens(toks1);
+        std::string reasoning, content, fin;
+        run_stream("truncated think start", "", reasoning, content, fin);
+        CHECK_EQ(reasoning, std::string("<thi"));
+        CHECK_EQ(content, std::string(""));
+        CHECK_EQ(fin, std::string("stop"));
+        check_non_stream_parity("truncated think start", "", "<thi", "", "stop");
+
+        std::vector<int32_t> toks2 = encode_raw_bytes("partial </thi");
+        toks2.push_back(tk.eos());
+        be.set_reply_tokens(toks2);
+        run_stream("truncated think end", "", reasoning, content, fin);
+        CHECK_EQ(reasoning, std::string("partial </thi"));
+        CHECK_EQ(content, std::string(""));
+        CHECK_EQ(fin, std::string("stop"));
+        check_non_stream_parity("truncated think end", "", "partial </thi", "", "stop");
+      }
+
+      // Stop strings spanning multi-token </think>
+      {
+        // Ending at multi-token </think>
+        std::vector<int32_t> toks1 = encode_raw_bytes("reason foo</think>answer");
+        toks1.push_back(tk.eos());
+        be.set_reply_tokens(toks1);
+        std::string reasoning, content, fin;
+        run_stream("multi-token stop end at think_end", "foo</think>", reasoning, content, fin);
+        CHECK_EQ(reasoning, std::string("reason "));
+        CHECK_EQ(content, std::string(""));
+        CHECK_EQ(fin, std::string("stop"));
+        check_non_stream_parity("multi-token stop end at think_end", "foo</think>", "reason ", "", "stop");
+
+        // Spanning across multi-token </think> into content
+        std::vector<int32_t> toks2 = encode_raw_bytes("reason foo</think>barbaz");
+        toks2.push_back(tk.eos());
+        be.set_reply_tokens(toks2);
+        run_stream("multi-token stop span", "foo</think>bar", reasoning, content, fin);
+        CHECK_EQ(reasoning, std::string("reason "));
+        CHECK_EQ(content, std::string(""));
+        CHECK_EQ(fin, std::string("stop"));
+        check_non_stream_parity("multi-token stop span", "foo</think>bar", "reason ", "", "stop");
+
+        // Diverging prefix spanning multi-token </think>
+        std::vector<int32_t> toks3 = encode_raw_bytes("reason foo</think>qux");
+        toks3.push_back(tk.eos());
+        be.set_reply_tokens(toks3);
+        run_stream("multi-token stop diverge", "foo</think>bar", reasoning, content, fin);
+        CHECK_EQ(reasoning, std::string("reason foo"));
+        CHECK_EQ(content, std::string("qux"));
+        CHECK(reasoning.find(chat::kThinkEnd) == std::string::npos);
+        CHECK(content.find(chat::kThinkEnd) == std::string::npos);
+        CHECK_EQ(fin, std::string("stop"));
+        check_non_stream_parity("multi-token stop diverge", "foo</think>bar", "reason foo", "qux", "stop");
+      }
     }
   }
 
@@ -2878,6 +3304,145 @@ void test_json_parse_caps(const tok::Tokenizer& tk) {
   srv.stop();
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Suite 10: Streaming thinking mode with a vocabulary lacking </think> (find_token(kThinkEnd) == -1)
+// ---------------------------------------------------------------------------------------------------------------
+void test_thinking_without_think_end_vocab() {
+  auto tk = make_synth_tokenizer(/*include_think_end=*/false);
+  CHECK_EQ(tk->find_token(chat::kThinkEnd), -1);
+
+  MockBackend be(*tk);
+  server::ServerConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  cfg.model_name = "mock-no-think-end";
+  server::Server srv(*tk, be, cfg);
+  std::string err;
+  CHECK(srv.start(&err));
+  const int port = srv.port();
+
+  // Streaming + non-streaming parity for plain answer + repeated leading <think>
+  {
+    std::vector<int32_t> toks = tk->encode("<think>no-vocab reasoning</think>no-vocab answer", false, false);
+    toks.push_back(tk->eos());
+    be.set_reply_tokens(toks);
+
+    Resp r = http_req(port, "POST", "/v1/chat/completions", make_chat_req("solve", "thinking", true).dump());
+    CHECK_EQ(r.status, 200);
+    bool done = false;
+    auto ev = parse_sse(r.body, &done);
+    CHECK(done);
+    std::string reasoning, content, fin;
+    for (const auto& e : ev) {
+      if (e["choices"].size() == 0) continue;
+      const json::Value& d = e["choices"][0]["delta"];
+      reasoning += d["reasoning_content"].as_string();
+      content += d["content"].as_string();
+      if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+    }
+    CHECK_EQ(reasoning, std::string("no-vocab reasoning"));
+    CHECK_EQ(content, std::string("no-vocab answer"));
+    CHECK_EQ(fin, std::string("stop"));
+
+    Resp rn = http_req(port, "POST", "/v1/chat/completions", make_chat_req("solve", "thinking", false).dump());
+    CHECK_EQ(rn.status, 200);
+    json::Value jn = json::parse_or_null(rn.body);
+    CHECK_EQ(jn["choices"][0]["message"]["reasoning_content"].str(), std::string("no-vocab reasoning"));
+    CHECK_EQ(jn["choices"][0]["message"]["content"].str(), std::string("no-vocab answer"));
+    CHECK_EQ(jn["choices"][0]["finish_reason"].str(), std::string("stop"));
+  }
+
+  // Streaming + non-streaming parity for DSML tool calls when </think> is absent from vocabulary
+  {
+    const std::string reply =
+        "need weather</think>Calling tool...\n\n<｜DSML｜ calls>\n"
+        "<｜DSML｜ invoke name=\"get_weather\">\n"
+        "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>\n"
+        "</｜DSML｜ calls>";
+    std::vector<int32_t> toks = tk->encode(reply, false, false);
+    toks.push_back(tk->eos());
+    be.set_reply_tokens(toks);
+
+    Resp r = http_req(port, "POST", "/v1/chat/completions", make_chat_req("weather?", "thinking", true).dump());
+    CHECK_EQ(r.status, 200);
+    bool done = false;
+    auto ev = parse_sse(r.body, &done);
+    CHECK(done);
+    std::string reasoning, content, fin;
+    json::Value tc_delta;
+    for (const auto& e : ev) {
+      if (e["choices"].size() == 0) continue;
+      const json::Value& d = e["choices"][0]["delta"];
+      reasoning += d["reasoning_content"].as_string();
+      content += d["content"].as_string();
+      if (d["tool_calls"].is_array()) tc_delta = d["tool_calls"];
+      if (e["choices"][0]["finish_reason"].is_string()) fin = e["choices"][0]["finish_reason"].str();
+    }
+    CHECK_EQ(reasoning, std::string("need weather"));
+    CHECK_EQ(content, std::string("Calling tool..."));
+    CHECK(tc_delta.is_array() && tc_delta.size() == 1);
+    CHECK_EQ(tc_delta[0]["function"]["name"].str(), std::string("get_weather"));
+    CHECK_EQ(fin, std::string("tool_calls"));
+  }
+
+  srv.stop();
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Area 9: Empty messages rejection on /v1/chat/completions and /v1/tokenize
+// ---------------------------------------------------------------------------------------------------------------
+void test_empty_messages_rejection(const tok::Tokenizer& tk) {
+  MockBackend be(tk);
+  be.ctx = 131072;
+  be.set_reply_text("should never run");
+
+  server::ServerConfig cfg;
+  cfg.port = 0;
+  server::Server srv(tk, be, cfg);
+  CHECK(srv.start());
+
+  auto check_400_invalid = [&](const Resp& r) {
+    CHECK_EQ(r.status, 400);
+    json::Value j;
+    CHECK(json::parse(r.body, j));
+    CHECK_EQ(j["error"]["type"].str(), std::string("invalid_request_error"));
+    CHECK(!j["error"]["message"].str().empty());
+  };
+
+  // POST /v1/chat/completions with empty messages: non-streaming, streaming, tools, response_format
+  check_400_invalid(http_req(srv.port(), "POST", "/v1/chat/completions", R"({"messages":[]})"));
+  CHECK_EQ(be.call_count, 0);
+
+  check_400_invalid(http_req(srv.port(), "POST", "/v1/chat/completions", R"({"messages":[],"stream":true})"));
+  CHECK_EQ(be.call_count, 0);
+
+  check_400_invalid(http_req(
+      srv.port(), "POST", "/v1/chat/completions",
+      R"({"messages":[],"tools":[{"type":"function","function":{"name":"f","parameters":{}}}]})"));
+  CHECK_EQ(be.call_count, 0);
+
+  check_400_invalid(http_req(
+      srv.port(), "POST", "/v1/chat/completions",
+      R"({"messages":[],"response_format":{"type":"json_object"}})"));
+  CHECK_EQ(be.call_count, 0);
+
+  // POST /v1/tokenize rejects {"messages": []} with 400, while {"content": ""} still returns 200 with count: 0
+  check_400_invalid(http_req(srv.port(), "POST", "/v1/tokenize", R"({"messages":[]})"));
+  CHECK_EQ(be.call_count, 0);
+
+  {
+    Resp r = http_req(srv.port(), "POST", "/v1/tokenize", R"({"content":""})");
+    CHECK_EQ(r.status, 200);
+    json::Value j;
+    CHECK(json::parse(r.body, j));
+    CHECK_EQ(j["count"].as_int(-1), 0LL);
+    CHECK_EQ(be.call_count, 0);
+  }
+
+  srv.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -2892,6 +3457,8 @@ int main() {
   test_multimodal_guards(*tk);
   test_http10_and_http11_sse_framing(*tk);
   test_json_parse_caps(*tk);
+  test_thinking_without_think_end_vocab();
+  test_empty_messages_rejection(*tk);
   fprintf(stderr, "test_http_e2e: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

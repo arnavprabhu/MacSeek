@@ -420,7 +420,8 @@ void test_read_deadlines(const tok::Tokenizer& tk) {
     CHECK(fd >= 0);
     auto t0 = SteadyClock::now();
     const std::string partial =
-        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100\r\n\r\n{\"prompt\":";
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+        "Content-Length: 100\r\n\r\n{\"prompt\":";
     CHECK(server::send_all(fd, partial.data(), partial.size(), 1000));
     std::string buf;
     Resp r;
@@ -1421,14 +1422,14 @@ void test_tokenize_image_security_and_budgets(const tok::Tokenizer& tk) {
       Resp r_lit = http_req(port, "POST", "/v1/tokenize", lit_ph, 2000);
       CHECK_EQ(r_lit.status, 400);
     }
-    // System message with string content + content_blocks image passes chat formatting with 0 placeholders
-    // vs 1 image block, directly exercising Server::handle_tokenize's placeholder count mismatch guard.
+    // System message with both string content and content_blocks image is rejected early by
+    // chat::format() (hardened in #247) before reaching handle_tokenize().
     {
       const std::string mismatch_req =
           R"({"messages":[{"role":"system","content":"sys","content_blocks":[{"type":"image_url","image_url":{"width":64,"height":64}}]},{"role":"user","content":"hi"}]})";
       Resp r_mm = http_req(port, "POST", "/v1/tokenize", mismatch_req, 2000);
       CHECK_EQ(r_mm.status, 400);
-      CHECK(r_mm.body.find("image placeholder count mismatch") != std::string::npos);
+      CHECK(r_mm.body.find("Message cannot specify both content and content_blocks") != std::string::npos);
     }
 
     // 1j. inspect_image_header failure propagation (valid base64 non-PNG bytes "hello" -> 400).
@@ -2477,6 +2478,210 @@ void test_http_security_hardening(const tok::Tokenizer& tk) {
     cap_srv.stop();
   }
 }
+
+void test_invalid_port_rejection(const tok::Tokenizer& tk) {
+  server::EchoBackend be(tk);
+  for (int bad_port : {-1, -65536, 65536, 65616}) {
+    server::ServerConfig cfg;
+    cfg.port = bad_port;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(!srv.start(&err));
+    CHECK(err.find("invalid port") != std::string::npos);
+  }
+  // Ephemeral port 0 remains valid.
+  {
+    server::ServerConfig cfg;
+    cfg.port = 0;
+    server::Server srv(tk, be, cfg);
+    std::string err;
+    CHECK(srv.start(&err));
+    CHECK(srv.port() > 0);
+    srv.stop();
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test 14: Pre-body POST Origin/Content-Type validation, duplicate headers, and RFC 9110 Connection tokens
+// ---------------------------------------------------------------------------------------------------------------
+void test_prebody_post_validation_and_rfc_connection(const tok::Tokenizer& tk) {
+  CountingBackend be(tk);
+  server::ServerConfig cfg;
+  cfg.host = "127.0.0.1";
+  cfg.port = 0;
+  cfg.header_timeout_ms = 2000;
+  cfg.body_timeout_ms = 2000;
+  cfg.keep_alive_timeout_ms = 2000;
+  cfg.write_timeout_ms = 2000;
+  cfg.max_body_bytes = 64u << 20;
+
+  server::Server srv(tk, be, cfg);
+  std::string err;
+  CHECK(srv.start(&err));
+  const int port = srv.port();
+  CHECK(port > 0);
+
+  auto send_headers_only_expect_close = [&](const std::string& raw_headers, int expected_status) {
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    auto t0 = SteadyClock::now();
+    CHECK(server::send_all(fd, raw_headers.data(), raw_headers.size(), 1000));
+    std::string buf;
+    Resp r;
+    CHECK(read_resp_timeout(fd, buf, r, 1000));
+    double ms = elapsed_ms(t0);
+    CHECK_EQ(r.status, expected_status);
+    CHECK(r.headers.find("Connection: close") != std::string::npos);
+    // Must reject immediately before body_timeout_ms (2000 ms).
+    CHECK(ms < 1000.0);
+    CHECK(peer_closed_within(fd, 1000));
+    ::close(fd);
+  };
+
+  // 1. Pre-body 403 (disallowed Origin) and 415 (non-JSON / missing Content-Type) with unsent bodies
+  //    (both large Content-Length and Transfer-Encoding: chunked) across all ProtectedPost routes.
+  const char* post_paths[] = {"/v1/tokenize", "/v1/chat/completions", "/v1/completions"};
+  int calls_before = be.generate_calls.load();
+  for (const char* path : post_paths) {
+    const std::string p(path);
+    // Disallowed Origin with large unsent Content-Length -> immediate 403 + Connection: close.
+    send_headers_only_expect_close(
+        "POST " + p + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+            "\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\n"
+            "Content-Length: 1048576\r\n\r\n",
+        403);
+
+    // Disallowed Origin with unsent chunked body -> immediate 403 + Connection: close.
+    send_headers_only_expect_close(
+        "POST " + p + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+            "\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n",
+        403);
+
+    // Non-JSON Content-Type with large unsent Content-Length -> immediate 415 + Connection: close.
+    send_headers_only_expect_close(
+        "POST " + p + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+            "\r\nContent-Type: text/plain\r\nContent-Length: 1048576\r\n\r\n",
+        415);
+
+    // Missing Content-Type with unsent chunked body -> immediate 415 + Connection: close.
+    send_headers_only_expect_close(
+        "POST " + p + " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+            "\r\nTransfer-Encoding: chunked\r\n\r\n",
+        415);
+  }
+
+  // 2. Precedence: cross-origin + non-JSON POST returns 403 before 415 (and closes on unread body).
+  send_headers_only_expect_close(
+      "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+          "\r\nOrigin: https://evil.example\r\nContent-Type: text/plain\r\n"
+          "Content-Length: 1048576\r\n\r\n",
+      403);
+  CHECK_EQ(be.generate_calls.load(), calls_before);
+
+  // 3. Keep-alive reuse is preserved on 403 and 415 when Content-Length: 0 (no unread body).
+  {
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    std::string buf;
+
+    const std::string bad_origin_cl0 =
+        "POST /v1/tokenize HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+        "\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n";
+    CHECK(server::send_all(fd, bad_origin_cl0.data(), bad_origin_cl0.size(), 1000));
+    Resp r1;
+    CHECK(read_resp_timeout(fd, buf, r1, 1000));
+    CHECK_EQ(r1.status, 403);
+    CHECK(r1.headers.find("Connection: keep-alive") != std::string::npos);
+
+    const std::string bad_ct_cl0 =
+        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+        "\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n";
+    CHECK(server::send_all(fd, bad_ct_cl0.data(), bad_ct_cl0.size(), 1000));
+    Resp r2;
+    CHECK(read_resp_timeout(fd, buf, r2, 1000));
+    CHECK_EQ(r2.status, 415);
+    CHECK(r2.headers.find("Connection: keep-alive") != std::string::npos);
+
+    const std::string ok_health =
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n";
+    CHECK(server::send_all(fd, ok_health.data(), ok_health.size(), 1000));
+    Resp r3;
+    CHECK(read_resp_timeout(fd, buf, r3, 1000));
+    CHECK_EQ(r3.status, 200);
+    CHECK(peer_closed_within(fd, 1000));
+    ::close(fd);
+  }
+
+  // 4. Duplicate Origin and Authorization headers are rejected with 400 Bad Request on live server.
+  {
+    Resp dup_origin = send_raw_http(
+        port, "POST /v1/tokenize HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                  "\r\nOrigin: http://127.0.0.1:" + std::to_string(port) +
+                  "\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\n"
+                  "Content-Length: 0\r\nConnection: close\r\n\r\n");
+    CHECK_EQ(dup_origin.status, 400);
+
+    Resp dup_auth = send_raw_http(
+        port, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
+                  "\r\nAuthorization: Bearer one\r\nauthorization: Bearer two\r\n"
+                  "Connection: close\r\n\r\n");
+    CHECK_EQ(dup_auth.status, 400);
+  }
+
+  // 5. RFC 9110 §7.6.1 Connection token parsing (comma-separated, OWS, case-insensitive, multi-line).
+  auto expect_conn_close = [&](const std::string& raw_req) {
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    CHECK(server::send_all(fd, raw_req.data(), raw_req.size(), 1000));
+    std::string buf;
+    Resp r;
+    CHECK(read_resp_timeout(fd, buf, r, 1000));
+    CHECK_EQ(r.status, 200);
+    CHECK(r.headers.find("Connection: close") != std::string::npos);
+    CHECK(peer_closed_within(fd, 1000));
+    ::close(fd);
+  };
+
+  auto expect_conn_keepalive_reusable = [&](const std::string& first_req) {
+    int fd = connect_to(port);
+    CHECK(fd >= 0);
+    std::string buf;
+    CHECK(server::send_all(fd, first_req.data(), first_req.size(), 1000));
+    Resp r1;
+    CHECK(read_resp_timeout(fd, buf, r1, 1000));
+    CHECK_EQ(r1.status, 200);
+    CHECK(r1.headers.find("Connection: keep-alive") != std::string::npos);
+
+    const std::string second_req =
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) + "\r\nConnection: close\r\n\r\n";
+    CHECK(server::send_all(fd, second_req.data(), second_req.size(), 1000));
+    Resp r2;
+    CHECK(read_resp_timeout(fd, buf, r2, 1000));
+    CHECK_EQ(r2.status, 200);
+    CHECK(peer_closed_within(fd, 1000));
+    ::close(fd);
+  };
+
+  const std::string host_line = "Host: 127.0.0.1:" + std::to_string(port) + "\r\n";
+
+  // HTTP/1.1: close token anywhere (single-line, mixed case, or multi-line) forces close.
+  expect_conn_close("GET /health HTTP/1.1\r\n" + host_line + "Connection: keep-alive, close\r\n\r\n");
+  expect_conn_close("GET /health HTTP/1.1\r\n" + host_line + "Connection: upgrade, , Close \t\r\n\r\n");
+  expect_conn_close("GET /health HTTP/1.1\r\n" + host_line + "Connection: keep-alive\r\nConnection: close\r\n\r\n");
+
+  // HTTP/1.1: empty segments / other tokens without close keep connection alive.
+  expect_conn_keepalive_reusable("GET /health HTTP/1.1\r\n" + host_line + "Connection: , upgrade , \t ,\r\n\r\n");
+
+  // HTTP/1.0: keep-alive enabled only when keep-alive token is present without close.
+  expect_conn_keepalive_reusable("GET /health HTTP/1.0\r\n" + host_line + "Connection: , Keep-Alive , upgrade\r\n\r\n");
+  expect_conn_keepalive_reusable("GET /health HTTP/1.0\r\n" + host_line +
+                                 "Connection: upgrade\r\nConnection: keep-alive\r\n\r\n");
+  expect_conn_close("GET /health HTTP/1.0\r\n" + host_line + "Connection: keep-alive, close\r\n\r\n");
+  expect_conn_close("GET /health HTTP/1.0\r\n" + host_line + "Connection: upgrade\r\n\r\n");
+
+  srv.stop();
+}
 }  // namespace
 
 extern "C" ssize_t send(int fd, const void* buf, size_t len, int flags) {
@@ -2525,6 +2730,8 @@ int main() {
   test_stop_fast_during_503_backpressure(*tk);
   test_tokenize_limits_and_serialization(*tk);
   test_http_security_hardening(*tk);
+  test_prebody_post_validation_and_rfc_connection(*tk);
+  test_invalid_port_rejection(*tk);
 
   fprintf(stderr, "test_http_server: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
