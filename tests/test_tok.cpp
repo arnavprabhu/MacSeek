@@ -544,6 +544,120 @@ static void test_chat_vectors() {
   }
 }
 
+static void test_chat_leading_system_turns() {
+  const std::string kEffort =
+      "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+
+  // 1. Single-system prompt in thinking and chat modes (add_generation_prompt true and false)
+  {
+    json::Value msgs;
+    CHECK(json::parse(R"([{"role":"system","content":"You are concise."}])", msgs));
+    std::string out;
+
+    // thinking mode, add_generation_prompt=true (default)
+    chat::Options o;
+    CHECK(chat::format(msgs, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>" + kEffort + "You are concise.<｜Assistant｜><think>");
+
+    // thinking mode, add_generation_prompt=false
+    o.add_generation_prompt = false;
+    CHECK(chat::format(msgs, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>" + kEffort + "You are concise.");
+
+    // chat mode, add_generation_prompt=true
+    o = chat::Options();
+    o.thinking_mode = "chat";
+    CHECK(chat::format(msgs, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>You are concise.<｜Assistant｜></think>");
+
+    // chat mode, add_generation_prompt=false
+    o.add_generation_prompt = false;
+    CHECK(chat::format(msgs, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>You are concise.");
+  }
+
+  // 2. system + assistant histories (with and without wo_eos and drop_thinking, thinking and chat modes)
+  {
+    json::Value msgs_eos;
+    CHECK(json::parse(
+        R"([{"role":"system","content":"sys"},{"role":"assistant","reasoning_content":"r0","content":"a0"}])",
+        msgs_eos));
+    json::Value msgs_wo_eos;
+    CHECK(json::parse(
+        R"([{"role":"system","content":"sys"},{"role":"assistant","reasoning_content":"r0","content":"a0","wo_eos":true}])",
+        msgs_wo_eos));
+    std::string out;
+
+    // thinking mode, drop_thinking=true (leading system is last user-like turn -> keep assistant reasoning)
+    chat::Options o;
+    o.add_generation_prompt = false;
+    CHECK(chat::format(msgs_eos, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>" + kEffort +
+                     "sys<｜Assistant｜><think>r0</think>a0<｜end▁of▁sentence｜>");
+
+    CHECK(chat::format(msgs_wo_eos, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>" + kEffort + "sys<｜Assistant｜><think>r0</think>a0");
+
+    // thinking mode, drop_thinking=false
+    o.drop_thinking = false;
+    CHECK(chat::format(msgs_eos, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>" + kEffort +
+                     "sys<｜Assistant｜><think>r0</think>a0<｜end▁of▁sentence｜>");
+
+    CHECK(chat::format(msgs_wo_eos, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>" + kEffort + "sys<｜Assistant｜><think>r0</think>a0");
+
+    // chat mode
+    o = chat::Options();
+    o.thinking_mode = "chat";
+    o.add_generation_prompt = false;
+    CHECK(chat::format(msgs_eos, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>sys<｜Assistant｜></think>a0<｜end▁of▁sentence｜>");
+
+    CHECK(chat::format(msgs_wo_eos, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>sys<｜Assistant｜></think>a0");
+  }
+
+  // 3. system + assistant + user histories (drop_thinking true vs false)
+  {
+    json::Value msgs;
+    CHECK(json::parse(
+        R"([{"role":"system","content":"sys"},{"role":"assistant","reasoning_content":"r0","content":"a0"},{"role":"user","content":"u1"}])",
+        msgs));
+    std::string out;
+
+    // drop_thinking=true: earlier assistant reasoning dropped and system transition uses </think>
+    chat::Options o;
+    CHECK(chat::format(msgs, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>" + kEffort +
+                     "sys<｜Assistant｜></think>a0<｜end▁of▁sentence｜><｜User｜>u1<｜Assistant｜><think>");
+
+    // drop_thinking=false: earlier assistant reasoning preserved and system transition uses <think>
+    o.drop_thinking = false;
+    CHECK(chat::format(msgs, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>" + kEffort +
+                     "sys<｜Assistant｜><think>r0</think>a0<｜end▁of▁sentence｜><｜User｜>u1<｜Assistant｜><think>");
+  }
+
+  // 4. Leading system followed by latest_reminder or another system message stays silent at index 0
+  {
+    json::Value msgs_rem;
+    CHECK(json::parse(
+        R"([{"role":"system","content":"sys"},{"role":"latest_reminder","content":"rem"},{"role":"user","content":"u"}])",
+        msgs_rem));
+    chat::Options o;
+    o.thinking_mode = "chat";
+    std::string out;
+    CHECK(chat::format(msgs_rem, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>sys<｜latest_reminder｜>rem<｜User｜>u<｜Assistant｜></think>");
+
+    json::Value msgs_multi_sys;
+    CHECK(json::parse(R"([{"role":"system","content":"s0"},{"role":"system","content":"s1"}])", msgs_multi_sys));
+    CHECK(chat::format(msgs_multi_sys, json::Value(), json::Value(), o, out));
+    CHECK(out == "<｜begin▁of▁sentence｜><｜System｜>s0<｜System｜>s1<｜Assistant｜></think>");
+  }
+}
+
 static void test_chat_misc() {
   json::Value msgs;
   json::parse(R"([{"role":"user","content":"hi"},{"role":"assistant","content":"yo","reasoning_content":"r1"},
@@ -3356,6 +3470,7 @@ static void test_tokenizer_special_id_bounds() {
 int main() {
   test_json();
   test_chat_vectors();
+  test_chat_leading_system_turns();
   test_chat_misc();
   test_chat_move_and_alloc();
   test_server_tokenize();
