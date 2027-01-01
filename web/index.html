@@ -2775,6 +2775,12 @@ $("#resetdefaults").addEventListener("click", () => {
 $("#greedy").addEventListener("click", () => { prefs.temperature = 0; savePrefs(); renderFields(); });
 const mobileMQ = matchMedia("(max-width: 860px)");
 let settingsOpen = !mobileMQ.matches;
+let curlDirty = false;
+let curlTimer = null;
+function isCurlVisible() {
+  const panel = $("#tab-settings");
+  return Boolean(settingsOpen && (!panel || !panel.hidden) && !document.hidden);
+}
 function setSettingsOpen(open) {
   settingsOpen = open;
   const m = $("#main");
@@ -2782,6 +2788,8 @@ function setSettingsOpen(open) {
   if (mobileMQ.matches) m.classList.toggle("showsettings-mobile", open);
   else m.classList.toggle("nosettings", !open);
   $("#togglesettings").setAttribute("aria-expanded", String(open));
+  if (curlDirty && isCurlVisible()) updateCurl();
+  else if (!isCurlVisible() && curlTimer !== null) { clearTimeout(curlTimer); curlTimer = null; curlDirty = true; }
 }
 mobileMQ.addEventListener("change", () => { setSettingsOpen(!mobileMQ.matches); renderBudget(); autosize(); });
 $("#togglesettings").addEventListener("click", () => setSettingsOpen(!settingsOpen));
@@ -2801,6 +2809,8 @@ function setSidebarTab(tab, moveFocus = false) {
   if (sPanel) sPanel.hidden = active !== "settings";
   if (ePanel) ePanel.hidden = active !== "engine";
   if (moveFocus && activeBtn) activeBtn.focus();
+  if (curlDirty && isCurlVisible()) updateCurl();
+  else if (!isCurlVisible() && curlTimer !== null) { clearTimeout(curlTimer); curlTimer = null; curlDirty = true; }
 }
 for (const b of sidebarTabs) {
   b.addEventListener("click", () => setSidebarTab(b.dataset.tab));
@@ -5483,18 +5493,24 @@ function refreshStats({ fromTimer = false } = {}) {
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     if (statsTimer !== null) { clearTimeout(statsTimer); statsTimer = null; }
+    if (curlTimer !== null) { clearTimeout(curlTimer); curlTimer = null; curlDirty = true; }
   } else {
     if (serverReachability === "online") loadProps();
     refreshStats();
+    if (curlDirty && isCurlVisible()) updateCurl();
   }
 });
 
 // ---------- server props & capabilities ----------
-let curlTimer = null;
-function updateCurl() {
+function updateCurl(force = false) {
   if (curlTimer !== null) { clearTimeout(curlTimer); curlTimer = null; }
+  if (!force && !isCurlVisible()) {
+    curlDirty = true;
+    return;
+  }
   const el = $("#api-curl");
   if (!el) return;
+  curlDirty = false;
   const codeEl = el.querySelector("code") || el;
   const payload = JSON.stringify(buildBody(true)).replace(/'/g, "'\\''");
   const authFlag = (apiKey || authRequired) ? " -H 'Authorization: Bearer $MACSEEK_API_KEY'" : "";
@@ -5503,7 +5519,11 @@ function updateCurl() {
   if (!el.classList.contains("copied")) codeEl.textContent = cmd;
 }
 function scheduleCurlUpdate(delayMs = 200) {
-  if (curlTimer !== null) clearTimeout(curlTimer);
+  if (curlTimer !== null) { clearTimeout(curlTimer); curlTimer = null; }
+  if (!isCurlVisible()) {
+    curlDirty = true;
+    return;
+  }
   curlTimer = setTimeout(() => {
     curlTimer = null;
     updateCurl();
@@ -5643,7 +5663,7 @@ if (apiKeyInput) {
 }
 renderApiBox();
 document.querySelectorAll("button.api").forEach((b) => b.addEventListener("click", async () => {
-  if (b.id === "api-curl" && curlTimer !== null) updateCurl();
+  if (b.id === "api-curl" && (curlTimer !== null || curlDirty)) updateCurl(true);
   const codeEl = b.querySelector("code") || b;
   const val = b.dataset.copy || codeEl.textContent;
   const ok = await copyText(val);
