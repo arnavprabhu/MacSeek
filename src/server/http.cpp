@@ -2842,7 +2842,7 @@ bool Server::handle_chat(int fd, const HttpRequest& rq, bool& keep_alive, const 
   const bool prompt_closed_think =
       last_assistant != std::string::npos &&
       prompt.find(chat::kThinkEnd, last_assistant + kAssistantMarker.size()) != std::string::npos;
-  const bool expect_think_end = thinking && !prompt_closed_think;
+  const bool expect_think_end = thinking && last_assistant != std::string::npos && !prompt_closed_think;
   if (!stream_ok)
     return send_response(fd, 400, error_json(stream_err), keep_alive, cors_hdrs, wto);
   if (!params_ok)
