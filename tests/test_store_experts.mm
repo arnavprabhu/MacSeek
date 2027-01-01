@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -96,6 +97,8 @@ int main() {
 
   // ---- T1: classes, misses, hits, data ----
   {
+    ms::ExpertCacheOptions def;
+    CHECK(!def.prefault_async, "async arena prefault must default to opt-in");
     ms::ExpertCache c(S.L, small_opts(plb, 14));
     printf("%s", c.describe().c_str());
     CHECK(c.classes().size() == 2, "classes %zu", c.classes().size());
@@ -326,6 +329,74 @@ int main() {
       CHECK(threw, "ExpertLayout::from_gguf rejects n_layers=%lld n_experts=%lld", (long long)nl, (long long)ne);
       unlink(gp.c_str());
     }
+  }
+
+  printf("-- T13 (async slot-guarded arena prefault: construct + concurrent demand + destroy)\n");
+  {
+    const char* tmp = getenv("TMPDIR");
+    std::string sp = std::string(tmp ? tmp : "/tmp") + "/ms_test_routing_async.txt";
+    FILE* f = fopen(sp.c_str(), "w");
+    fprintf(f, "# async arena prefault integration test\n");
+    for (int l = 0; l < NL; l++) {
+      for (int e = 0; e < NE; e++) fprintf(f, "%d ", 1000 - e);
+      fprintf(f, "\n");
+    }
+    fclose(f);
+
+    for (int mode = 0; mode < 2; mode++) {  // 0 = default policy; 1 = Static preloads consuming tail slots
+      for (int iter = 0; iter < 3; iter++) {
+        auto o = small_opts(plb, 20);
+        o.prefault = true;
+        o.prefault_async = true;         // opt-in async tail prefault
+        o.prefault_sync_bytes = 0;       // 12-slot per-class sync floor; all remaining slots are async tail
+        o.prefault_threads = 2;
+        o.prefault_headroom_bytes = 0;   // deterministic: don't stop based on host headroom in test
+        if (mode == 1) {
+          o.policy = ms::PolicyKind::Static;
+          o.stats_path = sp;
+          o.pin_fraction = 0.6;
+          o.preload_pinned = true;
+        }
+        ms::ExpertCache c(S.L, o);
+        constexpr int kThreads = 4;
+        std::vector<char> thread_ok(kThreads, 0);
+        std::vector<std::thread> demand;
+        for (int t = 0; t < kThreads; t++) {
+          demand.emplace_back([&, t] {
+            bool ok = true;
+            for (int i = 0; i < 32 && ok; i++) {
+              const int l = (i + t) % NL;
+              const int e = (i * 11 + t * 7) % NE;
+              int ids[2] = {e, (e + 5) % NE};
+              auto lease = c.ensure(l, ids, 2);
+              lease.wait();
+              ok &= check_view(S.L, l, ids[0], lease.views[0]);
+              ok &= check_view(S.L, l, ids[1], lease.views[1]);
+            }
+            thread_ok[(size_t)t] = ok ? 1 : 0;
+          });
+        }
+        for (auto& th : demand) th.join();
+        for (int t = 0; t < kThreads; t++)
+          CHECK(thread_ok[(size_t)t] != 0, "async prefault demand mode %d iter %d thread %d", mode, iter, t);
+      }
+    }
+
+    // Dedicated cancellation-in-flight coverage: larger arena with async tail and immediate destructor.
+    for (int iter = 0; iter < 2; iter++) {
+      auto o = small_opts(plb, 80);
+      o.prefault = true;
+      o.prefault_async = true;
+      o.prefault_sync_bytes = 0;
+      o.prefault_threads = 2;
+      o.prefault_headroom_bytes = 0;
+      ms::ExpertCache c(S.L, o);
+      int id = iter % NE;
+      auto lease = c.ensure(0, &id, 1);
+      lease.wait();
+      CHECK(check_view(S.L, 0, id, lease.views[0]), "async prefault immediate demand iter %d", iter);
+    }
+    unlink(sp.c_str());
   }
 
   unlink(S.path.c_str());
