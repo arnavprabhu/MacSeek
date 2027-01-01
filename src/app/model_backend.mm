@@ -508,6 +508,21 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
   Finish fin = Finish::Length;
   int32_t next_gpu_tok = first_tok;
   const bool use_spec = gpu_greedy && spec_k_ >= 2 && (bool)drafter_;
+  // Adaptive speculative gating (default on): K only pays off when the drafter's acceptance is high. On the
+  // M1 Max deployment K=6 is ~1.5x on repeated CJK text but 0.92-1.0x on English/code/JSON. Measure the real
+  // K=1 decode ms/token on the first steps of each request, then keep spec only while the recent spec steps'
+  // measured ms/token beats that baseline (window of the last 6 spec steps, >=4 samples, >10% slower disables
+  // speculation for the rest of the request; the next request starts fresh).
+  const bool spec_adapt = env_int("MACSEEK_SPEC_ADAPT", 1) != 0;
+  const int spec_adapt_warm = std::clamp<int>((int)env_int("MACSEEK_SPEC_ADAPT_WARM", 2), 0, 8);
+  bool spec_enabled = use_spec;
+  int spec_warm_left = (use_spec && spec_adapt) ? spec_adapt_warm : 0;
+  double spec_base_ms = 0.0;
+  int spec_base_steps = 0;
+  enum { kSpecGateWin = 6 };
+  double spec_win_ms[kSpecGateWin] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  int spec_win_tok[kSpecGateWin] = {0, 0, 0, 0, 0, 0};
+  int spec_win_n = 0, spec_win_pos = 0;
   if (use_spec) {
     const size_t ckpt_pos = (cut > 0 && cut <= prompt.size()) ? cut : prompt.size();
     drafter_->sync_prompt(prompt.data(), prompt.size(), ckpt_pos);
@@ -551,15 +566,21 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
       hist_.push_back(t);
       context_used_.store(hist_.size(), std::memory_order_relaxed);
       sampler_.observe_token(t, evicted_rep_tok);
-    } else if (use_spec) {
+    } else if (use_spec && spec_enabled) {
       drafter_->observe_one(t, true, last_m);
       int32_t in_buf[8], out_buf[8];
       float pred_p[8], out_m[8];
       int tier = 0;
-      int k = drafter_->propose(t, in_buf, tier, pred_p);
-      k = std::min(k, max_ctx_ - 1 - (int)hist_.size());
-      k = std::min(k, max_tokens - (int)gen.size());
-      for (int j = 1; j < k; j++) if (tok_.is_eog(in_buf[j])) { k = j; break; }
+      int k = 1;
+      const bool warm_step = spec_warm_left > 0;
+      if (warm_step) {
+        spec_warm_left--;  // K=1 calibration step: measures the real decode ms/token on this machine
+      } else {
+        k = drafter_->propose(t, in_buf, tier, pred_p);
+        k = std::min(k, max_ctx_ - 1 - (int)hist_.size());
+        k = std::min(k, max_tokens - (int)gen.size());
+        for (int j = 1; j < k; j++) if (tok_.is_eog(in_buf[j])) { k = j; break; }
+      }
       Timer tstep;
       if (k <= 1) {
         next_gpu_tok = m_->decode(t);
@@ -568,6 +589,7 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
         context_used_.store(hist_.size(), std::memory_order_relaxed);
         last_m = m_->last_margin();
         drafter_->record_step(1, 1, tstep.ms(), 0);
+        if (spec_adapt) { spec_base_ms += tstep.ms(); spec_base_steps++; }
       } else {
         float reach[8];
         reach[0] = 1.0f;
@@ -583,6 +605,29 @@ Finish ModelBackend::generate(const std::vector<int32_t>& prompt, const GenParam
           spec_steps_ = spec_steps;
           drafts_prop_ = drafts_prop;
           drafts_acc_ = drafts_acc;
+        }
+        if (spec_adapt && spec_base_steps > 0) {
+          spec_win_ms[spec_win_pos] = tstep.ms();
+          spec_win_tok[spec_win_pos] = keep;
+          spec_win_pos = (spec_win_pos + 1) % kSpecGateWin;
+          if (spec_win_n < kSpecGateWin) spec_win_n++;
+          if (spec_win_n >= 4) {
+            double ws = 0.0;
+            long wt = 0;
+            for (int w = 0; w < spec_win_n; w++) { ws += spec_win_ms[w]; wt += spec_win_tok[w]; }
+            const double base_ms = spec_base_ms / spec_base_steps;
+            if (wt > 0 && base_ms > 0.0 && ws / (double)wt > base_ms * 1.10) {
+              spec_enabled = false;
+              spec_win_n = 0;
+              spec_win_pos = 0;
+              {
+                std::lock_guard<std::mutex> g(smu_);
+                spec_active_ = false;
+              }
+              fprintf(stderr, "serve: spec adapt: disabled for this request (%.1f ms/tok vs decode baseline %.1f ms/tok, %d spec steps)\n",
+                      ws / (double)wt, base_ms, spec_steps);
+            }
+          }
         }
         for (int j = 0; j < keep; j++) hist_.push_back(in_buf[j]);
         context_used_.store(hist_.size(), std::memory_order_relaxed);
