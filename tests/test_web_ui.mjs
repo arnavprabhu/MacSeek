@@ -5589,11 +5589,16 @@ test("mobile dock caps #input autosize, condenses #budget-bar, and preserves des
   assert.ok(Number(trackEl.getAttribute("aria-valuenow")) > 0, "#budget-track aria-valuenow must remain updated on mobile");
   assert.ok(trackEl.getAttribute("aria-valuetext").includes("REMAINING"), "#budget-track aria-valuetext must preserve full accessible text on mobile");
 
-  // Verify mobile dock CSS structure & fallback rules in web/index.html.
+  // Verify universal & mobile dock CSS structure & fallback rules in web/index.html.
   const html = fs.readFileSync(HTML_PATH, "utf8");
   assert.ok(html.includes('<div class="dock-aux">'), "Auxiliary dock panels must be wrapped in .dock-aux");
+  assert.ok(html.includes("max-height: 48vh; max-height: 48dvh;"), "Base .dock must cap vertical height with dvh and vh fallback");
+  assert.ok(html.includes("overflow-y: auto; overscroll-behavior: contain;"), "Base .dock and .dock-aux must scroll internally with overscroll containment");
+  assert.ok(html.includes("max-height: 22vh; max-height: 22dvh;"), "Base .dock-aux must bound its scrollable height");
+  assert.ok(html.includes("max-height: min(24vh, 12rem); max-height: min(24dvh, 12rem);"), "Base #input must bound max-height with dvh and rem");
   assert.ok(html.includes("max-height: 42dvh"), "Mobile .dock must cap vertical height");
-  assert.ok(html.includes("grid-template-rows: auto minmax(200px, 1fr) auto;"), "Mobile .chat must reserve minmax(200px, 1fr) for #log");
+  assert.ok(html.includes("grid-template-rows: auto minmax(min(200px, 32dvh), 1fr) auto;"), "Mobile .chat must use viewport-proportional transcript floor");
+  assert.ok(html.includes("max-height: min(22vh, 6rem); max-height: min(22dvh, 6rem);"), "Mobile #input must bound max-height with dvh and rem");
   assert.ok(html.includes(".tile-box { width: 100%; height: 56px; }"), "Mobile .tile-box must shrink to 56px height alongside .tile-rm");
   assert.ok(html.includes(".tile-thumb { width: 56px; height: 100%; }"), "Mobile .tile-thumb must stay 56px wide without .tile-rm overlap");
   assert.ok(html.includes("@media (max-width: 640px)"), "Narrow mobile breakpoint must hide .text-att-drop-hint");
@@ -5880,6 +5885,84 @@ test("mobile Escape prioritizes #storage-import-confirm and focused #storage-imp
   assert.equal(h.document.activeElement, toggle);
 });
 
+test("zoom modal constrains #zoom-img inside flex .zoom-body with safe centering", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const frameRule = html.match(/\.zoom-frame\s*\{([^}]*)\}/);
+  const barRule = html.match(/\.zoom-bar\s*\{([^}]*)\}/);
+  const bodyRule = html.match(/\.zoom-body\s*\{([^}]*)\}/);
+  const imgRule = html.match(/\.zoom-body\s+img\s*\{([^}]*)\}/);
+
+  assert.ok(frameRule, ".zoom-frame rule must exist");
+  assert.match(frameRule[1], /max-width:\s*min\(92vw,\s*100%\)/);
+  assert.match(frameRule[1], /max-height:\s*min\(92vh,\s*100%\)/);
+  assert.match(frameRule[1], /max-height:\s*min\(92dvh,\s*100%\)/);
+  assert.match(frameRule[1], /min-width:\s*0/);
+  assert.match(frameRule[1], /min-height:\s*0/);
+  assert.match(frameRule[1], /overflow:\s*hidden/);
+
+  assert.ok(barRule, ".zoom-bar rule must exist");
+  assert.match(barRule[1], /flex-shrink:\s*0/);
+
+  assert.ok(bodyRule, ".zoom-body rule must exist");
+  assert.match(bodyRule[1], /flex:\s*1\s+1\s+auto/);
+  assert.match(bodyRule[1], /min-height:\s*0/);
+  assert.match(bodyRule[1], /min-width:\s*0/);
+  assert.match(bodyRule[1], /flex-direction:\s*column/);
+  assert.match(bodyRule[1], /align-items:\s*safe\s+center/);
+  assert.match(bodyRule[1], /justify-content:\s*safe\s+center/);
+  assert.match(bodyRule[1], /overflow:\s*auto/);
+
+  assert.ok(imgRule, ".zoom-body img rule must exist");
+  assert.match(imgRule[1], /max-width:\s*100%/);
+  assert.match(imgRule[1], /max-height:\s*100%/);
+  assert.match(imgRule[1], /min-width:\s*0/);
+  assert.match(imgRule[1], /min-height:\s*0/);
+  assert.match(imgRule[1], /width:\s*auto/);
+  assert.match(imgRule[1], /height:\s*auto/);
+  assert.match(imgRule[1], /flex:\s*0\s+1\s+auto/);
+  assert.match(imgRule[1], /object-fit:\s*contain/);
+  assert.doesNotMatch(imgRule[1], /max-height:\s*80vh/);
+  assert.doesNotMatch(imgRule[1], /max-width:\s*86vw/);
+});
+
+test("desktop .msg role column scales with rem units and guards .msg .who against overflow across desktop and mobile", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(styleMatch, "Expected <style> block");
+  const css = styleMatch[1];
+
+  // Desktop .msg uses clamp(112px, 7rem, 192px) for the role column so it stays 112px at 100% and scales cleanly up to 192px.
+  const msgRule = css.match(/\.msg\s*\{[^}]*\}/);
+  assert.ok(msgRule, "Expected desktop .msg rule");
+  assert.match(
+    msgRule[0],
+    /grid-template-columns:\s*clamp\(112px,\s*7rem,\s*192px\)\s+minmax\(0,\s*1fr\);/,
+    "Desktop .msg must use clamp(112px, 7rem, 192px) minmax(0, 1fr)"
+  );
+
+  // Desktop .msg .who includes min-width: 0 and overflow-wrap: anywhere to prevent divider crossing / body overlap.
+  const whoRule = css.match(/\.msg\s+\.who\s*\{[^}]*\}/);
+  assert.ok(whoRule, "Expected desktop .msg .who rule");
+  assert.match(whoRule[0], /\bmin-width:\s*0;/, ".msg .who must set min-width: 0");
+  assert.match(whoRule[0], /\boverflow-wrap:\s*anywhere;/, ".msg .who must set overflow-wrap: anywhere");
+
+  // Preserve role contrast/shading and forced-colors rules.
+  assert.match(css, /\.msg\.user\s+\.who\s*\{\s*background:\s*var\(--ink\);\s*color:\s*var\(--paper\);\s*\}/);
+  assert.match(css, /\.msg\.tool\s+\.who\s*\{\s*background:\s*var\(--code-bg\);\s*color:\s*var\(--ink\);\s*\}/);
+  const forcedMatch = css.match(/@media\s*\(forced-colors:\s*active\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(forcedMatch && forcedMatch[1].includes(".msg.user .who"), "Expected forced-colors .msg.user .who rule to remain intact");
+
+  // Mobile @media (max-width: 860px) preserves single-column stacking and adds flex-wrap: wrap on .msg .who.
+  const mobileMatch = css.match(/@media\s*\(max-width:\s*860px\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(mobileMatch, "Expected @media (max-width: 860px) block");
+  const mobileBlock = mobileMatch[1];
+  assert.match(mobileBlock, /\.msg\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\);\s*\}/);
+  const mobileWho = mobileBlock.match(/\.msg\s+\.who\s*\{[^}]*\}/);
+  assert.ok(mobileWho, "Expected mobile .msg .who rule");
+  assert.match(mobileWho[0], /\bflex-direction:\s*row;/, "Mobile .msg .who must keep row header layout");
+  assert.match(mobileWho[0], /\bflex-wrap:\s*wrap;/, "Mobile .msg .who must set flex-wrap: wrap");
+});
+
 test("hidden #api-curl defers serialization and timers across collapsed sidebar, Engine tab, and hidden document, then flushes on reveal", () => {
   const h = createHarness([{ role: "user", content: "Initial message" }]);
   const curlEl = h.byId.get("api-curl");
@@ -6000,4 +6083,28 @@ test("clicking #api-curl forces fresh serialization when dirty even if hidden (m
   assert.equal(h.copied.length, 1);
   assert.equal(h.copied[0], curlEl.dataset.copy);
   assert.ok(h.copied[0].includes("Mobile start"));
+});
+test("@media (prefers-reduced-motion: reduce) uses var(--mute) for .progress.indet i and forced-colors matches specificity", () => {
+  const html = fs.readFileSync(HTML_PATH, "utf8");
+  const styleBlock = html.match(/<style>([\s\S]*?)<\/style>/)[1];
+
+  const rmMatch = styleBlock.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(rmMatch, "Expected @media (prefers-reduced-motion: reduce) block in web/index.html");
+  const rmBlock = rmMatch[1];
+
+  const indetRule = rmBlock.match(/\.progress\.indet\s+i\s*\{([^}]*background:[^}]*)\}/);
+  assert.ok(indetRule, "Expected .progress.indet i background rule inside @media (prefers-reduced-motion: reduce)");
+  assert.match(indetRule[1], /left:\s*0;/);
+  assert.match(indetRule[1], /width:\s*100%;/);
+  assert.match(indetRule[1], /background:\s*var\(--mute\);/);
+  assert.doesNotMatch(rmBlock, /\.progress\.indet\s+i\s*\{[^}]*opacity:/, "Must not dim .progress.indet i via opacity");
+
+  const fcStart = styleBlock.indexOf("@media (forced-colors: active)");
+  assert.notEqual(fcStart, -1, "Expected @media (forced-colors: active) block in web/index.html");
+  const fcBlock = styleBlock.slice(fcStart);
+  assert.match(
+    fcBlock,
+    /\.progress\s+i\s*,\s*\.progress\.indet\s+i\s*,[\s\S]*?\{\s*forced-color-adjust:\s*none;\s*background:\s*Highlight;\s*\}/,
+    "Expected .progress.indet i in forced-colors Highlight rule to match (0,2,1) specificity",
+  );
 });

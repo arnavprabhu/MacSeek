@@ -21,11 +21,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -165,6 +169,32 @@ inline void partition_arena_equal_split(std::vector<ExpertClassInfo>& classes, i
     c.n_slots += (int)add;
     rem -= add * c.slot_bytes;
   }
+}
+
+// Parse routing statistics file (nl lines of ne non-negative finite demand access counts). Pure C++, no Metal deps.
+inline bool parse_routing_stats(const std::string& path, int nl, int ne, std::vector<double>& out) {
+  if (nl <= 0 || ne <= 0 || (uint64_t)nl > (uint64_t)std::numeric_limits<int>::max() / (uint64_t)ne) {
+    out.clear();
+    return false;
+  }
+  std::ifstream in(path);
+  if (!in) return false;
+  std::vector<double> tmp((size_t)nl * (size_t)ne, 0.0);
+  std::string line;
+  int l = 0;
+  while (std::getline(in, line) && l < nl) {
+    if (line.empty() || line[0] == '#') continue;
+    std::istringstream ss(line);
+    for (int e = 0; e < ne; e++) {
+      double v = 0.0;
+      if (!(ss >> v) || !std::isfinite(v) || v < 0.0) return false;
+      tmp[(size_t)l * (size_t)ne + (size_t)e] = v;
+    }
+    l++;
+  }
+  if (l != nl) return false;
+  out.swap(tmp);
+  return true;
 }
 
 enum class PolicyKind { LRU, LFU, Static };
@@ -340,11 +370,11 @@ class ExpertCache {
   void evict_locked(int s);
   void load_locked(int s, uint32_t key, int prio);
   void flush_submits(uint64_t batch_id = 0);   // submit requests queued by load_locked (call after dropping mu_)
-  void on_loaded(int s, uint64_t bytes);
+  void on_loaded(int s, uint64_t bytes, int errors);
   ExpertView view_locked(int s) const;
   void release_slots(const std::vector<int>& slots);
   void complete_tickets_locked();
-  uint32_t key(int layer, int e) const { return (uint32_t)(layer * L_.n_experts + e); }
+  uint32_t key(int layer, int e) const { return (uint32_t)((uint64_t)layer * (uint64_t)L_.n_experts + (uint64_t)e); }
 
   ExpertLayout L_;
   ExpertCacheOptions o_;

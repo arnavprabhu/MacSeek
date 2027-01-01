@@ -108,6 +108,12 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
   if (o_.align == 0) o_.align = 1;
   if (o_.align > kPage || (o_.align & (o_.align - 1))) { fprintf(stderr, "experts: align must be a power of 2 <= 16384\n"); abort(); }
   const int NL = L_.n_layers, NE = L_.n_experts;
+  if (NL <= 0 || NE <= 0 || (uint64_t)NL > (uint64_t)std::numeric_limits<int>::max() / (uint64_t)NE ||
+      (int)L_.layers.size() < NL) {
+    fprintf(stderr, "experts: invalid layout dimensions (%d layers x %d experts, layers.size=%zu)\n",
+            NL, NE, L_.layers.size());
+    abort();
+  }
   // ---- size classes: exact per-layer regions (max over experts of the 16K-rounded span at offset mod 16K) ----
   L_.build_classes(o_.class_slack_pct, classes_, layer_class_);
   // ---- split the arena across classes ----
@@ -132,13 +138,13 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
     }
     std::vector<std::pair<double, uint32_t>> rank;
     for (int l = 0; l < NL; l++)
-      for (int e = 0; e < NE; e++) rank.push_back({rstats[(size_t)l * NE + e] / classes_[layer_class_[l]].slot_bytes, (uint32_t)(l * NE + e)});
+      for (int e = 0; e < NE; e++) rank.push_back({rstats[(size_t)l * (size_t)NE + (size_t)e] / classes_[layer_class_[l]].slot_bytes, (uint32_t)((uint64_t)l * (uint64_t)NE + (uint64_t)e)});
     std::sort(rank.begin(), rank.end(), [](auto& a, auto& b) { return a.first > b.first; });
     std::vector<int> taken(C, 0);
     for (auto& r : rank) {
       int c = layer_class_[r.second / NE];
       if (classes_[c].slot_bytes > budget) continue;
-      if (taken[c] + classes_[c].n_slots >= (int)(NE * classes_[c].layers.size())) continue;
+      if ((uint64_t)taken[c] + (uint64_t)classes_[c].n_slots >= (uint64_t)NE * (uint64_t)classes_[c].layers.size()) continue;
       taken[c]++; budget -= classes_[c].slot_bytes;
     }
     for (int c = 0; c < C; c++) classes_[c].n_slots += taken[c];
@@ -209,7 +215,7 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
     slot_ready_[s].store(0, std::memory_order_relaxed);
     slot_gu_ready_[s].store(0, std::memory_order_relaxed);
   }
-  p_->policy->init(sc, C, NL * NE);
+  p_->policy->init(sc, C, (int)((uint64_t)NL * (uint64_t)NE));
   // ---- I/O ----
   pool_ = std::make_unique<IoPool>(o_.io_threads, kPage);
   if (!o_.dry_io && !p_->bufs.empty()) resident_ = Device::get().add_resident(p_->bufs);
@@ -322,12 +328,14 @@ void ExpertCache::load_locked(int s, uint32_t k, int prio) {
     return;
   }
   req->priority = prio;
-  req->on_gu_done = [this, s]() {
+  IoRequest* rp = req.get();
+  req->on_gu_done = [this, s, rp]() {
+    if (rp->errors.load(std::memory_order_acquire) != 0) return;
     slot_gu_ready_[s].store(1, std::memory_order_release);
     std::lock_guard<std::mutex> g(mu_);
     cv_.notify_all();
   };
-  req->on_done = [this, s](IoRequest& r) { on_loaded(s, r.bytes.load()); };
+  req->on_done = [this, s](IoRequest& r) { on_loaded(s, r.bytes.load(), r.errors.load()); };
   x.req = req.get();
   x.req_sp = req;
   to_submit_.push_back(std::move(req));
@@ -345,7 +353,7 @@ void ExpertCache::complete_tickets_locked() {
   if (p_->done != before) p_->io_ev.signaledValue = p_->done;
 }
 
-void ExpertCache::on_loaded(int s, uint64_t bytes) {
+void ExpertCache::on_loaded(int s, uint64_t bytes, int errors) {
   std::lock_guard<std::mutex> g(mu_);
   Slot& x = slots_[s];
   const int layer = (int)(x.key / L_.n_experts);
@@ -365,6 +373,29 @@ void ExpertCache::on_loaded(int s, uint64_t bytes) {
     inflight_--;
     cv_.notify_all();
     return;
+  }
+  if (errors > 0) {
+    const int expert = (int)(x.key % L_.n_experts);
+    if (x.ref == 0 && x.waiters.empty()) {
+      fprintf(stderr, "experts: I/O read error (%d) on prefetch layer %d expert %d; dropping slot %d\n",
+              errors, layer, expert, s);
+      if (x.key != ~0u) {
+        if (!x.pinned) p_->policy->on_evict(s, x.key);
+        else if (!p_->pin_count.empty() && p_->pin_count[x.cls] > 0) p_->pin_count[x.cls]--;
+        map_[x.key] = -1;
+      }
+      if (x.prefetched && !x.used) stats_[layer].prefetch_wasted++;
+      x.key = ~0u; x.state = Empty; x.prefetched = x.used = x.pinned = x.cancelled = false;
+      slot_ready_[s].store(0, std::memory_order_release);
+      slot_gu_ready_[s].store(0, std::memory_order_release);
+      free_[x.cls].push_back(s);
+      inflight_--;
+      cv_.notify_all();
+      return;
+    }
+    fprintf(stderr, "experts: fatal I/O read error (%d) on demand load layer %d expert %d (slot %d)\n",
+            errors, layer, expert, s);
+    abort();
   }
   x.state = Ready;
   slot_gu_ready_[s].store(1, std::memory_order_release);
@@ -837,17 +868,7 @@ bool ExpertCache::write_routing_stats(const std::string& path) const {
 }
 
 bool ExpertCache::read_routing_stats(const std::string& path, int nl, int ne, std::vector<double>& out) {
-  std::ifstream in(path);
-  if (!in) return false;
-  out.assign((size_t)nl * ne, 0.0);
-  std::string line; int l = 0;
-  while (std::getline(in, line) && l < nl) {
-    if (line.empty() || line[0] == '#') continue;
-    std::istringstream ss(line);
-    for (int e = 0; e < ne; e++) if (!(ss >> out[(size_t)l * ne + e])) return false;
-    l++;
-  }
-  return l == nl;
+  return parse_routing_stats(path, nl, ne, out);
 }
 
 }  // namespace ms
