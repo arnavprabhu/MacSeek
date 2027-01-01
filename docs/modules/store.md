@@ -88,7 +88,11 @@ stats the arena is split as equal slots per layer. With a routing-statistics fil
 count/byte over all (layer, expert), with a floor of 16 slots per layer. Pools are split into MTLBuffers of
 <= min(maxBufferLength, 8 GiB) whole slots (`cache.buffers()` gives them for a residency set). With
 `prefault` (default on), every arena page is touched at startup by 8 threads, which keeps zero-fill page faults
-(~2 µs per 16 KiB page, ~1 ms per expert) off the miss path. `wire` (`MACSEEK_ARENA_MLOCK=1`) mlocks the arena
+(~2 µs per 16 KiB page, ~1 ms per expert) off the miss path. Opt-in `MACSEEK_ARENA_PREFAULT_ASYNC=1` (default
+`0`) instead touches only a bounded low-index prefix synchronously (`MACSEEK_ARENA_PREFAULT_SYNC_MB`, default
+`512` MiB with a 12-slot per-class floor) and faults untouched tail free slots in low-priority background workers
+(`MACSEEK_ARENA_PREFAULT_THREADS`, default `2`), halting early on swap growth or low available memory and
+cancelling/joining on destruction. `wire` (`MACSEEK_ARENA_MLOCK=1`) mlocks the arena
 instead, so it is never compressed or paged out. Recommended in production once the arena is sized with memguard
 (not default, because wiring ~40 GB fails loudly if memory is short).
 

@@ -625,11 +625,11 @@ void test_arena_prefault_planning() {
     CHECK(p.mode == ArenaPrefaultMode::Disabled);
   }
 
-  // 5b. MACSEEK_ARENA_PREFAULT_ASYNC=0 rollback -> exact legacy SyncFull mode.
+  // 5b. Default (opt-in async disabled) and MACSEEK_ARENA_PREFAULT_ASYNC=0 -> exact legacy SyncFull mode.
   {
     ArenaPrefaultConfig cfg;
-    cfg.prefault = true;
-    cfg.async = false;
+    CHECK(!cfg.async);
+    CHECK(!ExpertCacheOptions{}.prefault_async);
     auto p = plan_arena_prefault(classes, cfg);
     CHECK(p.mode == ArenaPrefaultMode::SyncFull);
     CHECK(p.sync_slots_per_class[0] == 1000);
@@ -640,9 +640,10 @@ void test_arena_prefault_planning() {
     CHECK(p.bg_threads == 0);
   }
 
-  // 5c. Default SyncPrefixAsyncTail with 512 MiB budget and floor 12 slots/class.
+  // 5c. Opt-in SyncPrefixAsyncTail with 512 MiB budget and floor 12 slots/class.
   {
     ArenaPrefaultConfig cfg;
+    cfg.async = true;
     cfg.sync_budget_bytes = 512 * kMiB;
     cfg.min_slots_per_class = 12;
     cfg.bg_threads = 2;
@@ -662,6 +663,7 @@ void test_arena_prefault_planning() {
   // 5d. Tiny sync budget (0 MiB) still enforces safe per-class slot floor.
   {
     ArenaPrefaultConfig cfg;
+    cfg.async = true;
     cfg.sync_budget_bytes = 0;
     cfg.min_slots_per_class = 12;
     cfg.bg_threads = 99;  // clamped to 8
@@ -678,6 +680,7 @@ void test_arena_prefault_planning() {
   // 5e. Sync budget >= total arena -> all slots prefaulted synchronously, 0 bg threads spawned.
   {
     ArenaPrefaultConfig cfg;
+    cfg.async = true;
     cfg.sync_budget_bytes = 64 * kGiB;
     auto p = plan_arena_prefault(classes, cfg);
     CHECK(p.mode == ArenaPrefaultMode::SyncPrefixAsyncTail);
@@ -726,6 +729,7 @@ void test_arena_prefault_claim_order_and_exclusivity() {
   classes[1].n_slots = 6;
 
   ArenaPrefaultConfig cfg;
+  cfg.async = true;
   cfg.min_slots_per_class = 2;
   cfg.sync_budget_bytes = 0;
   cfg.bg_threads = 2;
@@ -774,6 +778,115 @@ void test_arena_prefault_claim_order_and_exclusivity() {
   CHECK(std::find(free_lists[1].begin(), free_lists[1].end(), 11) != free_lists[1].end());
 }
 
+void test_arena_prefault_preloaded_slots() {
+  // Static-policy preload consumes low-index free slots (including async tail slots) before background prefault
+  // workers spawn. The scheduler must skip those absent slots cleanly and finalize Completed with no hangs or leaks.
+  std::vector<ExpertClassInfo> classes(2);
+  classes[0].slot_bytes = 64 * 1024;
+  classes[0].n_slots = 6;
+  classes[1].slot_bytes = 64 * 1024;
+  classes[1].n_slots = 6;
+
+  ArenaPrefaultConfig cfg;
+  cfg.async = true;
+  cfg.min_slots_per_class = 2;
+  cfg.sync_budget_bytes = 0;
+  cfg.bg_threads = 2;
+  const ArenaPrefaultPlan plan = plan_arena_prefault(classes, cfg);
+  CHECK(plan.total_sync_slots == 4 && plan.total_async_slots == 8);
+
+  const std::atomic<bool> never_cancel{false};
+  MemStatus base;
+  base.total = 64 * kGiB;
+  base.available = 20 * kGiB;
+
+  // 5j. Partial preload: class 0 preloads 0,1 (sync) + 2,3 (async tail); class 1 preloads 6,7 (sync) + 8,9 (tail).
+  {
+    std::vector<std::vector<char>> bufs(12, std::vector<char>(64 * 1024, 0));
+    auto free_lists = make_free_lists(classes);
+    for (int s : {0, 1, 2, 3}) {
+      CHECK(free_lists[0].back() == s);
+      free_lists[0].pop_back();
+    }
+    for (int s : {6, 7, 8, 9}) {
+      CHECK(free_lists[1].back() == s);
+      free_lists[1].pop_back();
+    }
+    CHECK(free_lists[0].size() == 2 && free_lists[1].size() == 2);
+
+    std::mutex mu;
+    std::condition_variable cv;
+    ArenaPrefaultScheduler sched;
+    sched.init(classes, plan);
+    run_arena_prefault_worker(
+        sched, mu, cv, free_lists,
+        [&](int, int slot, const std::atomic<bool>& cancel_flag) {
+          return prefault_touch_pages(bufs[(size_t)slot].data(), bufs[(size_t)slot].size(), 16384, cancel_flag, 1);
+        },
+        base, [&] { return base; }, 0, 0, 4);
+
+    CHECK(sched.in_progress_locked() == 0);
+    const auto st = sched.stats_locked();
+    CHECK(st.stop_reason == PrefaultStopReason::Completed);
+    CHECK(st.sync_slots_touched == 4);
+    CHECK(st.async_slots_claimed == 4);
+    CHECK(st.async_slots_completed == 4);
+    CHECK(sched.slot_state_locked(2) == SlotPrefaultState::Untouched);
+    CHECK(sched.slot_state_locked(3) == SlotPrefaultState::Untouched);
+    CHECK(sched.slot_state_locked(8) == SlotPrefaultState::Untouched);
+    CHECK(sched.slot_state_locked(9) == SlotPrefaultState::Untouched);
+    CHECK(sched.slot_state_locked(4) == SlotPrefaultState::Touched);
+    CHECK(sched.slot_state_locked(5) == SlotPrefaultState::Touched);
+    CHECK(sched.slot_state_locked(10) == SlotPrefaultState::Touched);
+    CHECK(sched.slot_state_locked(11) == SlotPrefaultState::Touched);
+    CHECK(free_lists[0].size() == 2 && free_lists[1].size() == 2);
+  }
+
+  // 5k. All async tail slots preloaded/absent from free lists -> workers exit immediately with terminal Completed.
+  {
+    std::vector<std::vector<char>> bufs(12, std::vector<char>(64 * 1024, 0));
+    auto free_lists = make_free_lists(classes);
+    for (int i = 0; i < 6; i++) free_lists[0].pop_back();
+    for (int i = 0; i < 6; i++) free_lists[1].pop_back();
+    CHECK(free_lists[0].empty() && free_lists[1].empty());
+
+    std::mutex mu;
+    std::condition_variable cv;
+    ArenaPrefaultScheduler sched;
+    sched.init(classes, plan);
+    run_arena_prefault_worker(
+        sched, mu, cv, free_lists,
+        [&](int, int slot, const std::atomic<bool>& cancel_flag) {
+          return prefault_touch_pages(bufs[(size_t)slot].data(), bufs[(size_t)slot].size(), 16384, cancel_flag, 1);
+        },
+        base, [&] { return base; }, 0, 0, 4);
+
+    CHECK(sched.in_progress_locked() == 0);
+    const auto st = sched.stats_locked();
+    CHECK(st.stop_reason == PrefaultStopReason::Completed);
+    CHECK(st.async_slots_claimed == 0 && st.async_slots_completed == 0);
+    CHECK(free_lists[0].empty() && free_lists[1].empty());
+  }
+
+  // finalize_locked must not mark Completed while another worker still has an in-progress claimed slot, and must
+  // preserve an earlier pressure stop reason.
+  {
+    auto free_lists = make_free_lists(classes);
+    ArenaPrefaultScheduler sched;
+    sched.init(classes, plan);
+    int cls = -1, slot = -1;
+    CHECK(sched.claim_next_locked(free_lists, cls, slot));
+    sched.finalize_locked();
+    CHECK(sched.stats_locked().stop_reason == PrefaultStopReason::None);
+    MemStatus low = base;
+    low.available = 1;
+    CHECK(!sched.check_and_record_pressure_locked(base, low, 3 * kGiB, 0));
+    sched.finalize_locked();
+    CHECK(sched.stats_locked().stop_reason == PrefaultStopReason::LowAvailableMemory);
+    sched.release_slot_locked(free_lists, cls, slot, false);
+  }
+}
+
 void test_arena_prefault_concurrent_demand_and_teardown() {
   constexpr size_t kPage = 16384;
   constexpr size_t kPagesPerSlot = 8;  // 128 KiB per slot
@@ -786,6 +899,7 @@ void test_arena_prefault_concurrent_demand_and_teardown() {
   classes[1].n_slots = 40;
 
   ArenaPrefaultConfig cfg;
+  cfg.async = true;
   cfg.min_slots_per_class = 4;
   cfg.sync_budget_bytes = 0;
   cfg.bg_threads = 2;
@@ -995,6 +1109,7 @@ int main() {
   test_arena_prefault_planning();
   test_arena_prefault_pressure_checks();
   test_arena_prefault_claim_order_and_exclusivity();
+  test_arena_prefault_preloaded_slots();
   test_arena_prefault_concurrent_demand_and_teardown();
   printf("test_startup_helpers: all checks OK\n");
   return 0;

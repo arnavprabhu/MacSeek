@@ -128,7 +128,7 @@ void test_core_roofline_flags() {
     CHECK(ms::env_f("MACSEEK_ARENA_GB", 0.0) == 0.0, "MACSEEK_ARENA_GB default 0");
     CHECK(ms::env_f("MACSEEK_ARENA_CAP_GB", 45.5) == 45.5, "MACSEEK_ARENA_CAP_GB default 45.5");
     CHECK(ms::env_int("MACSEEK_ARENA_PREFAULT", 1) != 0, "MACSEEK_ARENA_PREFAULT default 1");
-    CHECK(ms::env_int("MACSEEK_ARENA_PREFAULT_ASYNC", 1) != 0, "MACSEEK_ARENA_PREFAULT_ASYNC default 1");
+    CHECK(ms::env_int("MACSEEK_ARENA_PREFAULT_ASYNC", 0) == 0, "MACSEEK_ARENA_PREFAULT_ASYNC default 0 (opt-in)");
     CHECK(ms::env_int("MACSEEK_ARENA_PREFAULT_SYNC_MB", 512) == 512, "MACSEEK_ARENA_PREFAULT_SYNC_MB default 512");
     CHECK(ms::env_int("MACSEEK_ARENA_PREFAULT_THREADS", 2) == 2, "MACSEEK_ARENA_PREFAULT_THREADS default 2");
     CHECK(ms::env_int("MACSEEK_ARENA_MLOCK", 0) == 0, "MACSEEK_ARENA_MLOCK default 0");
@@ -142,7 +142,7 @@ void test_core_roofline_flags() {
     ScopedEnv o_hr("MACSEEK_HEADROOM_GB", "4.0");
     ScopedEnv o_pl("MACSEEK_PLANNED_GB", "3.0");
     ScopedEnv o_pf("MACSEEK_ARENA_PREFAULT", "0");
-    ScopedEnv o_pfa("MACSEEK_ARENA_PREFAULT_ASYNC", "0");
+    ScopedEnv o_pfa("MACSEEK_ARENA_PREFAULT_ASYNC", "1");
     ScopedEnv o_pfs("MACSEEK_ARENA_PREFAULT_SYNC_MB", "256");
     ScopedEnv o_pft("MACSEEK_ARENA_PREFAULT_THREADS", "4");
     ScopedEnv o_ml("MACSEEK_ARENA_MLOCK", "1");
@@ -159,7 +159,7 @@ void test_core_roofline_flags() {
     uint64_t arena = ms::recommend_arena_bytes_for(m128, planned, headroom, cap, gpu_budget);
     CHECK(arena == (96ull << 30), "env-driven 128 GiB arena: got %.2f GiB, expected 96.00 GiB", arena / 1073741824.0);
     CHECK(ms::env_int("MACSEEK_ARENA_PREFAULT", 1) == 0, "MACSEEK_ARENA_PREFAULT=0");
-    CHECK(ms::env_int("MACSEEK_ARENA_PREFAULT_ASYNC", 1) == 0, "MACSEEK_ARENA_PREFAULT_ASYNC=0");
+    CHECK(ms::env_int("MACSEEK_ARENA_PREFAULT_ASYNC", 0) == 1, "MACSEEK_ARENA_PREFAULT_ASYNC=1 opt-in");
     CHECK(ms::env_int("MACSEEK_ARENA_PREFAULT_SYNC_MB", 512) == 256, "MACSEEK_ARENA_PREFAULT_SYNC_MB=256");
     CHECK(ms::env_int("MACSEEK_ARENA_PREFAULT_THREADS", 2) == 4, "MACSEEK_ARENA_PREFAULT_THREADS=4");
     CHECK(ms::env_int("MACSEEK_ARENA_MLOCK", 0) == 1, "MACSEEK_ARENA_MLOCK=1");

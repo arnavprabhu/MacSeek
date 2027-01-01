@@ -92,7 +92,7 @@ enum class SlotPrefaultState : uint8_t {
 
 struct ArenaPrefaultConfig {
   bool prefault = true;                        // MACSEEK_ARENA_PREFAULT
-  bool async = true;                           // MACSEEK_ARENA_PREFAULT_ASYNC (0 = legacy sync full)
+  bool async = false;                          // MACSEEK_ARENA_PREFAULT_ASYNC (default 0 = legacy sync full)
   bool wired = false;                          // true when mlock succeeded
   bool dry_io = false;                         // true in dry_io simulation
   uint64_t sync_budget_bytes = 512ull << 20;   // MACSEEK_ARENA_PREFAULT_SYNC_MB
@@ -152,7 +152,8 @@ class ArenaPrefaultScheduler {
   bool check_and_record_pressure_locked(const MemStatus& baseline, const MemStatus& current, uint64_t headroom_bytes,
                                         uint64_t swap_slack_bytes = 0);
 
-  // Finalize stop_reason when a worker exits. Caller must hold cache mutex.
+  // Finalize stop_reason when a worker exits without an earlier terminal reason (cancelled, pressure, completion).
+  // Does not mark Completed while another worker still owns an in-progress slot. Caller must hold cache mutex.
   void finalize_locked();
 
   void cancel() { cancelled_.store(true, std::memory_order_release); }

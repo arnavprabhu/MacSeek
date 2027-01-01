@@ -85,7 +85,7 @@ ExpertCacheOptions ExpertCacheOptions::from_env() {
   std::string p = env_str("MACSEEK_POLICY", def_pol);
   o.policy = p == "lfu" ? PolicyKind::LFU : p == "static" ? PolicyKind::Static : PolicyKind::LRU;
   o.prefault = env_int("MACSEEK_ARENA_PREFAULT", 1) != 0;
-  o.prefault_async = env_int("MACSEEK_ARENA_PREFAULT_ASYNC", 1) != 0;
+  o.prefault_async = env_int("MACSEEK_ARENA_PREFAULT_ASYNC", 0) != 0;
   long sync_mb = env_int("MACSEEK_ARENA_PREFAULT_SYNC_MB", 512);
   o.prefault_sync_bytes = sync_mb > 0 ? ((size_t)sync_mb << 20) : 0;
   o.prefault_threads = std::clamp<int>((int)env_int("MACSEEK_ARENA_PREFAULT_THREADS", 2), 1, 8);
@@ -281,6 +281,7 @@ ExpertCache::ExpertCache(const ExpertLayout& layout, const ExpertCacheOptions& o
     }
   }
   // ---- background slot-guarded tail prefault (spawned last after all cache state is initialized) ----
+  // Slots consumed by static preloads above are already absent from free_, so workers only see remaining free slots.
   if (pf_plan.mode == ArenaPrefaultMode::SyncPrefixAsyncTail && pf_plan.total_async_slots > 0 && pf_plan.bg_threads > 0) {
     p_->prefault_mem_base = mem_status();
     p_->prefault_sched.init(classes_, pf_plan);

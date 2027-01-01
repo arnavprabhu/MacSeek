@@ -236,8 +236,9 @@ struct ExpertCacheOptions {
   bool dry_io = false;              // policy simulation: no reads, slots become ready immediately
   bool prefault = true;             // touch every arena page at startup (parallel): no zero-fill faults on the miss
                                     // path (~2 µs per 16 KiB page = ~1 ms per expert otherwise); env MACSEEK_ARENA_PREFAULT
-  bool prefault_async = true;       // prefault only a sync low-index prefix at startup and fault tail free slots in
-                                    // background workers (0 = legacy sync full prefault); env MACSEEK_ARENA_PREFAULT_ASYNC
+  bool prefault_async = false;      // opt-in: prefault only a sync low-index prefix at startup and fault tail free
+                                    // slots in background workers (0 = default legacy sync full prefault);
+                                    // env MACSEEK_ARENA_PREFAULT_ASYNC
   size_t prefault_sync_bytes = 512ull << 20;  // sync prefix byte budget across classes; env MACSEEK_ARENA_PREFAULT_SYNC_MB
   int prefault_threads = 2;         // low-priority background prefault workers (1..8); env MACSEEK_ARENA_PREFAULT_THREADS
   uint64_t prefault_headroom_bytes = 3ull << 30;  // halt background prefault if available RAM drops below headroom; env MACSEEK_HEADROOM_GB

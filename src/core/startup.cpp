@@ -672,7 +672,8 @@ bool ArenaPrefaultScheduler::claim_next_locked(std::vector<std::vector<int>>& fr
     }
   }
 
-  // No untouched slots remain in free_lists (remaining ones are either in progress or already claimed by demand).
+  // No untouched slots remain in free_lists: remaining untouched slot IDs are either in progress or were consumed
+  // by demand/static preloads and are absent from free_lists. Finalize cleanly once no worker owns a slot.
   if (in_progress_ == 0) {
     remaining_untouched_ = 0;
     halted_ = true;
@@ -713,9 +714,11 @@ bool ArenaPrefaultScheduler::check_and_record_pressure_locked(const MemStatus& b
 }
 
 void ArenaPrefaultScheduler::finalize_locked() {
-  if (stats_.stop_reason == PrefaultStopReason::None) {
-    stats_.stop_reason =
-        cancelled_.load(std::memory_order_acquire) ? PrefaultStopReason::Cancelled : PrefaultStopReason::Completed;
+  if (stats_.stop_reason != PrefaultStopReason::None) return;
+  if (cancelled_.load(std::memory_order_acquire)) {
+    stats_.stop_reason = PrefaultStopReason::Cancelled;
+  } else if (halted_ || in_progress_ == 0) {
+    stats_.stop_reason = PrefaultStopReason::Completed;
   }
 }
 
@@ -758,6 +761,8 @@ void run_arena_prefault_worker(
       const MemStatus current = mem_probe_fn();
       std::lock_guard<std::mutex> g(mu);
       if (!sched.check_and_record_pressure_locked(baseline_mem, current, headroom_bytes, swap_slack_bytes)) {
+        sched.finalize_locked();
+        cv.notify_all();
         return;
       }
     }
