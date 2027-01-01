@@ -145,6 +145,9 @@ struct State {
   Buffer ulist, ucount;           // prefill: union of candidate blocks per 2-query tile, int [n/2][4096], int [n/2]
   Buffer dec_cnt;                 // decode fused combine: uint [16] last-threadgroup counters (self-resetting)
 };
+inline bool pf_folded_active(const State& s, int n) {
+  return s.opt.pf_mpp && (bool)s.pfQ && s.pf_fold_ok && n > 1;
+}
 void init(State& s, const Options& o);
 // Buffers that make up the persistent attention state after `pos` tokens (for save/load snapshots), with the number
 // of meaningful bytes from the start of each buffer: 40 window rings, 4 x (compressed KV rows, index-key rows,
@@ -166,7 +169,8 @@ struct LayerIO {
   Buffer kv;         // [n][512]      wkv x (pre-norm)
   Buffer kv_norm;    // [512]         attn_kv_a_norm weight
   Buffer sinks;      // [64]
-  Buffer out;        // [n][64][512]  attention output after inverse rope (before wo_a / its fp8 sim)
+  Buffer out;        // [n][64][512]  attention output after inverse rope (f32, or f16 when out_f16=true on folded prefill)
+  bool out_f16 = false;  // direct F16 output on folded two-pass prefill (attn_pf2_pv_f16 / attn_pf2_pv_packed_f16)
   // kv source layers (2, 8, 14, 20):
   Buffer c_kv, c_gate;  // [n][512] attn_compressor_kv x, attn_compressor_gate x (gate: ratio-2 only)
   Buffer c_norm;        // [512] attn_compressor_norm
@@ -198,7 +202,7 @@ void encode_index_prefill(Enc& e, State& s, int layer, const Buffer& iq, const B
 // hook (decode): called after the sparse dispatch (stage 2) and after the combine dispatch (stage 3, unfused only),
 // before their barriers.
 void encode_sparse(Enc& e, State& s, int layer, const Buffer& q, const Buffer& sinks, const Buffer& out, int start, int n,
-                   bool fused_combine = false, const StageHook& hook = {});
+                   bool fused_combine = false, const StageHook& hook = {}, bool out_f16 = false);
 // Exact multi-token decode sparse attention (n in 1..8): reads ring for wp < start and chunk_kv for wp >= start,
 // using identical split-K combine per token t = 0..n-1 (bit-identical to n sequential decode calls).
 void encode_sparse_verify(Enc& e, State& s, int layer, const Buffer& q, const Buffer& chunk_kv, const Buffer& sinks,

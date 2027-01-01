@@ -227,6 +227,30 @@ static void ref_q_moe_reduce(const float* Z, float* Y, const int* slot_of, int n
   }
 }
 
+// Mirrors q_moe_gather in src/kernels/quant_moe_prefill.metal (F32 X -> F16 Xg).
+static void ref_q_moe_gather(const float* X, uint16_t* Xg, const int* tok, int n, int total, int dim,
+                             bool has_shared) {
+  const int rows = has_shared ? (total + n) : total;
+  for (int i = 0; i < rows; i++) {
+    const int src = i < total ? tok[i] : (i - total);
+    for (int c = 0; c < dim; c++) {
+      Xg[(size_t)i * dim + c] = f32_to_f16_rne(X[(size_t)src * dim + c]);
+    }
+  }
+}
+
+// Mirrors q_moe_gather_f16 in src/kernels/quant_moe_prefill.metal (F16 X -> F16 Xg).
+static void ref_q_moe_gather_f16(const uint16_t* X16, uint16_t* Xg, const int* tok, int n, int total, int dim,
+                                 bool has_shared) {
+  const int rows = has_shared ? (total + n) : total;
+  for (int i = 0; i < rows; i++) {
+    const int src = i < total ? tok[i] : (i - total);
+    for (int c = 0; c < dim; c++) {
+      Xg[(size_t)i * dim + c] = X16[(size_t)src * dim + c];
+    }
+  }
+}
+
 // ---- Tests ----
 
 void test_f32_to_f16_rne() {
@@ -508,16 +532,123 @@ void test_stage4_moe_overwrite() {
   }
 }
 
+void test_stage5_direct_ffn_f16_and_moe_gather() {
+  SplitMix64 rng(0x5555);
+
+  // 5a: Full dim=5120 hc_ffn direct F16 into first half of P.x -> router + q_moe_gather_f16
+  {
+    const int n = 11, dim = 5120, n_exp_router = 16;
+    const float norm_eps = 1e-20f;
+    std::vector<float> h0((size_t)n * 4 * dim);
+    std::vector<float> x_sub((size_t)n * dim);
+    std::vector<float> mix_prev((size_t)n * 24);
+    std::vector<float> norm_w(dim);
+    for (auto& v : h0) v = rng.f32(-1.5f, 1.5f);
+    for (auto& v : x_sub) v = rng.f32(-1.5f, 1.5f);
+    for (auto& v : mix_prev) v = rng.f32(-0.5f, 0.5f);
+    for (auto& v : norm_w) v = rng.f32(0.5f, 1.5f);
+
+    // Baseline: hc_ffn writes F32 P.x -> router converts F32->F16 -> q_moe_gather converts F32->F16
+    std::vector<float> h_base = h0;
+    std::vector<float> px_f32((size_t)n * dim, 0.0f);
+    std::vector<float> rstd_base(n, 0.0f);
+    ref_arch_hc_post_pre_n(h_base.data(), h_base.data(), x_sub.data(), mix_prev.data(), norm_w.data(),
+                           px_f32.data(), nullptr, rstd_base.data(), n, dim, norm_eps, true, true, false);
+    std::vector<uint16_t> router_x16_base((size_t)n * dim);
+    ref_f32_to_f16(px_f32.data(), router_x16_base.data(), px_f32.size());
+
+    // Direct F16: hc_ffn writes F16 into first half of P.x (uint16_t[n*dim]), leaving second half untouched
+    std::vector<float> h_fused = h0;
+    std::vector<uint16_t> px_buf((size_t)n * dim * 2, 0xA55Au);  // models F32-sized P.x buffer in 16-bit units
+    std::vector<float> rstd_fused(n, 0.0f);
+    ref_arch_hc_post_pre_n(h_fused.data(), h_fused.data(), x_sub.data(), mix_prev.data(), norm_w.data(),
+                           nullptr, px_buf.data(), rstd_fused.data(), n, dim, norm_eps, true, false, true);
+
+    CHECK(memcmp(h_base.data(), h_fused.data(), h_base.size() * 4) == 0, "stage5a hc_ffn h_out mismatch");
+    CHECK(memcmp(rstd_base.data(), rstd_fused.data(), rstd_base.size() * 4) == 0, "stage5a hc_ffn rstd mismatch");
+    CHECK(memcmp(router_x16_base.data(), px_buf.data(), router_x16_base.size() * 2) == 0,
+          "stage5a hc_ffn direct F16 into P.x 0-ULP mismatch");
+    // Verify upper half of P.x was untouched
+    for (size_t i = (size_t)n * dim; i < px_buf.size(); i++) {
+      if (px_buf[i] != 0xA55Au) {
+        CHECK(false, "stage5a upper half of P.x modified at half-index %zu", i);
+        break;
+      }
+    }
+
+    // Router matmul parity (L.gate_inp and L[l+1].gate_inp)
+    std::vector<uint16_t> w_gate0((size_t)n_exp_router * dim);
+    std::vector<uint16_t> w_gate1((size_t)n_exp_router * dim);
+    for (auto& v : w_gate0) v = f32_to_f16_rne(rng.f32(-0.25f, 0.25f));
+    for (auto& v : w_gate1) v = f32_to_f16_rne(rng.f32(-0.25f, 0.25f));
+    std::vector<float> rlog_base((size_t)n * n_exp_router), plog_base((size_t)n * n_exp_router);
+    std::vector<float> rlog_f16((size_t)n * n_exp_router), plog_f16((size_t)n * n_exp_router);
+    ref_q_mm(w_gate0.data(), router_x16_base.data(), rlog_base.data(), n, n_exp_router, dim, dim, n_exp_router, false, false);
+    ref_q_mm(w_gate1.data(), router_x16_base.data(), plog_base.data(), n, n_exp_router, dim, dim, n_exp_router, false, false);
+    ref_q_mm(w_gate0.data(), px_buf.data(), rlog_f16.data(), n, n_exp_router, dim, dim, n_exp_router, false, false);
+    ref_q_mm(w_gate1.data(), px_buf.data(), plog_f16.data(), n, n_exp_router, dim, dim, n_exp_router, false, false);
+    CHECK(memcmp(rlog_base.data(), rlog_f16.data(), rlog_base.size() * 4) == 0, "stage5a router rlog 0-ULP mismatch");
+    CHECK(memcmp(plog_base.data(), plog_f16.data(), plog_base.size() * 4) == 0, "stage5a router plog_n 0-ULP mismatch");
+
+    // q_moe_gather_f16 parity across has_shared=true/false and sparse/empty/duplicate routed token lists
+    const std::vector<std::vector<int>> tok_cases = {
+        {},                                      // sparse empty group (total == 0)
+        {0, 0, 3, 7, 10, 3},                     // sparse subset with duplicates
+        {10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 5},   // reversed + duplicate
+    };
+    for (size_t ci = 0; ci < tok_cases.size(); ci++) {
+      const auto& tok = tok_cases[ci];
+      const int total = (int)tok.size();
+      for (int has_shared = 0; has_shared <= 1; has_shared++) {
+        const size_t rows = (size_t)(has_shared ? (total + n) : total);
+        std::vector<uint16_t> xg_base(rows * dim, 0xBEEFu);
+        std::vector<uint16_t> xg_f16(rows * dim, 0xCAFEu);
+        ref_q_moe_gather(px_f32.data(), xg_base.data(), tok.data(), n, total, dim, has_shared != 0);
+        ref_q_moe_gather_f16(px_buf.data(), xg_f16.data(), tok.data(), n, total, dim, has_shared != 0);
+        CHECK(xg_base == xg_f16, "stage5a q_moe_gather_f16 0-ULP mismatch (case=%zu has_shared=%d)", ci, has_shared);
+      }
+    }
+  }
+
+  // 5b: Boundary & subnormal values (signed zero, subnormal, tie-to-even, max normal, overflow to Inf)
+  {
+    const int n = 4, dim = 16;
+    const float specials[16] = {
+        0.0f, -0.0f, 1e-7f, -5.9604645e-8f, 6.0975552e-5f, 6.1035156e-5f,
+        1.0f + 0.00048828125f, 1.0f + 0.0009765625f + 0.00048828125f,
+        -1.0f - 0.00048828125f, 65504.0f, -65504.0f, 65520.0f, -65520.0f,
+        0.33333334f, -123.456789f, 3.1415927f,
+    };
+    std::vector<float> px_f32((size_t)n * dim);
+    for (int t = 0; t < n; t++)
+      for (int c = 0; c < dim; c++)
+        px_f32[(size_t)t * dim + c] = specials[(c + t * 3) % 16];
+    std::vector<uint16_t> px_f16(px_f32.size());
+    ref_f32_to_f16(px_f32.data(), px_f16.data(), px_f32.size());
+
+    const std::vector<int> tok = {3, 0, 2, 2, 1};
+    const int total = (int)tok.size();
+    std::vector<uint16_t> xg_base((size_t)(total + n) * dim);
+    std::vector<uint16_t> xg_f16((size_t)(total + n) * dim);
+    ref_q_moe_gather(px_f32.data(), xg_base.data(), tok.data(), n, total, dim, true);
+    ref_q_moe_gather_f16(px_f16.data(), xg_f16.data(), tok.data(), n, total, dim, true);
+    CHECK(xg_base == xg_f16, "stage5b q_moe_gather_f16 boundary/subnormal 0-ULP mismatch");
+  }
+}
+
 void test_flag_gating() {
-  // Unset: default 1 for all stages
+  // Unset: default 1 for stages 1..4, default 0 for ATTN_F16 and FFN_F16
   {
     ScopedEnv m("MACSEEK_PF_FUSE", nullptr);
     ScopedEnv s1("MACSEEK_PF_FUSE_WOA", nullptr);
     ScopedEnv s2("MACSEEK_PF_FUSE_HC_NORM", nullptr);
     ScopedEnv s3("MACSEEK_PF_FUSE_ROUTER", nullptr);
     ScopedEnv s4("MACSEEK_PF_FUSE_MOE_OVERWRITE", nullptr);
+    ScopedEnv s5("MACSEEK_PF_FUSE_ATTN_F16", nullptr);
+    ScopedEnv s6("MACSEEK_PF_FUSE_FFN_F16", nullptr);
     auto o = ms::PrefillFuseOpts::from_env();
-    CHECK(o.woa && o.hc_norm && o.router && o.moe_overwrite, "default MACSEEK_PF_FUSE must be all on");
+    CHECK(o.woa && o.hc_norm && o.router && o.moe_overwrite, "default MACSEEK_PF_FUSE must be all on for stages 1..4");
+    CHECK(!o.attn_f16 && !o.ffn_f16, "default ATTN_F16 and FFN_F16 must be off");
   }
   // Master=0: all off
   {
@@ -526,38 +657,93 @@ void test_flag_gating() {
     ScopedEnv s2("MACSEEK_PF_FUSE_HC_NORM", nullptr);
     ScopedEnv s3("MACSEEK_PF_FUSE_ROUTER", nullptr);
     ScopedEnv s4("MACSEEK_PF_FUSE_MOE_OVERWRITE", nullptr);
+    ScopedEnv s5("MACSEEK_PF_FUSE_ATTN_F16", nullptr);
+    ScopedEnv s6("MACSEEK_PF_FUSE_FFN_F16", nullptr);
     auto o = ms::PrefillFuseOpts::from_env();
-    CHECK(!o.woa && !o.hc_norm && !o.router && !o.moe_overwrite, "MACSEEK_PF_FUSE=0 must disable all");
+    CHECK(!o.woa && !o.hc_norm && !o.router && !o.moe_overwrite && !o.attn_f16 && !o.ffn_f16,
+          "MACSEEK_PF_FUSE=0 must disable all");
   }
-  // Master=1: all on
+  // Master=1: stages 1..4 on, ATTN_F16 and FFN_F16 remain default off until explicitly enabled
   {
     ScopedEnv m("MACSEEK_PF_FUSE", "1");
     ScopedEnv s1("MACSEEK_PF_FUSE_WOA", nullptr);
     ScopedEnv s2("MACSEEK_PF_FUSE_HC_NORM", nullptr);
     ScopedEnv s3("MACSEEK_PF_FUSE_ROUTER", nullptr);
     ScopedEnv s4("MACSEEK_PF_FUSE_MOE_OVERWRITE", nullptr);
+    ScopedEnv s5("MACSEEK_PF_FUSE_ATTN_F16", nullptr);
+    ScopedEnv s6("MACSEEK_PF_FUSE_FFN_F16", nullptr);
     auto o = ms::PrefillFuseOpts::from_env();
-    CHECK(o.woa && o.hc_norm && o.router && o.moe_overwrite, "MACSEEK_PF_FUSE=1 must enable all");
+    CHECK(o.woa && o.hc_norm && o.router && o.moe_overwrite, "MACSEEK_PF_FUSE=1 must enable stages 1..4");
+    CHECK(!o.attn_f16 && !o.ffn_f16, "MACSEEK_PF_FUSE=1 must keep ATTN_F16/FFN_F16 default off");
   }
-  // Master=1 with per-stage disable overrides
+  // Master=1 with per-stage disable overrides + independent ATTN_F16 enable
   {
     ScopedEnv m("MACSEEK_PF_FUSE", "1");
     ScopedEnv s1("MACSEEK_PF_FUSE_WOA", "0");
     ScopedEnv s2("MACSEEK_PF_FUSE_HC_NORM", nullptr);
     ScopedEnv s3("MACSEEK_PF_FUSE_ROUTER", "0");
     ScopedEnv s4("MACSEEK_PF_FUSE_MOE_OVERWRITE", nullptr);
+    ScopedEnv s5("MACSEEK_PF_FUSE_ATTN_F16", "1");
+    ScopedEnv s6("MACSEEK_PF_FUSE_FFN_F16", nullptr);
     auto o = ms::PrefillFuseOpts::from_env();
-    CHECK(!o.woa && o.hc_norm && !o.router && o.moe_overwrite, "per-stage 0 overrides master=1");
+    CHECK(!o.woa && o.hc_norm && !o.router && o.moe_overwrite && o.attn_f16 && !o.ffn_f16,
+          "per-stage 0 overrides master=1 and ATTN_F16 enables independently");
   }
-  // Master=0 with per-stage enable overrides
+  // Master=0 with per-stage enable overrides + independent FFN_F16 enable
   {
     ScopedEnv m("MACSEEK_PF_FUSE", "0");
     ScopedEnv s1("MACSEEK_PF_FUSE_WOA", nullptr);
     ScopedEnv s2("MACSEEK_PF_FUSE_HC_NORM", "1");
     ScopedEnv s3("MACSEEK_PF_FUSE_ROUTER", nullptr);
     ScopedEnv s4("MACSEEK_PF_FUSE_MOE_OVERWRITE", "1");
+    ScopedEnv s5("MACSEEK_PF_FUSE_ATTN_F16", "0");
+    ScopedEnv s6("MACSEEK_PF_FUSE_FFN_F16", "1");
     auto o = ms::PrefillFuseOpts::from_env();
-    CHECK(!o.woa && o.hc_norm && !o.router && o.moe_overwrite, "per-stage 1 overrides master=0");
+    CHECK(!o.woa && o.hc_norm && !o.router && o.moe_overwrite && !o.attn_f16 && o.ffn_f16,
+          "per-stage 1 overrides master=0 and FFN_F16 enables independently");
+  }
+  // Both ATTN_F16 and FFN_F16 enabled explicitly
+  {
+    ScopedEnv m("MACSEEK_PF_FUSE", nullptr);
+    ScopedEnv s5("MACSEEK_PF_FUSE_ATTN_F16", "1");
+    ScopedEnv s6("MACSEEK_PF_FUSE_FFN_F16", "1");
+    auto o = ms::PrefillFuseOpts::from_env();
+    CHECK(o.attn_f16 && o.ffn_f16, "both ATTN_F16 and FFN_F16 enabled explicitly");
+  }
+
+  // Fallback guard predicates for direct F16 attention and FFN boundaries
+  {
+    ms::PrefillFuseOpts on;
+    on.woa = true; on.router = true; on.attn_f16 = true; on.ffn_f16 = true;
+
+    CHECK(ms::use_direct_attn_f16(on, 64, 16, true, false, false), "direct attn_f16 active on standard chunked prefill");
+    CHECK(!ms::use_direct_attn_f16(on, 16, 16, true, false, false), "attn_f16 disabled when n <= mvn_max");
+    CHECK(!ms::use_direct_attn_f16(on, 1, 16, true, false, false), "attn_f16 disabled on decode n == 1");
+    CHECK(!ms::use_direct_attn_f16(on, 64, 16, false, false, false), "attn_f16 disabled when folded attention inactive");
+    CHECK(!ms::use_direct_attn_f16(on, 64, 16, true, true, false), "attn_f16 disabled when o_.actq_out is set");
+    CHECK(!ms::use_direct_attn_f16(on, 64, 16, true, false, true), "attn_f16 disabled when dbg_pf_on is set");
+    {
+      auto no_woa = on; no_woa.woa = false;
+      CHECK(!ms::use_direct_attn_f16(no_woa, 64, 16, true, false, false), "attn_f16 disabled when woa is off");
+    }
+    {
+      auto no_flag = on; no_flag.attn_f16 = false;
+      CHECK(!ms::use_direct_attn_f16(no_flag, 64, 16, true, false, false), "attn_f16 disabled when flag is off");
+    }
+
+    CHECK(ms::use_direct_ffn_f16(on, false, 64, 16, false, false), "direct ffn_f16 active on standard chunked prefill");
+    CHECK(!ms::use_direct_ffn_f16(on, true, 64, 16, false, false), "ffn_f16 disabled on decode");
+    CHECK(!ms::use_direct_ffn_f16(on, false, 16, 16, false, false), "ffn_f16 disabled when n <= mvn_max");
+    CHECK(!ms::use_direct_ffn_f16(on, false, 64, 16, true, false), "ffn_f16 disabled when dbg_pf is set");
+    CHECK(!ms::use_direct_ffn_f16(on, false, 64, 16, false, true), "ffn_f16 disabled when dbg_pf_on is set");
+    {
+      auto no_router = on; no_router.router = false;
+      CHECK(!ms::use_direct_ffn_f16(no_router, false, 64, 16, false, false), "ffn_f16 disabled when router is off");
+    }
+    {
+      auto no_flag = on; no_flag.ffn_f16 = false;
+      CHECK(!ms::use_direct_ffn_f16(no_flag, false, 64, 16, false, false), "ffn_f16 disabled when flag is off");
+    }
   }
 }
 
@@ -569,6 +755,7 @@ int main() {
   test_stage2_hc_and_rmsnorm_fp16();
   test_stage3_shared_router_fp16();
   test_stage4_moe_overwrite();
+  test_stage5_direct_ffn_f16_and_moe_gather();
   test_flag_gating();
   printf("test_prefill_fuse: %s\n", g_fails ? "FAILED" : "all 0-ULP checks OK");
   return g_fails ? 1 : 0;

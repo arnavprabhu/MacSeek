@@ -156,7 +156,7 @@ struct MoePrefillArgs {
   bool has_shared = true;
   QType t_shared = QType::Q6_K;
   ExpertSlot shared;
-  Buffer X;                           // F32[n_tokens x 5120]
+  Buffer X;                           // F32[n_tokens x 5120] (or F16[n_tokens x 5120] when x_f16=true)
   Buffer Y;                           // F32[n_tokens x 5120], ACCUMULATED
   Buffer scratch;                     // >= moe_prefill_scratch_bytes(total, n_tokens, n_exp)
   // kernel selection (-1 = env / default): path 1 = per-simdgroup register-dequant kernels (MACSEEK_MOEP_PATH, default;
@@ -166,6 +166,7 @@ struct MoePrefillArgs {
   int path = -1;
   int shared_dense = -1;
   bool overwrite = false;             // true: q_moe_reduce writes *y = s (and 0 for empty tokens) instead of *y += s
+  bool x_f16 = false;                 // true: X is F16[n_tokens x 5120] (dispatch q_moe_gather_f16)
 };
 size_t moe_prefill_scratch_bytes(int total_entries, int n_tokens, int n_exp = 384);
 // Pure path-selection policy for MoE prefill (shared with CPU unit tests):

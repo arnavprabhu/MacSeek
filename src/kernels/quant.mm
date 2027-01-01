@@ -1031,7 +1031,7 @@ void encode_moe_prefill(Enc& e, const MoePrefillArgs& a) {
   QMoePArgs args{(uint32_t)n, (uint32_t)total, (uint32_t)kExpertDim, (uint32_t)kExpertInter, 0, 0, (uint32_t)a.k_per_token};
   // 1) gather + convert (+ shared gate/up -> half)
   if (!(skip & 1)) {
-    e.set_pipeline("q_moe_gather");
+    e.set_pipeline(a.x_f16 ? "q_moe_gather_f16" : "q_moe_gather");
     e.set_buffer(0, a.X); e.set_buffer(1, s_xg); e.set_buffer(2, a.tok.buf ? a.tok : a.scratch); e.set_value(3, args);
     e.dispatch_threads(kExpertDim / 4, (uint32_t)(a.has_shared ? rows : total), 1, 64, 1);
   }
