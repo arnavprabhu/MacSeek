@@ -1,7 +1,7 @@
 // Pure-CPU unit tests for ms::IoPool: single/batch submit (empty & non-empty), cancellation, promotion,
-// queued_prefetch_requests, global & batch-scoped tag==0 priority scheduling, mixed promote+submit shared
-// batch_id two-phase wait_gu() ordering, on_chunk / scratch path, error accounting, multi-threaded integrity,
-// and parallel multi-chunk single-request worker wake-up.
+// queued_prefetch_requests, global & batch-scoped tag==0 priority scheduling, interleaved mixed-batch
+// scan cutoff, mixed promote+submit shared batch_id two-phase wait_gu() ordering, on_chunk / scratch path,
+// error accounting, multi-threaded integrity, and parallel multi-chunk single-request worker wake-up.
 #include "store/experts.hpp"
 #include "store/io_pool.hpp"
 #include "store/prefetch_policy.hpp"
@@ -612,6 +612,66 @@ bool test_batch_scoped_two_groups(const TempFile& tf) {
   ok &= last_g1_tag0 < first_g1_tag1;
 
   printf("batch_scoped_two_groups(1): %s\n", ok ? "ok" : "FAIL");
+  return ok;
+}
+
+// Interleaved queues A0(batch A), B0(batch B), A1(batch A): under MACSEEK_IOPOOL_BATCH_SCOPE=1, scanning for a
+// tag==0 chunk must stop at the first foreign batch_id (B0) rather than skipping past it to A1 in batch A;
+// under the default 0, legacy global lookahead pulls both B0 and A1 tag==0 chunks ahead of A0 tag==1 chunks.
+bool test_interleaved_mixed_batch_scan(const TempFile& tf, bool scoped) {
+  bool ok = true;
+  ScopedEnv env("MACSEEK_IOPOOL_BATCH_SCOPE", scoped ? "1" : nullptr);
+  IoPool pool(1);
+
+  Gate gate;
+  pool.submit(gate.make_blocker(tf.fd));
+  gate.wait_arrived();
+
+  std::mutex log_mu;
+  std::vector<DispatchEvent> log;
+  std::atomic<int> gu_done{0};
+  Latch latch(3);
+  std::vector<char> bufs[3];
+
+  auto a0 = make_tagged_request(tf.fd, 0, 0, 1, 1, 0, bufs[0], log_mu, log, gu_done, latch);
+  auto b0 = make_tagged_request(tf.fd, 1, 0, 1, 1, 0, bufs[1], log_mu, log, gu_done, latch);
+  auto a1 = make_tagged_request(tf.fd, 2, 0, 1, 1, 0, bufs[2], log_mu, log, gu_done, latch);
+
+  const uint64_t bid_a = pool.next_batch_id();
+  const uint64_t bid_b = pool.next_batch_id();
+  std::vector<IoRequestPtr> only_a0 = {a0};
+  std::vector<IoRequestPtr> only_b0 = {b0};
+  std::vector<IoRequestPtr> only_a1 = {a1};
+  pool.submit(only_a0, bid_a);
+  pool.submit(only_b0, bid_b);
+  pool.submit(only_a1, bid_a);
+  ok &= a0->batch_id == bid_a && a1->batch_id == bid_a;
+  ok &= b0->batch_id == bid_b && bid_a != bid_b;
+
+  gate.release();
+  latch.wait();
+
+  ok &= log.size() == 6;
+  ok &= gu_done.load() == 3;
+  ok &= memcmp(bufs[0].data(), tf.data.data(), 2 * 256) == 0;
+  ok &= memcmp(bufs[1].data(), tf.data.data() + (uint64_t)(1 * 32 + 0 * 4) * 256, 2 * 256) == 0;
+  ok &= memcmp(bufs[2].data(), tf.data.data() + (uint64_t)(2 * 32 + 0 * 4) * 256, 2 * 256) == 0;
+
+  std::vector<DispatchEvent> expected;
+  if (scoped) {
+    expected = {{0, 0, 0}, {0, 0, 1}, {1, 0, 0}, {1, 0, 1}, {2, 0, 0}, {2, 0, 1}};
+  } else {
+    expected = {{0, 0, 0}, {1, 0, 0}, {2, 0, 0}, {0, 0, 1}, {1, 0, 1}, {2, 0, 1}};
+  }
+  bool order_ok = log.size() == expected.size();
+  for (size_t i = 0; order_ok && i < expected.size(); i++) {
+    order_ok &= log[i].group == expected[i].group;
+    order_ok &= log[i].req == expected[i].req;
+    order_ok &= log[i].tag == expected[i].tag;
+  }
+  ok &= order_ok;
+
+  printf("interleaved_mixed_batch_scan(%s): %s\n", scoped ? "1" : "default", ok ? "ok" : "FAIL");
   return ok;
 }
 
@@ -1333,6 +1393,8 @@ int main() {
   ok &= test_global_tag0_priority(tf);
   ok &= test_scratch_on_chunk_and_errors(tf);
   ok &= test_batch_scoped_two_groups(tf);
+  ok &= test_interleaved_mixed_batch_scan(tf, true);
+  ok &= test_interleaved_mixed_batch_scan(tf, false);
   ok &= test_single_decode_batch_gu_parity(tf);
   ok &= test_promoted_prefetch_distinct_batch_ids(tf);
   ok &= test_mixed_promote_and_submit_shared_batch(tf);
