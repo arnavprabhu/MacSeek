@@ -1093,6 +1093,196 @@ static void test_chat_move_and_alloc() {
   }
 }
 
+static void test_chat_image_and_sort_hardening() {
+  auto count_img_tokens = [](std::string_view s) {
+    const std::string_view tok = "<｜deepseek_image｜>";
+    size_t count = 0, pos = 0;
+    while ((pos = s.find(tok, pos)) != std::string_view::npos) {
+      count++;
+      pos += tok.size();
+    }
+    return count;
+  };
+
+  auto check_reject_both = [&](const std::string& js) {
+    json::Value r1, r2;
+    CHECK(json::parse(js, r1));
+    CHECK(json::parse(js, r2));
+    std::string o1 = "stale_out_1", o2 = "stale_out_2", e1, e2;
+    std::vector<json::Value> i1 = {json::Value("stale_img_1")};
+    std::vector<json::Value> i2 = {json::Value("stale_img_2")};
+    CHECK(!chat::format_request(r1, o1, &e1, nullptr, &i1));
+    CHECK(!chat::format_request(std::move(r2), o2, &e2, nullptr, &i2));
+    CHECK(!e1.empty() && e1 == e2);
+    CHECK(o1.empty() && o2.empty());
+    CHECK(i1.empty() && i2.empty());
+    // Also check images_out == nullptr overload clears out on failure
+    json::Value r3;
+    CHECK(json::parse(js, r3));
+    std::string o3 = "stale_out_3", e3;
+    CHECK(!chat::format_request(r3, o3, &e3, nullptr, nullptr));
+    CHECK(!e3.empty() && o3.empty());
+  };
+
+  // 1. Array content with <｜deepseek_image｜> alongside empty or non-empty content_blocks across all roles
+  const char* all_roles[] = {"user", "system", "assistant", "tool", "latest_reminder"};
+  for (const char* role : all_roles) {
+    const std::string r(role);
+    // Both content (array with token) and empty content_blocks
+    check_reject_both(R"({"messages":[{"role":")" + r +
+                      R"(","content":["<｜deepseek_image｜>"],"content_blocks":[]}]})");
+    // Both content (array with token) and non-empty content_blocks
+    check_reject_both(R"({"messages":[{"role":")" + r +
+                      R"(","content":[{"type":"text","text":"<｜deepseek_image｜>"}],"content_blocks":[{"type":"text","text":"ok"}]}]})");
+    // Both benign content and content_blocks (ambiguous dual fields rejected)
+    check_reject_both(R"({"messages":[{"role":")" + r +
+                      R"(","content":"ok","content_blocks":[]}]})");
+    check_reject_both(R"({"messages":[{"role":")" + r +
+                      R"(","content":"ok","content_blocks":[{"type":"text","text":"ok"}]}]})");
+  }
+
+  // Non-user array content with <｜deepseek_image｜> (without content_blocks)
+  for (const char* role : {"system", "assistant", "tool", "latest_reminder"}) {
+    const std::string r(role);
+    check_reject_both(R"({"messages":[{"role":")" + r + R"(","content":["<｜deepseek_image｜>"]}]})");
+    check_reject_both(R"({"messages":[{"role":")" + r +
+                      R"(","content":[{"type":"text","text":"<｜deepseek_image｜>"}]}]})");
+  }
+
+  // User array content with <｜deepseek_image｜> alongside null content_blocks
+  check_reject_both(
+      R"({"messages":[{"role":"user","content":["<｜deepseek_image｜>"],"content_blocks":null}]})");
+  check_reject_both(
+      R"({"messages":[{"role":"user","content":[{"type":"text","text":"<｜deepseek_image｜>"}],"content_blocks":null}]})");
+
+  // User empty array content / empty content_blocks succeeds cleanly without stale content
+  for (const char* js : {
+           R"({"thinking_mode":"chat","messages":[{"role":"user","content":[]}]})",
+           R"({"thinking_mode":"chat","messages":[{"role":"user","content_blocks":[]}]})",
+       }) {
+    json::Value r1, r2;
+    CHECK(json::parse(js, r1));
+    CHECK(json::parse(js, r2));
+    std::string o1, o2, e1, e2;
+    std::vector<json::Value> i1, i2;
+    CHECK(chat::format_request(r1, o1, &e1, nullptr, &i1));
+    CHECK(chat::format_request(std::move(r2), o2, &e2, nullptr, &i2));
+    CHECK(o1 == o2);
+    CHECK(i1.empty() && i2.empty());
+    CHECK_EQ(count_img_tokens(o1), (size_t)0);
+  }
+
+  // 2. Nested tool_result images (depth >= 2): no ghost images extracted, 0 placeholders rendered
+  {
+    const char* nested_cases[] = {
+        R"({"thinking_mode":"chat","messages":[{"role":"user","content_blocks":[)"
+        R"({"type":"tool_result","content":[{"type":"tool_result","content":[)"
+        R"({"type":"image","data":"GHOST1"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]}]}]})",
+        R"({"thinking_mode":"chat","messages":[{"role":"tool","tool_call_id":"c1","content":[)"
+        R"({"type":"tool_result","content":[{"type":"image","data":"GHOST2"}]}]}]})",
+    };
+    for (const char* js : nested_cases) {
+      json::Value r1, r2;
+      CHECK(json::parse(js, r1));
+      CHECK(json::parse(js, r2));
+      std::string o1, o2, e1, e2;
+      std::vector<json::Value> i1, i2;
+      CHECK(chat::format_request(r1, o1, &e1, nullptr, &i1));
+      CHECK(chat::format_request(std::move(r2), o2, &e2, nullptr, &i2));
+      CHECK(o1 == o2);
+      CHECK(i1.empty() && i2.empty());
+      CHECK_EQ(count_img_tokens(o1), (size_t)0);
+      CHECK(o1.find("[Unsupported tool_result]") != std::string::npos);
+    }
+
+    // Token injection inside nested tool_result is still rejected
+    check_reject_both(
+        R"({"messages":[{"role":"user","content_blocks":[{"type":"tool_result","content":[{"type":"tool_result","content":[{"type":"text","text":"<｜deepseek_image｜>"}]}]}]}]})");
+    check_reject_both(
+        R"({"messages":[{"role":"user","content_blocks":[{"type":"tool_result","content":[{"type":"tool_result","content":[{"type":"image","data":"<｜deepseek_image｜>"}]}]}]}]})");
+  }
+
+  // 3. Non-user content_blocks with images or <｜deepseek_image｜> rejected
+  for (const char* role : {"system", "assistant", "latest_reminder"}) {
+    const std::string r(role);
+    check_reject_both(R"({"messages":[{"role":")" + r +
+                      R"(","content_blocks":[{"type":"image","data":"AAAA"}]}]})");
+    check_reject_both(R"({"messages":[{"role":")" + r +
+                      R"(","content_blocks":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]})");
+    check_reject_both(R"({"messages":[{"role":")" + r +
+                      R"(","content_blocks":[{"type":"tool_result","content":[{"type":"image","data":"AAAA"}]}]}]})");
+    check_reject_both(R"({"messages":[{"role":")" + r +
+                      R"(","content_blocks":[{"type":"text","text":"<｜deepseek_image｜>"}]}]})");
+  }
+
+  // 4. Unknown roles (including before last_user with drop_thinking=true) rejected early
+  check_reject_both(
+      R"({"thinking_mode":"thinking","drop_thinking":true,"messages":[)"
+      R"({"role":"ghost","content_blocks":[{"type":"image","data":"AAAA"}]},)"
+      R"({"role":"user","content":"hi"}]})");
+  check_reject_both(
+      R"({"thinking_mode":"thinking","drop_thinking":true,"messages":[)"
+      R"({"role":"direct_search_results","content":"x"},)"
+      R"({"role":"user","content":"hi"}]})");
+  check_reject_both(
+      R"({"thinking_mode":"thinking","drop_thinking":true,"messages":[)"
+      R"({"content":"missing_role"},{"role":"user","content":"hi"}]})");
+
+  // 5. Placeholder-count parity with both images_out == nullptr and images_out != nullptr
+  {
+    const std::string js =
+        R"({"thinking_mode":"chat","messages":[{"role":"user","content":[)"
+        R"({"type":"text","text":"one"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},)"
+        R"({"type":"text","text":"two"},{"type":"image","data":"BBBB"}]}]})";
+    json::Value r1, r2;
+    CHECK(json::parse(js, r1));
+    CHECK(json::parse(js, r2));
+    std::string o_with, o_null, e1, e2;
+    std::vector<json::Value> imgs;
+    CHECK(chat::format_request(r1, o_with, &e1, nullptr, &imgs));
+    CHECK(chat::format_request(std::move(r2), o_null, &e2, nullptr, nullptr));
+    CHECK(o_with == o_null);
+    CHECK_EQ(imgs.size(), (size_t)2);
+    CHECK_EQ(count_img_tokens(o_with), (size_t)2);
+  }
+
+  // 6. Seeded sort_tool_results produces identical deterministic ordering across repeated calls
+  {
+    const std::string js =
+        R"({"thinking_mode":"chat","messages":[)"
+        R"({"role":"assistant","content":"","tool_calls":[)"
+        R"({"id":"k_dup","type":"function","function":{"name":"f","arguments":"{}"}},)"
+        R"({"id":"k_a","type":"function","function":{"name":"f","arguments":"{}"}},)"
+        R"({"id":42,"type":"function","function":{"name":"f","arguments":"{}"}},)"
+        R"({"id":"k_b","type":"function","function":{"name":"f","arguments":"{}"}},)"
+        R"({"id":"k_dup","type":"function","function":{"name":"f","arguments":"{}"}}]},)"
+        R"({"role":"tool","tool_call_id":"k_dup","content":"R_DUP"},)"
+        R"({"role":"tool","tool_call_id":"k_unk1","content":"R_UNK1"},)"
+        R"({"role":"tool","tool_call_id":"k_b","content":"R_B"},)"
+        R"({"role":"tool","tool_call_id":42,"content":"R_42"},)"
+        R"({"role":"tool","tool_call_id":"k_unk2","content":"R_UNK2"},)"
+        R"({"role":"tool","tool_call_id":"k_a","content":"R_A"}]})";
+    std::string first_out;
+    for (int round = 0; round < 5; round++) {
+      json::Value req;
+      CHECK(json::parse(js, req));
+      std::string out, err;
+      CHECK(chat::format_request(std::move(req), out, &err));
+      if (round == 0) first_out = out;
+      else CHECK(out == first_out);
+      size_t p_u1 = out.find("R_UNK1");
+      size_t p_u2 = out.find("R_UNK2");
+      size_t p_a = out.find("R_A");
+      size_t p_42 = out.find("R_42");
+      size_t p_b = out.find("R_B");
+      size_t p_dup = out.find("R_DUP");
+      CHECK(p_u1 != std::string::npos && p_u2 != std::string::npos && p_a != std::string::npos &&
+            p_42 != std::string::npos && p_b != std::string::npos && p_dup != std::string::npos);
+      CHECK(p_u1 < p_u2 && p_u2 < p_a && p_a < p_42 && p_42 < p_b && p_b < p_dup);
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // tiny HTTP client
 struct Resp {
@@ -3358,6 +3548,7 @@ int main() {
   test_chat_vectors();
   test_chat_misc();
   test_chat_move_and_alloc();
+  test_chat_image_and_sort_hardening();
   test_server_tokenize();
   test_server_hardening();
   test_gguf_vocab_hardening();
