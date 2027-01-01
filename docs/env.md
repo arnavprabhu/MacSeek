@@ -3,7 +3,7 @@
 MacSeek reads `MACSEEK_*` environment variables through the helpers in `src/core/env.hpp` (`env_int`, `env_bool`, `env_f`, `env_str`) and a small number of direct `getenv()` lookups.
 
 - **Boolean flags**: parsed as integers (`0` = off, non-zero integer = on; unset or empty string uses the default). `MACSEEK_VERBOSE` uses `env_bool()` consistently across `src/model/ds41.mm` (default `true`), `src/app/main.cpp` (default `false`), and `src/store/experts.mm` (default `false`), so `MACSEEK_VERBOSE=0` disables verbose logs everywhere and `MACSEEK_VERBOSE=1` enables them everywhere.
-- **Scope**: this document covers all **226** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
+- **Scope**: this document covers all **228** runtime `MACSEEK_*` variables read under `src/` plus **2** test-only variables read in `tests/`, organized into three tiers:
   1. [Tier 1: User-facing runtime variables](#tier-1-user-facing-runtime-variables)
   2. [Tier 2: Advanced tuning variables](#tier-2-advanced-tuning-variables)
   3. [Tier 3: Internal debug, profiling, and test variables](#tier-3-internal-debug-profiling-and-test-variables)
@@ -33,6 +33,8 @@ Everyday configuration for model discovery, vision/Engram GGUFs, speculative dec
 | Variable | Default | Owning file(s) | Description |
 |---|---|---|---|
 | `MACSEEK_SPEC` | `8` (clamped `0..8`) | `src/app/model_backend.mm`, `src/app/model_cmds.mm`, `src/core/cli.cpp` | Speculative decoding verify batch size (`0` disables speculation; `8` = up to 7 draft tokens verified per step). |
+| `MACSEEK_SPEC_ADAPT` | `0` (opt-in) | `src/model/spec_gate.cpp`, `src/app/model_backend.mm` | Per-request adaptive speculative gating: measure a `K=1` decode baseline during warm-up, then disable speculation for the rest of the request when the rolling window of recent spec verify steps (last 8, >=6 samples) is >20% slower in ms/token (`0` = default legacy unconditional spec; `1` = enable gating). |
+| `MACSEEK_SPEC_ADAPT_WARM` | `2` | `src/model/spec_gate.cpp`, `src/app/model_backend.mm` | Number of timed `K=1` baseline samples collected after the cold first decode step when `MACSEEK_SPEC_ADAPT=1` (`0..8`; `0` disables adaptive gating entirely). |
 | `MACSEEK_VERBOSE` | `1` (`ds41.mm`) / `0` (`main.cpp`, `experts.mm`) | `src/app/main.cpp`, `src/model/ds41.mm`, `src/store/experts.mm` | Unified diagnostic logging switch (`0` disables everywhere, `1` enables everywhere; unset defaults to on for model load/stats and off for CLI tokenizer load and expert cache pinning). |
 | `MACSEEK_MAX_POS` | `262144` | `src/kernels/attn.mm` | Maximum sequence length supported for RoPE tables and compressed KV caches. |
 | `MACSEEK_CHUNK` | `4096` | `src/model/ds41.mm` | Maximum prefill chunk size in tokens. |
