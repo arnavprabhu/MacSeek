@@ -1910,9 +1910,9 @@ function fmtBytes(b) {
   return b + " B";
 }
 function fmtMp(px) { return (px / 1e6).toFixed(1); }
-function historyImageStats() {
+function historyImageStats(path = null) {
   let count = 0, pixels = 0, bytes = 0;
-  for (const m of getActivePath()) {
+  for (const m of (Array.isArray(path) ? path : getActivePath())) {
     if (m.role === "user" && Array.isArray(m.images)) {
       for (const img of m.images) {
         if (!img || !safeImageUrl(img.dataUrl)) continue;
@@ -1924,8 +1924,8 @@ function historyImageStats() {
   }
   return { count, pixels, bytes };
 }
-function estimateRequestBodyBytes(extraImages) {
-  const out = buildMessagesPayload(extraImages);
+function estimateRequestBodyBytes(extraImages, { path = null, continueNode = null } = {}) {
+  const out = buildMessagesPayload(extraImages, { path, continueNode });
   let len = 512;
   for (const m of out) {
     if (typeof m.content === "string") len += m.content.length + 48;
@@ -1949,9 +1949,9 @@ function setAttachError(msg, { dismissed = false, fromValidation = false } = {})
   if (msgEl) msgEl.textContent = attachErr;
   if (el) el.classList.toggle("show", !!attachErr);
 }
-function validateStagedForSend({ includeStaged = true } = {}) {
+function validateStagedForSend({ includeStaged = true, path = null, continueNode = null } = {}) {
   const extra = includeStaged ? staged : [];
-  const hist = historyImageStats();
+  const hist = historyImageStats(path);
   const totalCount = hist.count + extra.length;
   if (!totalCount) return "";
   if (visionEnabled === false) {
@@ -1965,7 +1965,7 @@ function validateStagedForSend({ includeStaged = true } = {}) {
     return `IMAGE LIMIT EXCEEDED (${totalCount} / ${lim.max_images_per_request} MAX PER REQUEST)`;
   if (hist.pixels + stagedPx > lim.max_request_pixels)
     return `REQUEST PIXEL BUDGET EXCEEDED (${fmtMp(hist.pixels + stagedPx)} / ${fmtMp(lim.max_request_pixels)} MP MAX)`;
-  const estBytes = estimateRequestBodyBytes(extra.length ? extra : null);
+  const estBytes = estimateRequestBodyBytes(extra.length ? extra : null, { path, continueNode });
   if (estBytes > lim.max_body_bytes)
     return `REQUEST BODY LIMIT EXCEEDED (${fmtBytes(estBytes)} > ${fmtBytes(lim.max_body_bytes)} MAX)`;
   return "";
@@ -3944,41 +3944,83 @@ $("#log").addEventListener("click", async (e) => {
     ($(`.msg[data-i="${targetIdx}"] button[data-act="del"]`) || $("#input")).focus();
     return;
   }
+  const restoreBudgetIfNeeded = () => {
+    if (!busy && !submitChecking && lastBudgetDraftKey !== computeDraftKey()) {
+      scheduleBudget(true);
+    }
+  };
   if (act === "regen") {
-    if (!ensureValidTools() || !validateBeforeSend()) return;
-    editingId = null;
-    const sibling = addNode(node.parentId, { role: "assistant", content: "", reasoning: "" });
-    save(); renderTray(); updateCurl(); scheduleBudget(true);
-    generate({ targetNode: sibling });
-    $("#send").focus();
+    const parentIdx = node.parentId ? path.findIndex((n) => n.id === node.parentId) : -1;
+    const candidatePath = parentIdx >= 0 ? path.slice(0, parentIdx + 1) : [];
+    await withPreSendGuards(
+      { includeDraft: false, includeStaged: false, path: candidatePath },
+      () => {
+        if (!tree.nodes[id]) return;
+        editingId = null;
+        const sibling = addNode(node.parentId, { role: "assistant", content: "", reasoning: "" });
+        save(); renderTray(); updateCurl(); scheduleBudget(true);
+        generate({ targetNode: sibling });
+        $("#send").focus();
+      },
+      restoreBudgetIfNeeded
+    );
     return;
   }
   if (act === "continue") {
-    if (!ensureValidTools() || !validateBeforeSend()) return;
-    editingId = null;
-    generate({ continueNode: node });
+    const nodeIdx = path.findIndex((n) => n.id === id);
+    const candidatePath = nodeIdx >= 0 ? path.slice(0, nodeIdx + 1) : path.slice();
+    await withPreSendGuards(
+      { includeDraft: false, includeStaged: false, path: candidatePath, continueNode: node },
+      () => {
+        if (!tree.nodes[id]) return;
+        editingId = null;
+        generate({ continueNode: node });
+      },
+      restoreBudgetIfNeeded
+    );
     return;
   }
   if (act === "retry") {
-    if (!ensureValidTools() || !validateBeforeSend()) return;
-    editingId = null;
-    const parentId = node.parentId;
-    deleteSubtree(id);
-    const targetNode = addNode(parentId, { role: "assistant", content: "", reasoning: "" });
-    save(); renderTray(); updateCurl(); scheduleBudget(true);
-    generate({ targetNode });
+    const parentIdx = node.parentId ? path.findIndex((n) => n.id === node.parentId) : -1;
+    const candidatePath = parentIdx >= 0 ? path.slice(0, parentIdx + 1) : [];
+    await withPreSendGuards(
+      { includeDraft: false, includeStaged: false, path: candidatePath },
+      () => {
+        if (!tree.nodes[id]) return;
+        editingId = null;
+        const parentId = node.parentId;
+        deleteSubtree(id);
+        const targetNode = addNode(parentId, { role: "assistant", content: "", reasoning: "" });
+        save(); renderTray(); updateCurl(); scheduleBudget(true);
+        generate({ targetNode });
+      },
+      restoreBudgetIfNeeded
+    );
     return;
   }
   if (act === "trim-retry") {
-    if (findNextUserTurnIndex(path, i) < 1) return;
-    if (!ensureValidTools() || !validateBeforeSend()) return;
-    editingId = null;
-    const parentId = node.parentId;
-    deleteSubtree(id);
-    const targetNode = addNode(parentId, { role: "assistant", content: "", reasoning: "" });
-    trimOldestTurn(true);
-    save(); renderTray(); updateCurl(); scheduleBudget(true);
-    generate({ targetNode });
+    const cut = findNextUserTurnIndex(path, i);
+    if (cut < 1) return;
+    const parentIdx = node.parentId ? path.findIndex((n) => n.id === node.parentId) : -1;
+    const upToParentEnd = parentIdx >= 0 ? parentIdx + 1 : 0;
+    const candidatePath = path.slice(cut, upToParentEnd);
+    await withPreSendGuards(
+      { includeDraft: false, includeStaged: false, path: candidatePath },
+      () => {
+        if (!tree.nodes[id]) return;
+        const livePath = getActivePath();
+        const liveIdx = livePath.findIndex((n) => n.id === id);
+        if (liveIdx < 0 || findNextUserTurnIndex(livePath, liveIdx) < 1) return;
+        editingId = null;
+        const parentId = node.parentId;
+        deleteSubtree(id);
+        const targetNode = addNode(parentId, { role: "assistant", content: "", reasoning: "" });
+        trimOldestTurn(true);
+        save(); renderTray(); updateCurl(); scheduleBudget(true);
+        generate({ targetNode });
+      },
+      restoreBudgetIfNeeded
+    );
     return;
   }
   if (act === "dismiss") {
@@ -4357,9 +4399,13 @@ function hashString(s) {
   return `${str.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
 }
 
-function computeDraftKey(includeDraft = true) {
-  const path = getActivePath();
-  const base = `${path.length}:${tree.activeLeafId || ""}|${prefs.mode}|${prefs.effort}|${prefs.drop_thinking}|${hashString(prefs.system)}|${hashString(prefs.tools)}|${prefs.output_format || "text"}:${hashString(prefs.schema_name)}:${hashString(prefs.schema_body)}`;
+function computeDraftKey(includeDraft = true, { path = null, continueNode = null } = {}) {
+  const msgPath = Array.isArray(path) ? path : getActivePath();
+  const pathSig = Array.isArray(path)
+    ? `custom:${msgPath.map((m) => (m && m.id) || "").join(",")}`
+    : `${msgPath.length}:${tree.activeLeafId || ""}`;
+  const contSig = continueNode ? `|cont:${continueNode.id || ""}` : "";
+  const base = `${pathSig}${contSig}|${prefs.mode}|${prefs.effort}|${prefs.drop_thinking}|${hashString(prefs.system)}|${hashString(prefs.tools)}|${prefs.output_format || "text"}:${hashString(prefs.schema_name)}:${hashString(prefs.schema_body)}`;
   if (!includeDraft) {
     return `${base}|no-draft`;
   }
@@ -4472,9 +4518,9 @@ function isBudgetFresh(draftKey) {
   );
 }
 
-function runBudget({ includeDraft = true } = {}) {
-  const draftKey = computeDraftKey(includeDraft);
-  const messages = buildMessagesPayload(null, { includeDraft, imageMode: "dimensions" });
+function runBudget({ includeDraft = true, path = null, continueNode = null } = {}) {
+  const draftKey = computeDraftKey(includeDraft, { path, continueNode });
+  const messages = buildMessagesPayload(null, { includeDraft, path, continueNode, imageMode: "dimensions" });
   const responseFormat = buildResponseFormat();
   if (!messages.length && !responseFormat) {
     if (budgetCtrl) { budgetCtrl.abort(); budgetCtrl = null; }
@@ -4675,15 +4721,15 @@ function serializeUserMessage(mOrText, atts, { imageMode = "full", redactState =
   }
   return serializeUserText(mOrText, atts);
 }
-function buildMessagesPayload(extraImages, { includeDraft = false, continueNode = null, excludeId = null, imageMode = "full", redactState = null } = {}) {
+function buildMessagesPayload(extraImages, { includeDraft = false, continueNode = null, excludeId = null, imageMode = "full", redactState = null, path = null } = {}) {
   const imgOpts = { imageMode, redactState };
   const out = [];
   if (prefs.system.trim()) out.push({ role: "system", content: prefs.system });
   const parsedTools = parseTools();
   const hasActiveTools = Boolean(parsedTools.valid && parsedTools.tools && parsedTools.tools.length);
   const keepReasoning = !prefs.drop_thinking || hasActiveTools;
-  const path = getActivePath();
-  for (const m of path) {
+  const msgPath = Array.isArray(path) ? path : getActivePath();
+  for (const m of msgPath) {
     if (excludeId && m.id === excludeId) continue;
     if (continueNode && m.id === continueNode.id) {
       const msg = { role: "assistant", content: m.content || "", wo_eos: true };
@@ -4952,17 +4998,17 @@ async function generate({ targetNode = null, continueNode = null } = {}) {
     setBusy(false); ctrl = null; save(); finalizeActiveMessage(); updateCurl(); refreshStats(); scheduleBudget(true);
   }
 }
-function runPreSendGuards({ includeDraft = true, includeStaged = true } = {}) {
+function runPreSendGuards({ includeDraft = true, includeStaged = true, path = null, continueNode = null } = {}) {
   if (busy || submitChecking) return false;
   if (!ensureValidTools() || !validateBeforeSend()) return false;
-  const blocked = validateStagedForSend({ includeStaged });
+  const blocked = validateStagedForSend({ includeStaged, path, continueNode });
   if (blocked) {
     setAttachError(blocked, { fromValidation: true });
     syncComposerState();
     return false;
   }
   if (contextMax > 0) {
-    const key = computeDraftKey(includeDraft);
+    const key = computeDraftKey(includeDraft, { path, continueNode });
     if (!isBudgetFresh(key)) {
       submitChecking = true;
       return (async () => {
@@ -4971,7 +5017,7 @@ function runPreSendGuards({ includeDraft = true, includeStaged = true } = {}) {
           if (activeBudgetPromise && activeBudgetKey === key && activeBudgetTokenize === tokenizeSupported) {
             await activeBudgetPromise;
           } else {
-            await runBudget({ includeDraft });
+            await runBudget({ includeDraft, path, continueNode });
           }
         } finally {
           submitChecking = false;

@@ -5611,3 +5611,262 @@ test("mobile Escape closes the settings drawer and focuses #togglesettings while
   await genPromise;
   assert.equal(aborted, true, "Escape with no dialog/drawer open should abort generation");
 });
+
+test("regen, continue, retry, and trim-retry block when vision_loaded is false without mutating tree", async () => {
+  const img = {
+    id: 1,
+    name: "chart.png",
+    type: "image/png",
+    bytes: 64,
+    width: 128,
+    height: 128,
+    dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+  };
+  const h = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Describe image", images: [img] },
+    { role: "assistant", content: "Partial reply", error: "context overflow", errorOverflow: true },
+  ]);
+  let chatCalls = 0;
+
+  h.setFetch(async (url) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 4096, vision_loaded: false, modalities: { vision: false } }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\n`, `data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 4096, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.getVisionEnabled(), false);
+
+  const beforeTree = JSON.stringify(h.api.getTree());
+  const aNode = h.api.getMsgs()[3];
+
+  for (const act of ["regen", "continue", "retry", "trim-retry"]) {
+    h.api.setAttachError("", { dismissed: true });
+    const btn = { dataset: { act, i: "3", id: aNode.id }, disabled: false, closest: () => btn };
+    h.log.dispatchEvent({ type: "click", target: btn });
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(chatCalls, 0, `${act} must not call /v1/chat/completions when vision is disabled`);
+    assert.equal(JSON.stringify(h.api.getTree()), beforeTree, `${act} must not mutate tree when blocked by vision guard`);
+    assert.equal(h.byId.get("attach-err").classList.contains("show"), true, `${act} must show #attach-err when blocked by vision guard`);
+    assert.ok(h.byId.get("attach-err-msg").textContent.includes("VISION DISABLED"), `${act} must display VISION DISABLED message`);
+  }
+});
+
+test("regen, continue, retry, and overflowing trim-retry block on context overflow without mutating tree", async () => {
+  const h = createHarness([
+    { role: "user", content: "a".repeat(60) },
+    { role: "assistant", content: "b".repeat(20) },
+    { role: "user", content: "c".repeat(120) },
+    { role: "assistant", content: "partial", error: "prompt exceeds context limit", errorOverflow: true },
+  ]);
+  let chatCalls = 0;
+  let tokenizePayloads = [];
+
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 100, tokenize: true }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      const body = JSON.parse(opts.body);
+      tokenizePayloads.push(body);
+      const count = (body.messages || []).reduce((s, m) => s + String(m.content || "").length, 0);
+      return { ok: true, json: async () => ({ count, context_max: 100, remaining: Math.max(0, 100 - count) }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\n`, `data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 100, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const beforeTree = JSON.stringify(h.api.getTree());
+  const aNode = h.api.getMsgs()[3];
+
+  for (const act of ["regen", "continue", "retry", "trim-retry"]) {
+    tokenizePayloads = [];
+    const btn = { dataset: { act, i: "3", id: aNode.id }, disabled: false, closest: () => btn };
+    h.log.dispatchEvent({ type: "click", target: btn });
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(chatCalls, 0, `${act} must not call /v1/chat/completions on context overflow`);
+    assert.equal(JSON.stringify(h.api.getTree()), beforeTree, `${act} must leave tree unchanged on context overflow`);
+    assert.equal(h.api.isOverflow(), true, `${act} must leave overflow state active`);
+    assert.equal(h.byId.get("budget-bar").classList.contains("overflow"), true, `${act} must keep #budget-bar in overflow state`);
+    assert.ok(tokenizePayloads.length >= 1, `${act} must evaluate candidate path via /v1/tokenize`);
+    if (act === "continue") {
+      assert.equal(tokenizePayloads[0].messages.at(-1).wo_eos, true, "continue must tokenize with wo_eos: true");
+    } else if (act === "trim-retry") {
+      assert.equal(tokenizePayloads[0].messages.length, 1, "trim-retry must tokenize only the trimmed candidate path");
+      assert.equal(tokenizePayloads[0].messages[0].content, "c".repeat(120));
+    } else {
+      assert.equal(tokenizePayloads[0].messages.length, 3, `${act} must exclude target node from candidate path`);
+    }
+  }
+});
+
+test("earlier-turn regen and valid trim-retry evaluate exact candidate paths and succeed", async () => {
+  const h = createHarness([
+    { role: "user", content: "short q1" },
+    { role: "assistant", content: "short a1" },
+    { role: "user", content: "x".repeat(120) },
+    { role: "assistant", content: "late reply" },
+  ]);
+  const chatBodies = [];
+
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 100, tokenize: true }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      const body = JSON.parse(opts.body);
+      const count = (body.messages || []).reduce((s, m) => s + String(m.content || "").length, 0);
+      return { ok: true, json: async () => ({ count, context_max: 100, remaining: Math.max(0, 100 - count) }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatBodies.push(JSON.parse(opts.body));
+      return makeSseResponse([`data: ${JSON.stringify({ choices: [{ delta: { content: "fresh reply" }, finish_reason: "stop" }] })}\n\n`, `data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 100, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.isOverflow(), true, "Full active path should initially overflow n_ctx");
+
+  // Earlier-turn regen on index 1 evaluates only [short q1] (8 chars < 100) and succeeds.
+  const earlierAssistant = h.api.getMsgs()[1];
+  const regenBtn = { dataset: { act: "regen", i: "1", id: earlierAssistant.id }, disabled: false, closest: () => regenBtn };
+  h.log.dispatchEvent({ type: "click", target: regenBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(chatBodies.length, 1, "Earlier-turn regen must not be falsely blocked by later overflowing turns");
+  assert.deepEqual(chatBodies[0].messages.map((m) => [m.role, m.content]), [["user", "short q1"]]);
+  assert.deepEqual(Array.from(h.api.getMsgs(), (m) => [m.role, m.content]), [
+    ["user", "short q1"],
+    ["assistant", "fresh reply"],
+  ]);
+
+  // Valid trim-retry: Turn 1 overflows (90 + 20), Turn 2 fits (20 < 100).
+  h.api.setMsgs([
+    { role: "user", content: "y".repeat(90) },
+    { role: "assistant", content: "z".repeat(20) },
+    { role: "user", content: "short follow-up" },
+    { role: "assistant", content: "", error: "prompt exceeds context limit", errorOverflow: true },
+  ]);
+  h.api.render();
+  h.api.scheduleBudget(true);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.api.isOverflow(), true, "Untrimmed path should overflow n_ctx");
+
+  const failedNode = h.api.getMsgs()[3];
+  const trimBtn = { dataset: { act: "trim-retry", i: "3", id: failedNode.id }, disabled: false, closest: () => trimBtn };
+  h.log.dispatchEvent({ type: "click", target: trimBtn });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(chatBodies.length, 2, "Valid trim-retry must trim oldest turn and dispatch /v1/chat/completions");
+  assert.deepEqual(chatBodies[1].messages.map((m) => [m.role, m.content]), [["user", "short follow-up"]]);
+  assert.deepEqual(Array.from(h.api.getMsgs(), (m) => [m.role, m.content]), [
+    ["user", "short follow-up"],
+    ["assistant", "fresh reply"],
+  ]);
+});
+
+test("regen, continue, retry, and trim-retry ignore duplicate clicks while submitChecking is active", async () => {
+  const h = createHarness([
+    { role: "user", content: "Turn 1" },
+    { role: "assistant", content: "Reply 1" },
+    { role: "user", content: "Turn 2" },
+    { role: "assistant", content: "Reply 2", error: "overflow", errorOverflow: true },
+  ]);
+  let chatCalls = 0;
+  let tokenizeAborts = 0;
+  let releaseTokenize = null;
+
+  h.setFetch(async (url, opts) => {
+    if (String(url).endsWith("/props")) {
+      return { ok: true, json: async () => ({ model: "ds41", n_ctx: 200, tokenize: true }) };
+    }
+    if (String(url).endsWith("/v1/tokenize")) {
+      if (releaseTokenize) {
+        await new Promise((resolve, reject) => {
+          if (opts && opts.signal) {
+            opts.signal.addEventListener("abort", () => {
+              tokenizeAborts++;
+              const err = new Error("Aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          }
+          const fn = releaseTokenize;
+          releaseTokenize = () => { fn(); resolve(); };
+        });
+      }
+      const body = JSON.parse(opts.body);
+      const count = (body.messages || []).reduce((s, m) => s + String(m.content || "").length, 0);
+      return { ok: true, json: async () => ({ count, context_max: 200, remaining: Math.max(0, 200 - count) }) };
+    }
+    if (String(url).endsWith("/v1/chat/completions")) {
+      chatCalls++;
+      return makeSseResponse([`data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\n`, `data: [DONE]\n\n`]);
+    }
+    return { ok: true, json: async () => ({ phase: "idle", model: "ds41", context_used: 0, context_max: 200, requests: 0, last: {} }) };
+  });
+
+  await h.api.loadProps();
+  await new Promise((r) => setImmediate(r));
+
+  for (const [idx, act] of ["regen", "continue", "retry", "trim-retry"].entries()) {
+    h.api.setMsgs([
+      { role: "user", content: "Turn 1" },
+      { role: "assistant", content: "Reply 1" },
+      { role: "user", content: "Turn 2" },
+      { role: "assistant", content: "Reply 2", error: "overflow", errorOverflow: true },
+    ]);
+    h.api.render();
+    const beforeTree = JSON.stringify(h.api.getTree());
+    const aNode = h.api.getMsgs()[3];
+
+    let released = false;
+    releaseTokenize = () => { released = true; };
+    const btn = { dataset: { act, i: "3", id: aNode.id }, disabled: false, closest: () => btn };
+    h.log.dispatchEvent({ type: "click", target: btn });
+    // Second rapid click while /v1/tokenize is still pending must be ignored by submitChecking.
+    h.log.dispatchEvent({ type: "click", target: btn });
+
+    assert.equal(JSON.stringify(h.api.getTree()), beforeTree, `${act} must not mutate tree while submitChecking is pending`);
+    assert.equal(tokenizeAborts, 0, `${act} duplicate click must not abort in-flight /v1/tokenize`);
+
+    const doneFn = releaseTokenize;
+    releaseTokenize = null;
+    doneFn();
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(released, true, `${act} in-flight tokenize should resolve`);
+    assert.equal(chatCalls, idx + 1, `${act} should dispatch exactly one /v1/chat/completions after tokenize resolves`);
+  }
+});
+
