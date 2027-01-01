@@ -1,11 +1,15 @@
 #pragma once
 // Slot-aware decode/verify prefetch policy and speculative vs bulk prefetch admission.
 //
-// By default (MACSEEK_PF_SLOT_AUTO=1, MACSEEK_PF_COUNT_INFLIGHT=1), when a layer's active slot size exceeds
-// MACSEEK_PF_LARGE_SLOT_MB (default 12 MiB), e.g. 18.00 MiB MXFP4 slots, selects tighter speculative prefetch
-// caps and early two-phase dispatch unless explicitly overridden by the corresponding MACSEEK_* environment
-// variable. Smaller slots (e.g. ~6.66 MiB IQ1_S) stay on legacy defaults, and setting MACSEEK_PF_SLOT_AUTO=0
-// and MACSEEK_PF_COUNT_INFLIGHT=0 restores exact legacy behavior.
+// Default mode (MACSEEK_PF_SLOT_AUTO=0, MACSEEK_PF_COUNT_INFLIGHT=0) keeps legacy IQ1_S-tuned values unchanged.
+// Opt-in mode (MACSEEK_PF_SLOT_AUTO=1): when a layer's active slot size exceeds MACSEEK_PF_LARGE_SLOT_MB
+// (default 12 MiB), e.g. 18.00 MiB MXFP4 slots, selects tighter speculative prefetch caps and early two-phase
+// dispatch unless explicitly overridden by the corresponding MACSEEK_* environment variable. Smaller slots
+// (e.g. ~6.66 MiB IQ1_S) stay on legacy defaults. The slot policy remains opt-in pending model-level
+// MXFP4-T4 / IQ1_S benchmarks.
+//
+// MACSEEK_PF_COUNT_INFLIGHT=1 (opt-in; default 0) additionally counts active worker-executing prefetch
+// requests against qdepth_cap.
 //
 // PrefetchMode::Bulk (used by prefill lookahead) bypasses the decode qdepth_cap unless
 // MACSEEK_PF_BULK_QDEPTH_CAP is set to a positive integer (default 0).
@@ -25,8 +29,8 @@ enum class PrefetchMode : uint8_t {
 };
 
 struct PrefetchEnvConfig {
-  bool slot_auto = true;
-  bool count_inflight = true;
+  bool slot_auto = false;
+  bool count_inflight = false;
   uint64_t large_slot_bytes = 12ull << 20;
   std::optional<int> pred_k;
   std::optional<int> pred_max_miss;
@@ -49,8 +53,8 @@ struct PrefetchEnvConfig {
 
   static PrefetchEnvConfig from_env() {
     PrefetchEnvConfig c;
-    c.slot_auto = env_int("MACSEEK_PF_SLOT_AUTO", 1) != 0;
-    c.count_inflight = env_int("MACSEEK_PF_COUNT_INFLIGHT", 1) != 0;
+    c.slot_auto = env_int("MACSEEK_PF_SLOT_AUTO", 0) != 0;
+    c.count_inflight = env_int("MACSEEK_PF_COUNT_INFLIGHT", 0) != 0;
     const double mb = env_f("MACSEEK_PF_LARGE_SLOT_MB", 12.0);
     c.large_slot_bytes = mb > 0.0 ? (uint64_t)(mb * (1024.0 * 1024.0)) : 0ull;
     c.pred_k = opt_env_int("MACSEEK_PRED_K");

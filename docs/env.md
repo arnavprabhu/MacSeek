@@ -93,10 +93,10 @@ Performance, memory layout, scheduling, and kernel launch-shape knobs. Changing 
 | `MACSEEK_IO_PF_GU2` | `0` | `src/store/io_pool.cpp` | Enable two-phase gate+up I/O splitting during prefill reads (`1` = enabled). |
 | `MACSEEK_IOPOOL_BATCH_SCOPE` | `0` | `src/store/io_pool.cpp` | Restrict demand-queue gate+up-first chunk reordering in `IoPool` to requests sharing the head request's `batch_id` (`1` = batch-scoped). |
 | `MACSEEK_PF_COLD` | `1` | `src/store/experts.mm` | Insert prefetched experts as cold candidates so unused prefetches evict first. |
-| `MACSEEK_PF_QDEPTH_CAP` | `0` (uncapped; `4` by default on large slots via `MACSEEK_PF_SLOT_AUTO=1`) | `src/store/prefetch_policy.hpp` | Maximum in-flight speculative prefetch queue depth (`0` = no cap). |
+| `MACSEEK_PF_QDEPTH_CAP` | `0` (uncapped; `4` when `MACSEEK_PF_SLOT_AUTO=1` on large slots) | `src/store/prefetch_policy.hpp` | Maximum in-flight speculative prefetch queue depth (`0` = no cap). |
 | `MACSEEK_PF_BULK_QDEPTH_CAP` | `0` (uncapped) | `src/store/prefetch_policy.hpp` | Maximum in-flight bulk prefill lookahead queue depth (`0` = bypass decode `qdepth_cap`). |
-| `MACSEEK_PF_SLOT_AUTO` | `1` | `src/store/prefetch_policy.hpp` | Slot-size-aware decode/verify prefetch caps when slot size exceeds `MACSEEK_PF_LARGE_SLOT_MB` (`1` = enable; `0` = legacy defaults). |
-| `MACSEEK_PF_COUNT_INFLIGHT` | `1` | `src/store/prefetch_policy.hpp`, `src/store/experts.mm` | Track both queued and active worker-executing prefetch requests against `qdepth_cap` (`1` = include active in-flight requests; `0` = queued-only legacy count). |
+| `MACSEEK_PF_SLOT_AUTO` | `0` | `src/store/prefetch_policy.hpp` | Opt-in slot-size-aware decode/verify prefetch caps when slot size exceeds `MACSEEK_PF_LARGE_SLOT_MB` (`0` = legacy defaults; `1` = enable; model-level MXFP4-T4/IQ1_S benchmarks pending). |
+| `MACSEEK_PF_COUNT_INFLIGHT` | `0` | `src/store/prefetch_policy.hpp`, `src/store/experts.mm` | Opt-in tracking of both queued and active worker-executing prefetch requests against `qdepth_cap` (`0` = queued-only legacy count; `1` = include active in-flight requests). |
 | `MACSEEK_PF_LARGE_SLOT_MB` | `12.0` | `src/store/prefetch_policy.hpp` | Expert slot size threshold in MiB above which `MACSEEK_PF_SLOT_AUTO=1` enables large-slot prefetch caps. |
 | `MACSEEK_EMBD_RESIDENT` | `0` | `src/store/weights.cpp` | Keep `token_embd.weight` resident on GPU (`0` = `pread` on demand). |
 | `MACSEEK_WEIGHTS_THREADS` | `8` | `src/store/weights.cpp` | Parallel `pread` threads for loading resident dense weights. |
