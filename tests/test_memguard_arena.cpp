@@ -1,20 +1,15 @@
 // CPU guardrail tests for memguard arena sizing across 64, 96, 128, and 192 GiB profiles
 // and 0.00 MB swap-growth invariants.
+#include "kernels/quant_support.hpp"
 #include "store/experts.hpp"
 #include "store/memguard.hpp"
 
-#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <string>
-#include <string_view>
 #include <vector>
-
-namespace ms::detail {
-bool parse_meminfo_kb(std::string_view line, std::string_view key, uint64_t& kb);
-}  // namespace ms::detail
 
 static int g_fails = 0;
 #define CHECK(cond, ...)                                                                        \
@@ -306,61 +301,17 @@ static void test_parse_meminfo_kb() {
 }
 
 static void test_tile_override_parsers() {
-  // Mirrors the anonymous-namespace std::from_chars helpers in src/kernels/quant.mm
-  // (quant.mm requires macOS Metal headers and is not built on Linux CPU targets).
-  auto skip_ws = [](std::string_view& sv) {
-    while (!sv.empty() &&
-           (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\n' ||
-            sv.front() == '\r' || sv.front() == '\v' || sv.front() == '\f')) {
-      sv.remove_prefix(1);
-    }
-  };
-  auto consume_literal = [](std::string_view& sv, std::string_view lit) {
-    if (!sv.starts_with(lit)) return false;
-    sv.remove_prefix(lit.size());
-    return true;
-  };
-  auto parse_int = [&](std::string_view& sv, int& out) {
-    skip_ws(sv);
-    int val = 0;
-    const char* begin = sv.data();
-    const char* end = begin + sv.size();
-    const auto [ptr, ec] = std::from_chars(begin, end, val);
-    if (ec != std::errc{}) return false;
-    sv.remove_prefix(static_cast<size_t>(ptr - begin));
-    out = val;
-    return true;
-  };
-
-  struct MmTile { int tm, tn, nsg, nbuf; };
-  auto parse_mm_tile = [&](std::string_view sv, MmTile& out) {
-    int tm = 0, tn = 0, nbuf = 0;
-    if (!parse_int(sv, tm) || !consume_literal(sv, "x") || !parse_int(sv, tn) ||
-        !consume_literal(sv, "_b") || !parse_int(sv, nbuf)) {
-      return false;
-    }
-    int nsg = (tm == 128 && tn == 128) ? 8 : 4;
-    if (consume_literal(sv, "_s")) {
-      int sg = 0;
-      if (!parse_int(sv, sg)) return false;
-      nsg = sg;
-    }
-    skip_ws(sv);
-    if (!sv.empty()) return false;
-    out = MmTile{tm, tn, nsg, nbuf};
-    return true;
-  };
-
+  // Production parsers live in src/kernels/quant_support.cpp (macseek_core); quant.mm calls the same functions.
   // Valid mm_tile strings (with and without _s suffix, plus optional whitespace).
   {
-    MmTile r{32, 64, 4, 2};
-    CHECK(parse_mm_tile("64x64_b2", r) && r.tm == 64 && r.tn == 64 && r.nsg == 4 && r.nbuf == 2,
+    ms::q::MmTile r{32, 64, 4, 2};
+    CHECK(ms::q::parse_mm_tile("64x64_b2", r) && r.tm == 64 && r.tn == 64 && r.nsg == 4 && r.nbuf == 2,
           "mm_tile 64x64_b2");
-    CHECK(parse_mm_tile("128x128_b2", r) && r.tm == 128 && r.tn == 128 && r.nsg == 8 && r.nbuf == 2,
+    CHECK(ms::q::parse_mm_tile("128x128_b2", r) && r.tm == 128 && r.tn == 128 && r.nsg == 8 && r.nbuf == 2,
           "mm_tile 128x128_b2 default nsg=8");
-    CHECK(parse_mm_tile("128x128_b2_s4", r) && r.tm == 128 && r.tn == 128 && r.nsg == 4 && r.nbuf == 2,
+    CHECK(ms::q::parse_mm_tile("128x128_b2_s4", r) && r.tm == 128 && r.tn == 128 && r.nsg == 4 && r.nbuf == 2,
           "mm_tile 128x128_b2_s4 explicit nsg");
-    CHECK(parse_mm_tile(" 64x 128_b 3_s 8 ", r) && r.tm == 64 && r.tn == 128 && r.nsg == 8 && r.nbuf == 3,
+    CHECK(ms::q::parse_mm_tile(" 64x 128_b 3_s 8 ", r) && r.tm == 64 && r.tn == 128 && r.nsg == 8 && r.nbuf == 3,
           "mm_tile optional whitespace");
   }
 
@@ -379,31 +330,17 @@ static void test_tile_override_parsers() {
       "64x64_b2_extra",
   };
   for (const char* s : bad_mm) {
-    MmTile r{32, 64, 4, 2};
-    CHECK(!parse_mm_tile(s, r) && r.tm == 32 && r.tn == 64 && r.nsg == 4 && r.nbuf == 2,
+    ms::q::MmTile r{32, 64, 4, 2};
+    CHECK(!ms::q::parse_mm_tile(s, r) && r.tm == 32 && r.tn == 64 && r.nsg == 4 && r.nbuf == 2,
           "bad mm_tile '%s' must fail without partial overwrite", s);
   }
 
-  struct MoeRKern { int tm, tn, tk, nsg; };
-  auto parse_moe_rk = [&](std::string_view sv, MoeRKern& out) {
-    int tm = 0, tn = 0, tk = 0, nsg = 0;
-    if (!parse_int(sv, tm) || !consume_literal(sv, "x") || !parse_int(sv, tn) ||
-        !consume_literal(sv, "k") || !parse_int(sv, tk) ||
-        !consume_literal(sv, "s") || !parse_int(sv, nsg)) {
-      return false;
-    }
-    skip_ws(sv);
-    if (!sv.empty()) return false;
-    out = MoeRKern{tm, tn, tk, nsg};
-    return true;
-  };
-
   // Valid moe_rk strings.
   {
-    MoeRKern d{64, 16, 64, 4};
-    CHECK(parse_moe_rk("32x32k64s8", d) && d.tm == 32 && d.tn == 32 && d.tk == 64 && d.nsg == 8,
+    ms::q::MoeRKern d{64, 16, 64, 4};
+    CHECK(ms::q::parse_moe_rk("32x32k64s8", d) && d.tm == 32 && d.tn == 32 && d.tk == 64 && d.nsg == 8,
           "moe_rk 32x32k64s8");
-    CHECK(parse_moe_rk(" 48x 16k 32s 4 ", d) && d.tm == 48 && d.tn == 16 && d.tk == 32 && d.nsg == 4,
+    CHECK(ms::q::parse_moe_rk(" 48x 16k 32s 4 ", d) && d.tm == 48 && d.tn == 16 && d.tk == 32 && d.nsg == 4,
           "moe_rk optional whitespace");
   }
 
@@ -421,8 +358,8 @@ static void test_tile_override_parsers() {
       "64x16k32s4extra",
   };
   for (const char* s : bad_moe) {
-    MoeRKern d{64, 16, 64, 4};
-    CHECK(!parse_moe_rk(s, d) && d.tm == 64 && d.tn == 16 && d.tk == 64 && d.nsg == 4,
+    ms::q::MoeRKern d{64, 16, 64, 4};
+    CHECK(!ms::q::parse_moe_rk(s, d) && d.tm == 64 && d.tn == 16 && d.tk == 64 && d.nsg == 4,
           "bad moe_rk '%s' must fail without partial overwrite", s);
   }
 }

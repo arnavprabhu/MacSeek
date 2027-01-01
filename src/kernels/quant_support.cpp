@@ -1,7 +1,72 @@
-// Portable CPU-side quantization capability predicates and shared kernel-name lookup helpers.
+// Portable CPU-side quantization capability predicates, tile-override parsers, and shared kernel-name lookup helpers.
 #include "kernels/quant.hpp"
+#include "kernels/quant_support.hpp"
+
+#include <charconv>
+#include <string_view>
 
 namespace ms::q {
+
+namespace {
+
+void skip_ws(std::string_view& sv) {
+  while (!sv.empty() &&
+         (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\n' ||
+          sv.front() == '\r' || sv.front() == '\v' || sv.front() == '\f')) {
+    sv.remove_prefix(1);
+  }
+}
+
+bool consume_literal(std::string_view& sv, std::string_view lit) {
+  if (!sv.starts_with(lit)) return false;
+  sv.remove_prefix(lit.size());
+  return true;
+}
+
+bool parse_int(std::string_view& sv, int& out) {
+  skip_ws(sv);
+  int val = 0;
+  const char* begin = sv.data();
+  const char* end = begin + sv.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, val);
+  if (ec != std::errc{}) return false;
+  sv.remove_prefix(static_cast<size_t>(ptr - begin));
+  out = val;
+  return true;
+}
+
+}  // namespace
+
+bool parse_mm_tile(std::string_view sv, MmTile& out) {
+  int tm = 0, tn = 0, nbuf = 0;
+  if (!parse_int(sv, tm) || !consume_literal(sv, "x") || !parse_int(sv, tn) ||
+      !consume_literal(sv, "_b") || !parse_int(sv, nbuf)) {
+    return false;
+  }
+  int nsg = (tm == 128 && tn == 128) ? 8 : 4;
+  if (consume_literal(sv, "_s")) {
+    int sg = 0;
+    if (!parse_int(sv, sg)) return false;
+    nsg = sg;
+  }
+  skip_ws(sv);
+  if (!sv.empty()) return false;
+  out = MmTile{tm, tn, nsg, nbuf};
+  return true;
+}
+
+bool parse_moe_rk(std::string_view sv, MoeRKern& out) {
+  int tm = 0, tn = 0, tk = 0, nsg = 0;
+  if (!parse_int(sv, tm) || !consume_literal(sv, "x") || !parse_int(sv, tn) ||
+      !consume_literal(sv, "k") || !parse_int(sv, tk) ||
+      !consume_literal(sv, "s") || !parse_int(sv, nsg)) {
+    return false;
+  }
+  skip_ws(sv);
+  if (!sv.empty()) return false;
+  out = MoeRKern{tm, tn, tk, nsg};
+  return true;
+}
 
 namespace detail {
 
