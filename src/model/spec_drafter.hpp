@@ -40,6 +40,7 @@ class SpecDrafter {
     size_t max_undo_tokens = 8192; // cap post-checkpoint undo log growth; disables rollback if exceeded
     bool raw_prob_cal = (ms::env_int("MACSEEK_SPEC_RAW_CAL", 1) != 0);  // accumulate raw_p in tier calibration
     bool reset_tier_on_sync = (ms::env_int("MACSEEK_SPEC_RESET_TIER_ON_SYNC", 1) != 0);  // reset tier priors on sync_prompt
+    bool true_obs_gates = (ms::env_int("MACSEEK_SPEC_TRUE_OBS_GATES", 1) != 0);  // gate Tier 3/4/7 on true obs counts
   };
 
   enum class SyncMode { Incremental, RolledBack, FullReset };
@@ -609,7 +610,8 @@ class SpecDrafter {
               int b2 = second_slot(e, bi);
               if (b2 >= 0) c2_cand_ = e.next[b2];
             }
-            if (bi >= 0 && e.cnt[bi] >= 2 && (float)e.cnt[bi] >= 0.60f * (float)e.total) {
+            if (bi >= 0 && (o_.true_obs_gates ? (e.obs[bi] >= 2) : (e.cnt[bi] >= 2)) &&
+                (float)e.cnt[bi] >= 0.60f * (float)e.total) {
               nxt = e.next[bi];
               float base_p = (float)e.cnt[bi] / ((float)e.total + 1.0f);
               if (e.forced[bi] > 0) {
@@ -640,11 +642,13 @@ class SpecDrafter {
           if (e.tag == ikey && e.total >= 1) {
             int bi = best_slot(e);
             if (bi >= 0 && e.next[bi] >= 0 && e.ambig[bi] == 0 &&
-                (float)e.cnt[bi] >= 0.80f * (float)e.total &&
-                (e.cnt[bi] >= 2 || (e.forced[bi] > 0 && tok_->piece(prev1, false).size() >= 5))) {
-              nxt = e.next[bi];
-              p_raw = (e.cnt[bi] >= 2) ? 0.82f : 0.70f;
-              tr = 7;
+                (float)e.cnt[bi] >= 0.80f * (float)e.total) {
+              const bool multi_obs = o_.true_obs_gates ? (e.obs[bi] >= 2) : (e.cnt[bi] >= 2);
+              if (multi_obs || (e.forced[bi] > 0 && tok_->piece(prev1, false).size() >= 5)) {
+                nxt = e.next[bi];
+                p_raw = multi_obs ? 0.82f : 0.70f;
+                tr = 7;
+              }
             }
           }
         }
@@ -658,7 +662,10 @@ class SpecDrafter {
               if (b2 >= 0) c2_cand_ = e.next[b2];
             }
             if (bi >= 0 && e.cnt[bi] >= 4 && (float)e.cnt[bi] >= 0.72f * (float)e.total &&
-                (e.forced[bi] * 2 >= e.cnt[bi] || (e.ambig[bi] == 0 && e.cnt[bi] >= 8))) {
+                (e.forced[bi] * 2 >= e.cnt[bi] ||
+                 (e.ambig[bi] == 0 &&
+                  (o_.true_obs_gates ? ((e.cnt[bi] == e.total && e.obs[bi] >= 4) || e.obs[bi] >= 8)
+                                     : (e.cnt[bi] >= 8))))) {
               nxt = e.next[bi];
               float base_p = (float)e.cnt[bi] / ((float)e.total + 2.0f);
               float fr = (float)e.forced[bi] / std::max(1.f, (float)e.cnt[bi]);
@@ -668,9 +675,11 @@ class SpecDrafter {
               // Tier 7 (Rare-IDF bigram): deterministic compound/identifier completion (e.g. "postal" -> "_code")!
               const uint16_t u1 = uni_cnt_[(size_t)(uint32_t)prev1 & (kUniSize - 1)];
               const size_t plen = tok_ ? tok_->piece(prev1, false).size() : 4;
-              if (u1 >= 1 && u1 <= 4 && plen >= 4 && (e.total >= 2 || (u1 <= 2 && plen >= 5))) {
+              const bool multi_obs = o_.true_obs_gates ? (e.obs[bi] >= 2) : (e.total >= 2);
+              const bool long_rare_ok = tok_ ? (u1 <= 2 && plen >= 5) : false;
+              if (u1 >= 1 && u1 <= 4 && plen >= 4 && (multi_obs || long_rare_ok)) {
                 nxt = e.next[bi];
-                p_raw = (e.total >= 2) ? 0.76f : 0.62f;
+                p_raw = multi_obs ? 0.76f : 0.62f;
                 tr = 7;
               }
             }
@@ -850,8 +859,10 @@ class SpecDrafter {
     uint16_t forced[4] = {0, 0, 0, 0};
     uint16_t ambig[4] = {0, 0, 0, 0};
     uint32_t total = 0;
+    uint8_t obs[4] = {0, 0, 0, 0};
     bool operator==(const Top4Entry&) const = default;
   };
+  static_assert(sizeof(Top4Entry) == 56, "Top4Entry must remain 56 bytes (obs[4] fits in tail padding)");
 
   enum class TableId : uint8_t { Bi = 0, Tri = 1, Ident = 2 };
 
@@ -927,17 +938,23 @@ class SpecDrafter {
   static inline void update_top4(Top4Entry& e, uint64_t tag, int32_t tok, uint16_t w, uint16_t fw, uint16_t aw) {
     if (e.tag != tag) {
       e.tag = tag;
-      e.next[0] = tok; e.cnt[0] = w; e.forced[0] = fw; e.ambig[0] = aw;
+      e.next[0] = tok; e.cnt[0] = w; e.forced[0] = fw; e.ambig[0] = aw; e.obs[0] = 1;
       e.next[1] = e.next[2] = e.next[3] = -1;
       e.cnt[1] = e.cnt[2] = e.cnt[3] = 0;
       e.forced[1] = e.forced[2] = e.forced[3] = 0;
       e.ambig[1] = e.ambig[2] = e.ambig[3] = 0;
+      e.obs[1] = e.obs[2] = e.obs[3] = 0;
       e.total = w;
       return;
     }
     if (e.total > 30000) {
       e.total >>= 1;
-      for (int i = 0; i < 4; i++) { e.cnt[i] >>= 1; e.forced[i] >>= 1; e.ambig[i] >>= 1; }
+      for (int i = 0; i < 4; i++) {
+        e.cnt[i] >>= 1;
+        e.forced[i] >>= 1;
+        e.ambig[i] >>= 1;
+        if (e.obs[i] > 0) e.obs[i] = (uint8_t)std::max<uint8_t>(1u, (uint8_t)(e.obs[i] >> 1));
+      }
     }
     e.total += w;
     int min_i = 0;
@@ -946,13 +963,20 @@ class SpecDrafter {
         e.cnt[i] = (uint16_t)std::min<uint32_t>(65000u, (uint32_t)e.cnt[i] + w);
         e.forced[i] = (uint16_t)std::min<uint32_t>(65000u, (uint32_t)e.forced[i] + fw);
         e.ambig[i] = (uint16_t)std::min<uint32_t>(65000u, (uint32_t)e.ambig[i] + aw);
+        if (e.obs[i] < 255u) e.obs[i]++;
         return;
       }
-      if (e.cnt[i] == 0) { e.next[i] = tok; e.cnt[i] = w; e.forced[i] = fw; e.ambig[i] = aw; return; }
+      if (e.cnt[i] == 0) {
+        e.next[i] = tok; e.cnt[i] = w; e.forced[i] = fw; e.ambig[i] = aw; e.obs[i] = 1;
+        return;
+      }
       if (e.cnt[i] < e.cnt[min_i]) min_i = i;
     }
-    if (w >= e.cnt[min_i]) { e.next[min_i] = tok; e.cnt[min_i] = w; e.forced[min_i] = fw; e.ambig[min_i] = aw; }
-    else e.cnt[min_i] = (uint16_t)(e.cnt[min_i] - 1);
+    if (w >= e.cnt[min_i]) {
+      e.next[min_i] = tok; e.cnt[min_i] = w; e.forced[min_i] = fw; e.ambig[min_i] = aw; e.obs[min_i] = 1;
+    } else {
+      e.cnt[min_i] = (uint16_t)(e.cnt[min_i] - 1);
+    }
   }
   static inline int best_slot(const Top4Entry& e) {
     int bi = -1;
